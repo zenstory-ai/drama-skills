@@ -185,6 +185,19 @@ AUDIBLE_RATE = 8000
 # or `.5` -- so `1..5` is refused instead of crashing float().
 RANGE_DASH = r"[-–—－−~～]"
 SECONDS = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_INLINE_CUE_RE = re.compile(rf"^\s*({SECONDS})\s*{RANGE_DASH}\s*({SECONDS})\s+(.+?)\s*$")
+
+
+def inline_subtitle_timing(value: str) -> tuple[float, float, str] | None:
+    """`0.20-1.40 台词` on an unnumbered `字幕：` line -> (start, end, text).
+
+    Both ends must be written as decimals: a line of dialogue that opens with a
+    range -- `3-5 天内交货`, `3.5-5 折` -- is dialogue, not timing.
+    """
+    found = _INLINE_CUE_RE.match(value)
+    if found is None or "." not in found.group(1) or "." not in found.group(2):
+        return None
+    return float(found.group(1)), float(found.group(2)), found.group(3)
 # END SHARED: time_range
 _RANGE_DASH = RANGE_DASH
 _SECONDS = SECONDS
@@ -345,7 +358,6 @@ TOLERANCE = 0.005
 # ffmpeg's `noise` strength runs to 100, which is snow, not grain. The useful
 # band for a finished film is single digits; the cap keeps a typo from shipping
 # a broken-signal look that measures perfectly fine.
-GRAIN_LIMIT = 20.0
 
 
 class EditError(Exception):
@@ -485,10 +497,11 @@ class ShotMatch(NamedTuple):
 
 
 def _seconds(raw: str, *, field: str, line: int) -> float:
-    try:
-        return float(raw.strip())
-    except ValueError as error:
-        raise EditError(f"{CUT_LIST_NAME}:{line}: {field} 不是秒数: {raw!r}") from error
+    # The shared seconds grammar: `3`, `3.00`, `.5`. float() alone would also
+    # take `nan`, `inf` and `1_0`.
+    if re.fullmatch(SECONDS, raw.strip()) is None:
+        raise EditError(f"{CUT_LIST_NAME}:{line}: {field} 不是秒数: {raw!r}")
+    return float(raw.strip())
 
 
 def _strip_field_emphasis(key: str) -> str:
@@ -644,7 +657,25 @@ def _read_markdown(path: Path, *, preserve_copyable: bool = False) -> str:
     )
 
 
-def _strip_parentheticals(value: str) -> str:
+# BEGIN SHARED: delivery_spec
+# The 交付规格 lines of 剪辑单.md, read the same way by the edit tool (which
+# renders from them and refuses what it cannot read) and the dashboard (which
+# shows them and leaves an unreadable value blank). Each reader raises
+# ValueError with the creator-facing reason; the caller decides what to do.
+GRAIN_LIMIT = 20.0
+LOUDNESS_RANGE_LUFS = (-70.0, -5.0)
+TRUE_PEAK_RANGE_DBTP = (-9.0, 0.0)
+_MINUS_SIGNS = str.maketrans({"−": "-", "－": "-", "﹣": "-", "＋": "+"})
+_SPEC_SECONDS = re.compile(r"(?:约|大约)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒|sec)?", re.I)
+_SPEC_MINUTES = re.compile(
+    r"(?:约|大约)?\s*([0-9]+)\s*(?:分钟?|min)\s*(?:([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒)?)?", re.I
+)
+_SPEC_CLOCK = re.compile(r"([0-9]+)[:：]([0-5][0-9](?:\.[0-9]+)?)")
+_SPEC_NUMBER = r"[+-]?[0-9]+(?:\.[0-9]+)?"
+
+
+def strip_parentheticals(value: str) -> str:
+    """The text outside （…） / (…) notes, nested brackets included."""
     out: list[str] = []
     depth = 0
     for ch in value:
@@ -657,23 +688,14 @@ def _strip_parentheticals(value: str) -> str:
     return "".join(out)
 
 
-_MINUS_SIGNS = str.maketrans({"−": "-", "－": "-", "﹣": "-", "＋": "+"})
-_SPEC_SECONDS = re.compile(r"(?:约|大约)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒|sec)?", re.I)
-_SPEC_MINUTES = re.compile(
-    r"(?:约|大约)?\s*([0-9]+)\s*(?:分钟?|min)\s*(?:([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒)?)?", re.I
-)
-_SPEC_CLOCK = re.compile(r"([0-9]+)[:：]([0-5][0-9](?:\.[0-9]+)?)")
-LOUDNESS_RANGE_LUFS = (-70.0, -5.0)
-
-
-def _spec_value(value: str) -> str:
+def spec_value(value: str) -> str:
     """A delivery value with its notes removed and every minus sign made ASCII."""
+    return strip_parentheticals(value).translate(_MINUS_SIGNS).strip()
 
-    return _strip_parentheticals(value).translate(_MINUS_SIGNS).strip()
 
-
-def _parse_spec_seconds(value: str) -> float:
-    text = _spec_value(value)
+def parse_spec_seconds(value: str) -> float:
+    """`90`, `90 秒`, `约 90s`, `1分30秒`, `1:30` -> seconds; anything else is refused."""
+    text = spec_value(value)
     found = _SPEC_SECONDS.fullmatch(text)
     if found:
         return float(found.group(1))
@@ -683,10 +705,75 @@ def _parse_spec_seconds(value: str) -> float:
     found = _SPEC_CLOCK.fullmatch(text)
     if found:
         return int(found.group(1)) * 60 + float(found.group(2))
-    raise EditError(
-        f"{CUT_LIST_NAME}: 看不懂成片目标时长「{value.strip()}」；"
-        "写成秒数（如 90 秒）、分秒（如 1分30秒）或 1:30"
+    raise ValueError(
+        f"看不懂成片目标时长「{value.strip()}」；写成秒数（如 90 秒）、分秒（如 1分30秒）或 1:30"
     )
+
+
+def read_delivery_field(name: str, value: str) -> dict[str, Any]:
+    """What one 交付规格 field sets: keys among target / lufs / true_peak / burn /
+    grain / shot_match / frame / fps. An unrelated field sets nothing."""
+    if name == "成片目标时长":
+        return {"target": parse_spec_seconds(value)}
+    if name == "交付响度":
+        value = value.translate(_MINUS_SIGNS)
+        found: dict[str, Any] = {}
+        peak = re.search(rf"({_SPEC_NUMBER})\s*dBTP\b", value, re.I)
+        if peak:
+            parsed_peak = float(peak.group(1))
+            low, high = TRUE_PEAK_RANGE_DBTP
+            if not low <= parsed_peak <= high:
+                raise ValueError(
+                    f"交付响度的真峰 {parsed_peak:g} dBTP 超出允许范围（{low:g} 到 {high:g} dBTP）"
+                )
+            found["true_peak"] = parsed_peak
+        lufs = re.search(rf"({_SPEC_NUMBER})\s*LUFS\b", value, re.I)
+        if lufs:
+            loudness = float(lufs.group(1))
+        else:
+            outside = re.sub(
+                rf"{_SPEC_NUMBER}\s*dBTP\b", " ", strip_parentheticals(value), flags=re.I
+            )
+            bare = re.search(_SPEC_NUMBER, outside)
+            if bare is None:
+                raise ValueError(f"看不懂交付响度「{value.strip()}」；写成如 -16 LUFS")
+            loudness = float(bare.group(0))
+        low, high = LOUDNESS_RANGE_LUFS
+        if not low <= loudness <= high:
+            raise ValueError(
+                f"交付响度 {loudness:g} LUFS 超出 {low:g} 到 {high:g} LUFS；检查负号是否写对"
+            )
+        found["lufs"] = loudness
+        return found
+    if name == "字幕":
+        return {"burn": value.strip() != "无" and "不烧" not in value}
+    if name == "颗粒":
+        if value.strip() in {"无", "不加"}:
+            return {"grain": None}
+        amount_text = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", spec_value(value))
+        if amount_text is None:
+            raise ValueError(f"看不懂颗粒「{value.strip()}」；写 0–{GRAIN_LIMIT:g} 的数字或「无」")
+        amount = float(amount_text.group(0))
+        if not 0.0 <= amount <= GRAIN_LIMIT:
+            raise ValueError(
+                f"颗粒 {amount} 超出 0–{GRAIN_LIMIT:g}；这一档以上不再像胶片，像信号故障"
+            )
+        return {"grain": amount or None}
+    if name == "接镜匹配":
+        return {"shot_match": value.strip() not in {"无", "关"}}
+    if name == "画幅与帧率":
+        result: dict[str, Any] = {}
+        size = re.search(r"([0-9]{2,5})\s*[×x*]\s*([0-9]{2,5})", value)
+        if size:
+            result["frame"] = (int(size.group(1)), int(size.group(2)))
+        rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:fps|帧)", value, re.I)
+        if rate:
+            result["fps"] = float(rate.group(1))
+        if not result:
+            raise ValueError(f"看不懂画幅与帧率「{value.strip()}」；写成如 1080×1920 · 24fps")
+        return result
+    return {}
+# END SHARED: delivery_spec
 
 
 def _parse_delivery(lines: Sequence[str]) -> Delivery:
@@ -702,78 +789,18 @@ def _parse_delivery(lines: Sequence[str]) -> Delivery:
         matched = _match_field(raw)
         if matched is None:
             continue
-        name, value = matched
-        if name == "成片目标时长":
-            target = _parse_spec_seconds(value)
-        elif name == "交付响度":
-            value = value.translate(_MINUS_SIGNS)
-            tp_found = re.search(r"([+-]?[0-9]+(?:\.[0-9]+)?)\s*dBTP\b", value, re.I)
-            if tp_found:
-                parsed_tp = float(tp_found.group(1))
-                if not -9.0 <= parsed_tp <= 0.0:
-                    raise EditError(
-                        f"{CUT_LIST_NAME}: 交付响度的真峰 {parsed_tp:g} dBTP 超出允许范围（-9 到 0 dBTP）"
-                    )
-                true_peak = parsed_tp
-            lufs_found = re.search(r"([+-]?[0-9]+(?:\.[0-9]+)?)\s*LUFS\b", value, re.I)
-            if lufs_found:
-                loudness = float(lufs_found.group(1))
-            else:
-                outside = re.sub(
-                    r"[+-]?[0-9]+(?:\.[0-9]+)?\s*dBTP\b",
-                    " ",
-                    _strip_parentheticals(value),
-                    flags=re.I,
-                )
-                found = re.search(r"[+-]?[0-9]+(?:\.[0-9]+)?", outside)
-                if found:
-                    loudness = float(found.group(0))
-            if loudness is None:
-                raise EditError(
-                    f"{CUT_LIST_NAME}: 看不懂交付响度「{value.strip()}」；写成如 -16 LUFS"
-                )
-            low, high = LOUDNESS_RANGE_LUFS
-            if not low <= loudness <= high:
-                raise EditError(
-                    f"{CUT_LIST_NAME}: 交付响度 {loudness:g} LUFS 超出 {low:g} 到 {high:g} LUFS；"
-                    "检查负号是否写对"
-                )
-        elif name == "字幕":
-            burn = value.strip() != "无" and "不烧" not in value
-        elif name == "颗粒":
-            # Grain belongs to the delivery spec rather than to a cut, for the
-            # same reason loudness does: applied per cut it would become one
-            # more thing that differs between segments, which is the defect it
-            # is here to cover.
-            if value.strip() in {"无", "不加"}:
-                grain = None
-            else:
-                found = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", _spec_value(value))
-                if found is None:
-                    raise EditError(
-                        f"{CUT_LIST_NAME}: 看不懂颗粒「{value.strip()}」；写 0–{GRAIN_LIMIT:g} 的数字或「无」"
-                    )
-                amount = float(found.group(0))
-                if not 0.0 <= amount <= GRAIN_LIMIT:
-                    raise EditError(
-                        f"{CUT_LIST_NAME}: 颗粒 {amount} 超出 0–{GRAIN_LIMIT:g}；"
-                        "这一档以上不再像胶片，像信号故障"
-                    )
-                grain = amount or None
-        elif name == "接镜匹配":
-            shot_match = value.strip() not in {"无", "关"}
-        elif name == "画幅与帧率":
-            size = re.search(r"([0-9]{2,5})\s*[×x*]\s*([0-9]{2,5})", value)
-            if size:
-                frame_size = (int(size.group(1)), int(size.group(2)))
-            rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:fps|帧)", value, re.I)
-            if rate:
-                fps = float(rate.group(1))
-            if size is None and rate is None:
-                raise EditError(
-                    f"{CUT_LIST_NAME}: 看不懂画幅与帧率「{value.strip()}」；"
-                    "写成如 1080×1920 · 24fps"
-                )
+        try:
+            found = read_delivery_field(*matched)
+        except ValueError as exc:
+            raise EditError(f"{CUT_LIST_NAME}: {exc}") from None
+        target = found.get("target", target)
+        loudness = found.get("lufs", loudness)
+        true_peak = found.get("true_peak", true_peak)
+        burn = found.get("burn", burn)
+        grain = found.get("grain", grain)
+        shot_match = found.get("shot_match", shot_match)
+        frame_size = found.get("frame", frame_size)
+        fps = found.get("fps", fps)
     return Delivery(target, loudness, burn, frame_size, fps, grain, shot_match, true_peak)
 
 
@@ -1273,22 +1300,18 @@ def _parse_subtitles(
             )
         return ()
     raw_value, where = entries[0][1], entries[0][2]
-    inline_cue = SUBTITLE_CUE.match(raw_value)
-    # On an unnumbered `字幕：` line, a range the dialogue itself opens with --
-    # `3-5 天内交货`, `3.5-5 折，最后一天` -- is dialogue, not inline timing.
-    # Inline timing needs both ends written as decimals (`0.20-1.40`); anything
-    # else stays text, and check notes a line that opens like a range. Numbered
+    # Unnumbered `字幕：` inline timing (shared rule, the dashboard reads it the
+    # same way); check notes a line that only opens like a range. Numbered
     # `字幕 N` always parses via SUBTITLE_CUE above.
-    if inline_cue is not None and (
-        "." in inline_cue.group(1) and "." in inline_cue.group(2)
-    ):
+    inline_cue = inline_subtitle_timing(raw_value)
+    if inline_cue is not None:
         if window_raw is not None:
             raise EditError(
                 f"{CUT_LIST_NAME}:{where}: {cut_id} 同时在「字幕」行内和「字幕时间」写了起止时间；"
                 "单句定时请只保留一种写法"
             )
-        text, words = keywords(inline_cue.group(3), where)
-        return ((float(inline_cue.group(1)), float(inline_cue.group(2)), text, words),)
+        text, words = keywords(inline_cue[2], where)
+        return ((inline_cue[0], inline_cue[1], text, words),)
     text, words = keywords(raw_value, where)
     if window_raw is None:
         return ((None, None, text, words),)

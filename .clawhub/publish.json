@@ -19,7 +19,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "fafce38b3794a1b0b7452042ff0038660fc76d37cfecbeec72e597088057018d",
+      "packageDigest": "825753c32e3393beb3d7e3fff1399f85565fc46d0469d0cc32e53f82e9d7787b",
       "path": "skills/short-drama",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -166,7 +166,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "899d91de92160513af04e1748a938fc687165605be3d0a8c4973a85146319b4c",
+      "packageDigest": "8d9590cbbc287cdd7d7de7721369ed1289f62d89580389782273fd40cb3cedaf",
       "path": "skills/short-drama-edit",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -271,7 +271,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "7d26a5d0576c3c1655f27ef412a0781109ea7d1cfca63bdc335b6d28c40b6dd4",
+      "packageDigest": "f060400b301bf7184da5248d0d3fc5ca8ddb73bf744d814993dd3007e1093374",
       "path": "skills/short-drama-produce",
       "publisher": "worldwonderer",
       "rebuildOn": [],

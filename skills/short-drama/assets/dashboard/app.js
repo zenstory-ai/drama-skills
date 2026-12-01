@@ -1381,7 +1381,7 @@ function soundFlags(C, shot) {
   const cut = C.cuts.find((item) => item.shot === shot.id || (Array.isArray(item.group_shots) && item.group_shots.includes(shot.id)));
   const flags = [];
   if (cut?.subs.length) flags.push(`<span class="flag" title="有台词">${icon("voice")}台词</span>`);
-  if ((shot.screenText && !/^无/.test(shot.screenText)) || cut?.texts.length) flags.push(`<span class="flag" title="有画面文字">${icon("text")}画面文字</span>`);
+  if (shot.hasScreenText || cut?.texts.length) flags.push(`<span class="flag" title="有画面文字">${icon("text")}画面文字</span>`);
   if (cut?.sfx.length) flags.push(`<span class="flag" title="有音效">${icon("sfx")}音效</span>`);
   return flags.join("");
 }

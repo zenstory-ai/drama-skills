@@ -3088,7 +3088,8 @@ class CreatorViewsTests(unittest.TestCase):
         ep = views.read_episode("EP001", texts, None)
         cutlist = ep["cutlist"]
         self.assertIsNone(cutlist["grain"])
-        self.assertFalse(cutlist["shot_match"])
+        # Not declared: the edit tool's default, automatic matching, is shown.
+        self.assertTrue(cutlist["shot_match"])
         cut = cutlist["cuts"][0]
         self.assertEqual(cut["motion"], "GROUP-EP001-01")
         self.assertEqual(cut["shot"], "SHOT-EP001-011")
