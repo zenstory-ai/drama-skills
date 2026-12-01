@@ -22,7 +22,7 @@ Kling 4.0（2026-09-30 发布，含快速版）与 MAGI-2（2026-11-24 发布）
 
 - **新增 `kling-4.0.md`**：推荐配置、输入模式表、上限、快速版差异、参数优先于正文、四段结构、点名与用途声明、字幕与配乐默认会被加上、单镜写明不切、多镜 `SHOT N — a–bs` 加硬切秒点、对白与多人对白、`voice` 音色、`Edit @Video1` 编辑。卡里的小样本数字有三处：首尾帧机位不同时 3/3 硬切；只当参考图挂的开场关键帧 6 次里 2 次重新取景；多镜切点 3.12 / 6.17 秒。
 - **新增 `magi-2.md`**：推荐配置、模式表（首帧与首尾帧走兼容接口、与参考素材互斥，因此开场关键帧和参考图同挂时改标 `构图`）、上限、`enhancePrompt` 默认未说明所以直连时关掉、`global_caption` / `reference_bank` / `shot_timeline` / `audio_event_timeline` 四段结构、按序数文字点名、多镜写法、对白与参考音频、官方已知弱项。分段结构取自开源预览版的提示词规范，实测在正式版上可用，卡里写明出处。
-- **`minimax-h3.md`**：H3 分辨率补上 480P；H3-Max 与 H3-Max-Turbo 改为三种模式都支持，写明 5–15 秒、480P / 768P 与 `prompt_expansion_mode`。
+- **`minimax-h3.md`**：H3 分辨率补上 480P；H3-Max 与 H3-Max-Turbo 改为三种模式都支持，写明 5–15 秒、480P / 768P 与 `prompt_expansion_mode`。内置投产适配器同步接受这个任务参数，仅对两个 Max 型号写入请求体的 `extra.prompt_expansion_mode`，其他型号传了会被拒绝。
 - 注册位置：`SKILL.md` 按需参考列表、`model-and-delivery-profiles.md` 的模型卡清单、`tests/test_shipping_boundaries.py` 的外链白名单。生产端没有这两个模型的 adapter，本轮不加。
 - `evaluations/model-behavior-probes.md` 文首一处调用平台的名称改成「一个生成平台」，与其余各组的写法一致。
 

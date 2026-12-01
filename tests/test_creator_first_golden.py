@@ -1639,10 +1639,10 @@ class CreatorFirstGoldenTests(unittest.TestCase):
         row_re = re.compile(
             r"^\|\s*`?([A-Z]{3}-\d{2})`?\s*\|\s*`?([a-z_]+)`?\s*\|", re.MULTILINE
         )
-        for skill_name in ACTIVE_CREATOR_SKILLS:
-            contract_path = ROOT / "skills" / skill_name / "references/stage-contract.md"
-            if not contract_path.is_file():
-                continue
+        contracts = sorted((ROOT / "skills").glob("*/references/stage-contract.md"))
+        self.assertTrue(contracts)
+        for contract_path in contracts:
+            skill_name = contract_path.parent.parent.name
             rows = row_re.findall(contract_path.read_text(encoding="utf-8"))
             tiers = {tier for _, tier in rows}
             with self.subTest(skill=skill_name):

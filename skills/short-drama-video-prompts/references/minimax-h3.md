@@ -81,7 +81,7 @@ non_diegetic_music: N/A
 ## 参数上限、对白与 Context-IR
 
 - **素材、画幅、字数与时长上限**：提示词正文上限 **7000 字符**；单次上限为 1 张首帧、1 张尾帧、9 张 `reference_image`、3 段 `reference_video`、3 段 `reference_audio`（音视频单段 2–15 秒且同类总长 ≤15 秒）；分辨率支持 `480P` / `768P` / `2K`，画幅比例支持 `1:1`、`3:4`、`4:3`、`9:16`、`16:9`、`21:9`（图生与参考模式另支持 `adaptive`，纯文生须显式指定具体比例）。`MiniMax-H3` 的 `duration` 必填且支持 **4–15 秒任意整数**。
-- **`MiniMax-H3-Max` 与 `MiniMax-H3-Max-Turbo`**：与 H3 同样支持文生、首帧 / 首尾帧与 `full-reference` 三种模式，写法同上；时长 5–15 秒，分辨率 480P / 768P（不支持 2K）。两者另有 `extra.prompt_expansion_mode`（`disabled` / `balanced` / `quality`），默认 `balanced` 会扩写提示词，直连接口时传 `disabled`，或出片后核对逐字台词与切点。
+- **`MiniMax-H3-Max` 与 `MiniMax-H3-Max-Turbo`**：与 H3 同样支持文生、首帧 / 首尾帧与 `full-reference` 三种模式，写法同上；时长 5–15 秒，分辨率 480P / 768P（不支持 2K）。两者另有 `extra.prompt_expansion_mode`（`disabled` / `balanced` / `quality`），默认 `balanced` 会扩写提示词；需要逐字保留台词时传 `disabled`（交 `short-drama-produce` 投产时写在任务参数 `prompt_expansion_mode` 里），或出片后核对逐字台词与切点。
 - **Context-IR**：提示词扩写接口本身不出视频，调生成接口仍须传 `duration`，启用扩写后核查逐字台词是否被改动。
 
 ### 对白说话人绑定与参考音频

@@ -37,7 +37,7 @@
 
 - **必填环境变量**：`MINIMAX_API_KEY`、`MINIMAX_VIDEO_MODEL`（账号已开通的模型 ID）。
 - **可选环境变量**：`MINIMAX_VIDEO_BASE_URL`（默认海外站 `https://api.minimax.io/v2`；国内站账号请将域名改为 `api.minimaxi.com` 并保留 `/v2` 路径）、`MINIMAX_VIDEO_POLL_INTERVAL`（默认 `5` 秒）、`MINIMAX_VIDEO_TIMEOUT_SECONDS`（默认 `1800` 秒）；`MINIMAX_VIDEO_ALLOWED_RESOLUTIONS`（兼容 `MINIMAX_VIDEO_RESOLUTIONS`）、`MINIMAX_VIDEO_ALLOWED_RATIOS`（兼容 `MINIMAX_VIDEO_RATIOS`）、`MINIMAX_VIDEO_MIN_DURATION` 与 `MINIMAX_VIDEO_MAX_DURATION` 用于按模型档位收窄校验（未配置时回退内置合法全集 `480P,768P,2K`、`adaptive,1:1,3:4,4:3,9:16,16:9,21:9` 与 `1–30` 秒）。
-- **参数与多模态 `content`**：`modality` 为 `video`，单次产出 1 个 `.mp4`（支持音画同次生成）；`duration` 与 `resolution` 必填，纯文生视频必填非 `adaptive` 的 `ratio`。当接口配置未显式填写 `reference_roles` 时，内置默认放行 `first_frame` / `last_frame`（首尾帧模式）或 `reference_image` ≤ 9、`reference_video` ≤ 3、`reference_audio` ≤ 3（全参考模式，两模式互斥）。提示词正文上限 7000 字符；已包含 `retention_analysis:` 原生结构或已显式写出全部 `<Picture N>` 等槽位时不再追加参考尾巴。提交 `POST {base}/video_generation` 后轮询 `GET {base}/query/video_generation/{task_id}` 下载成片。
+- **参数与多模态 `content`**：`modality` 为 `video`，单次产出 1 个 `.mp4`（支持音画同次生成）；`duration` 与 `resolution` 必填，纯文生视频必填非 `adaptive` 的 `ratio`。当接口配置未显式填写 `reference_roles` 时，内置默认放行 `first_frame` / `last_frame`（首尾帧模式）或 `reference_image` ≤ 9、`reference_video` ≤ 3、`reference_audio` ≤ 3（全参考模式，两模式互斥）。`MiniMax-H3-Max` 与 `MiniMax-H3-Max-Turbo` 另可在任务参数里传 `prompt_expansion_mode`（`disabled` / `balanced` / `quality`），按原值写入请求体的 `extra.prompt_expansion_mode`；接口默认 `balanced` 会扩写提示词，需要逐字保留台词时传 `disabled`，其他型号传这个参数会被拒绝。提示词正文上限 7000 字符；已包含 `retention_analysis:` 原生结构或已显式写出全部 `<Picture N>` 等槽位时不再追加参考尾巴。提交 `POST {base}/video_generation` 后轮询 `GET {base}/query/video_generation/{task_id}` 下载成片。
 
 官方文档：[MiniMax 视频生成 API](https://platform.minimax.io/docs/api-reference/video-generation-v2-create)。
 

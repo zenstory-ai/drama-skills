@@ -236,6 +236,31 @@ def spoken_line(
     return None
 
 
+# A fenced example in 剧本.md is not screenplay. The opener follows CommonMark:
+# up to three spaces of indent, three or more backticks or tildes, and a
+# backtick fence whose info string contains a backtick is not a fence.
+SCREENPLAY_FENCE_OPEN_RE = re.compile(r"^[ \t\u3000]{0,3}(`{3,}|~{3,})([^\r\n]*)$")
+
+
+def fence_open(line_text: str) -> Optional[tuple[str, int]]:
+    """The fence character and length if `line_text` opens a fenced block."""
+    match = SCREENPLAY_FENCE_OPEN_RE.match(line_text)
+    if match is None or (match.group(1)[0] == "`" and "`" in match.group(2)):
+        return None
+    return match.group(1)[0], len(match.group(1))
+
+
+def fence_close(line_text: str, fence_char: str, min_length: int) -> bool:
+    """Whether `line_text` closes a fence opened with `fence_char` × `min_length`."""
+    return (
+        re.match(
+            rf"^[ \t\u3000]{{0,3}}{re.escape(fence_char)}{{{min_length},}}[ \t\u3000]*$",
+            line_text,
+        )
+        is not None
+    )
+
+
 WORD_SCRIPTS = ("LATIN", "CYRILLIC", "GREEK")
 WORD_JOINERS = frozenset("'’-")
 _VOICED_CJK_PUNCT_RE = re.compile(r"[，。！？、；：「」『』《》【】￥…]")

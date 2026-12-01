@@ -18,6 +18,7 @@ Status: implemented
 - 规则以 `short-drama-write/references/screenplay-format.md` §3.2 为准：中文剧本说话人后用全角 `：`；半角 `:` 只用于 `[VO]` / `[OS]` 行，以及已声明（`人物：`）或反复出现的说话人。没有 `人物：` 时，按估时原有的自动识别规则认说话人。上面三处分歧都按这条规则处理。
 - 两种字数分开保留：`spoken_characters` 是页面上说出口的字（不含空白、括注），即估时报告的 `dialogue_characters`，创作台显示的台词字数与它一致；`voiced_units` 不计标点，是语速提醒和估时秒数用的计价单位。`你好，世界！` 前者 6、后者 4，两个数各有用途，不再是同一个数的两份实现。
 - 剪辑的说话人行改用共用写法，只保留它按行切块的读法（它只用 `[VO]` 决定字幕颜色）。
+- 代码围栏的开头规则也在共用模块里（`fence_open()` / `fence_close()`）：最多三个空格缩进，三个以上反引号或波浪号，反引号围栏的说明文字里不能再有反引号。估时、检查器的 `screenplay_paragraphs` 与创作台切段落都跳过围栏，围栏里的 `## 示例` 不会被当成场次。
 - 新增 `tests/test_shared_dialogue_grammar.py`：同一批剧本，估时、检查器、创作台读出的说话人相同；创作台的台词字数等于估时的 `dialogue_characters`；剪辑对同一批 `[VO]` 行给出相同的颜色分类。原来依赖旧行为的三个测试改为先写 `人物：` 声明。
 
 ## Alternatives considered

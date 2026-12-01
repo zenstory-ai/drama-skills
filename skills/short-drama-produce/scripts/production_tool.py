@@ -229,8 +229,7 @@ def canonical_slot_punctuation(value: str) -> str:
 # same questions, so `无(文生视频)` or `无(待补参考图：…)` cannot be text-to-video
 # for one stage and a broken declaration for the next.
 _NONE_BRACKETS = {"（": "）", "(": ")"}
-_PENDING_SUFFIX_RE = re.compile(r"[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
-_NO_EXTERNAL_RE = re.compile(r"无(?:外部参考)?(?:（[^）\n]+）|\([^)\n]+\))?(?:[；;][^\n]*)?。?")
+_PENDING_SUFFIX_RE = re.compile(r"[ \t]*[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
 
 
 def _mentions_slot(value: str) -> bool:
@@ -283,17 +282,34 @@ def has_pending_references(value: str) -> bool:
 
 def strip_pending_suffix(value: str) -> str:
     """The declaration without its trailing `；待补参考图：…` gap list."""
-    return _PENDING_SUFFIX_RE.sub("", value.strip())
+    return _PENDING_SUFFIX_RE.sub("", value.strip()).rstrip()
 
 
 def is_no_external_reference(value: str) -> bool:
     """An image prompt's 参考 that sends no picture: `无`, `无外部参考`, a note, a remark."""
     stripped = value.strip()
-    return (
-        not _mentions_slot(stripped)
-        and "待补参考图" not in stripped
-        and bool(_NO_EXTERNAL_RE.fullmatch(stripped))
-    )
+    if _mentions_slot(stripped) or "待补参考图" in stripped:
+        return False
+    if stripped.endswith("。"):
+        stripped = stripped[:-1].rstrip()
+    # The head ends at the first `；` outside brackets; a remark may follow it.
+    depth = 0
+    head = stripped
+    for index, ch in enumerate(stripped):
+        if ch in _NONE_BRACKETS:
+            depth += 1
+        elif ch in {"）", ")"} and depth > 0:
+            depth -= 1
+        elif ch in {"；", ";"} and depth == 0:
+            head = stripped[:index].rstrip()
+            break
+    for prefix in ("无外部参考", "无"):
+        if head.startswith(prefix):
+            rest = head[len(prefix):]
+            # The note follows the same rule as `none_note`: one bracket pair of
+            # either width, brackets inside it balanced.
+            return rest == "" or none_note("无" + rest) not in (None, "")
+    return False
 # END SHARED: ref_slots
 
 
@@ -345,7 +361,7 @@ AUDIO_REFERENCE_ROLE = "reference_audio"
 AUDIO_REFERENCE_LINE_RE = re.compile(
     r"((?-i:REF-[A-Z0-9][A-Z0-9-]{0,79}))" + _SLOT_ORDER
     + r"([^；\n]+?\.(?:wav|mp3|m4a|aac|flac|opus))《([^》\n]+)》"
-    + rf"（用途：{SCOPE_VALUE}；角色：({SCOPE_VALUE})；控制：({SCOPE_VALUE})；不得控制：({SCOPE_VALUE})）",
+    + rf"（用途：音色；角色：({SCOPE_VALUE})；控制：({SCOPE_VALUE})；不得控制：({SCOPE_VALUE})）",
     re.IGNORECASE,
 )
 
@@ -369,6 +385,27 @@ def _slot_problem(clause: str) -> str:
     if not re.search(r"控制[：:]", text) or not re.search(r"不得控制[：:]", text):
         return "missing （控制：…；不得控制：…）"
     return "slot punctuation does not match （用途：…；控制：…；不得控制：…）"
+
+
+def _audio_slot_problem(value: str) -> str:
+    """Name what is wrong with the first 参考音频 slot that does not read.
+
+    Slots are split with the bracket-aware splitter, so a slot's own
+    `；角色：…；控制：…` never cuts it short; 用途 must be 音色, as the checker
+    requires.
+    """
+
+    try:
+        clauses = _split_slot_clauses(value)
+    except ValueError:
+        return _slot_problem(value)
+    for clause in clauses:
+        if AUDIO_REFERENCE_LINE_RE.fullmatch(clause.strip()):
+            continue
+        if re.search(r"用途[：:]", clause) and not re.search(r"用途[：:][ \t]*音色[ \t]*[；;]", clause):
+            return "audio slot 用途 must be 音色"
+        return _slot_problem(clause)
+    return _slot_problem(value)
 
 
 class ConfirmationRequiredError(RuntimeError):
@@ -1493,8 +1530,7 @@ def _markdown_audio_bindings(section: str) -> list[dict[str, Any]]:
         cursor = match.end()
     if not matches or value[cursor:].strip() not in {"", "。"}:
         raise ValueError(
-            "source entry 参考音频 declaration is invalid: "
-            + _slot_problem(value.split("；")[0].split(";")[0])
+            "source entry 参考音频 declaration is invalid: " + _audio_slot_problem(value)
         )
     bindings = sorted(
         (
@@ -2210,7 +2246,24 @@ def _generic_adapter_error(
     }
 
 
-def _safe_error_detail(value: object) -> str | None:
+# BEGIN SHARED: error_detail
+# A provider's error text is shown only when it carries no location or secret:
+# no URL, no absolute path (`/etc/passwd`, `~/x`, a drive letter, a UNC share),
+# no bearer token, API key or credential assignment. A slash inside ordinary
+# text (`9/16`, `10/min`, `HTTP/1.1`) is not a path and stays.
+_UNSAFE_DETAIL_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*://"
+    r"|(?:^|(?<=[\s\"'(\[<=,:：（「]))~?/[^\s/]"
+    r"|\b[A-Za-z]:[\\/]"
+    r"|\\\\[^\s\\]+\\"
+    r"|\bbearer\s+\S+|\bsk-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:authorization|password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]",
+    re.IGNORECASE,
+)
+
+
+def safe_error_detail(value: object) -> str | None:
+    """One short line of provider error text, or None when it may not be shown."""
     if not isinstance(value, str):
         return None
     collapsed = " ".join(value.split())
@@ -2218,15 +2271,14 @@ def _safe_error_detail(value: object) -> str | None:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
         return None
-    if re.search(
-        r"://|(?<![\w.])/(?:Users|home|private|var|tmp)/|\b[A-Za-z]:[\\/]"
-        r"|\bbearer\s+\S+|\bsk-[A-Za-z0-9_-]{8,}"
-        r"|\b(?:authorization|password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]",
-        collapsed,
-        re.IGNORECASE,
-    ):
+    if _UNSAFE_DETAIL_RE.search(collapsed):
         return None
     return collapsed
+# END SHARED: error_detail
+
+
+def _safe_error_detail(value: object) -> str | None:
+    return safe_error_detail(value)
 
 
 BUILTIN_PROVIDER_SUBCOMMANDS = frozenset(

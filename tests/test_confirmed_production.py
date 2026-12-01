@@ -3313,7 +3313,7 @@ class ConfirmedProductionTests(unittest.TestCase):
                 "## GROUP-EP001-01 · 双镜合拍（省输入参考图 + opus 参考音频）\n"
                 "- 成员：MOTION-EP001-001\n"
                 "- 时长：5s\n"
-                "- 参考音频：REF-VOICE-01（顺序：1）· 输入/voice.opus《男主音色》（用途：声音参考；角色：江晨；控制：音色；不得控制：台词）\n\n"
+                "- 参考音频：REF-VOICE-01（顺序：1）· 输入/voice.opus《男主音色》（用途：音色；角色：江晨；控制：音色；不得控制：台词）\n\n"
                 "### 可复制提示词\n"
                 "> 镜头1：江晨低声开口。\n\n"
                 "## GROUP-EP001-02 · 带输入参考图的合拍\n"

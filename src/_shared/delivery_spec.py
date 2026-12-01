@@ -24,8 +24,13 @@ _SPEC_SECONDS = re.compile(r"(?:约|大约)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒|
 _SPEC_MINUTES = re.compile(
     r"(?:约|大约)?\s*([0-9]+)\s*(?:分钟?|min)\s*(?:([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒)?)?", re.I
 )
-_SPEC_CLOCK = re.compile(r"([0-9]+)[:：]([0-5][0-9](?:\.[0-9]+)?)")
+_SPEC_CLOCK = re.compile(r"(?:约|大约)?\s*([0-9]+)[:：]([0-5][0-9](?:\.[0-9]+)?)")
 _SPEC_NUMBER = r"[+-]?[0-9]+(?:\.[0-9]+)?"
+# A unit is followed by anything but another Latin letter: `-1 dBTP上限` reads,
+# `\b` would not (a CJK character is a word character to `re`). A `± 1`
+# tolerance after the target is allowed and not used.
+_UNIT_END = r"(?![A-Za-z])"
+_TOLERANCE = r"(?:\s*±\s*[0-9]+(?:\.[0-9]+)?)?"
 
 
 def strip_parentheticals(value: str) -> str:
@@ -64,6 +69,14 @@ def parse_spec_seconds(value: str) -> float:
     )
 
 
+def _search_first(pattern: str, texts: tuple[str, ...]) -> re.Match[str] | None:
+    for text in texts:
+        found = re.search(pattern, text, re.I)
+        if found:
+            return found
+    return None
+
+
 def read_delivery_field(name: str, value: str) -> dict[str, Any]:
     """What one 交付规格 field sets: keys among target / lufs / true_peak / burn /
     grain / shot_match / frame / fps. An unrelated field sets nothing."""
@@ -71,8 +84,10 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
         return {"target": parse_spec_seconds(value)}
     if name == "交付响度":
         value = value.translate(_MINUS_SIGNS)
+        # Body text first: a number in a （…） note is a remark, not the target.
+        texts = (strip_parentheticals(value), value)
         found: dict[str, Any] = {}
-        peak = re.search(rf"({_SPEC_NUMBER})\s*dBTP\b", value, re.I)
+        peak = _search_first(rf"({_SPEC_NUMBER}){_TOLERANCE}\s*dBTP{_UNIT_END}", texts)
         if peak:
             parsed_peak = float(peak.group(1))
             low, high = TRUE_PEAK_RANGE_DBTP
@@ -81,12 +96,12 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
                     f"交付响度的真峰 {parsed_peak:g} dBTP 超出允许范围（{low:g} 到 {high:g} dBTP）"
                 )
             found["true_peak"] = parsed_peak
-        lufs = re.search(rf"({_SPEC_NUMBER})\s*LUFS\b", value, re.I)
+        lufs = _search_first(rf"({_SPEC_NUMBER}){_TOLERANCE}\s*LUFS{_UNIT_END}", texts)
         if lufs:
             loudness = float(lufs.group(1))
         else:
             outside = re.sub(
-                rf"{_SPEC_NUMBER}\s*dBTP\b", " ", strip_parentheticals(value), flags=re.I
+                rf"{_SPEC_NUMBER}{_TOLERANCE}\s*dBTP{_UNIT_END}", " ", texts[0], flags=re.I
             )
             bare = re.search(_SPEC_NUMBER, outside)
             if bare is None:
@@ -100,9 +115,9 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
         found["lufs"] = loudness
         return found
     if name == "字幕":
-        return {"burn": value.strip() != "无" and "不烧" not in value}
+        return {"burn": spec_value(value) != "无" and "不烧" not in value}
     if name == "颗粒":
-        if value.strip() in {"无", "不加"}:
+        if spec_value(value) in {"无", "不加"}:
             return {"grain": None}
         amount_text = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", spec_value(value))
         if amount_text is None:
@@ -114,15 +129,21 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
             )
         return {"grain": amount or None}
     if name == "接镜匹配":
-        return {"shot_match": value.strip() not in {"无", "关"}}
+        return {"shot_match": spec_value(value) not in {"无", "关"}}
     if name == "画幅与帧率":
         result: dict[str, Any] = {}
-        size = re.search(r"([0-9]{2,5})\s*[×x*]\s*([0-9]{2,5})", value)
+        size = re.search(r"([0-9]{2,5})\s*[×xX*]\s*([0-9]{2,5})", value)
         if size:
-            result["frame"] = (int(size.group(1)), int(size.group(2)))
+            width, height = int(size.group(1)), int(size.group(2))
+            if width <= 0 or height <= 0:
+                raise ValueError(f"画幅「{size.group(0)}」的宽高必须大于 0")
+            result["frame"] = (width, height)
         rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:fps|帧)", value, re.I)
         if rate:
-            result["fps"] = float(rate.group(1))
+            fps = float(rate.group(1))
+            if fps <= 0:
+                raise ValueError(f"帧率「{rate.group(0)}」必须大于 0")
+            result["fps"] = fps
         if not result:
             raise ValueError(f"看不懂画幅与帧率「{value.strip()}」；写成如 1080×1920 · 24fps")
         return result

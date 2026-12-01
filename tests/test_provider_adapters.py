@@ -119,7 +119,7 @@ class ProviderCompilerTests(unittest.TestCase):
         self.assertEqual(
             inline["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA"
         )
-        with self.assertRaisesRegex(ValueError, "HTTPS, asset:// or a base64 data URI"):
+        with self.assertRaisesRegex(ValueError, "the asset scheme or a base64 data URI"):
             provider_adapters.compile_seedance_payload(
                 referenced,
                 model="configured",
@@ -768,7 +768,7 @@ class ProviderCompilerTests(unittest.TestCase):
             inline["content"][1]["image_url"]["url"], "data:image/png;base64,AAAA"
         )
         with self.assertRaisesRegex(
-            ValueError, "HTTPS, mm_file:// or a base64 data URI"
+            ValueError, "the mm_file scheme or a base64 data URI"
         ):
             provider_adapters.compile_minimax_h3_payload(
                 job,
