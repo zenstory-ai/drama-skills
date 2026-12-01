@@ -2813,6 +2813,7 @@ class CreatorViewsTests(unittest.TestCase):
     def test_screenplay_reader_aligns_foreign_names_cues_colons_and_comma_actions(self) -> None:
         script = views.parse_screenplay(
             "# EP001 · Night Ferry\n\n"
+            "人物：Elena Vance、陈予安、Marcus Cole\n\n"
             "## EP001-SC001 外 · Pier · 夜\n\n"
             "Elena Vance (whispering): Don't look back.\n\n"
             "陈予安（冷笑）：\t把门关上。\n\n"
@@ -3002,7 +3003,7 @@ class CreatorViewsTests(unittest.TestCase):
         self.assertEqual(cut["picture"], {"brightness": 0.05, "saturation": -0.1})
 
         inout_script = views.parse_screenplay(
-            "# EP001\n\n## EP001-SC001 内外 · 走廊 · 夜\n\n12:30 监控亮起。\n\nElena: Stay back.\n"
+            "# EP001\n\n人物：Elena\n\n## EP001-SC001 内外 · 走廊 · 夜\n\n12:30 监控亮起。\n\nElena: Stay back.\n"
         )
         self.assertEqual(inout_script["scenes"][0]["space"], "内外")
         self.assertEqual(inout_script["scenes"][0]["blocks"][0]["k"], "action")

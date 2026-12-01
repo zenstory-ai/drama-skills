@@ -534,43 +534,324 @@ VOICE_RECORD_RE = re.compile(
 VOICE_RECORD_PATH_RE = re.compile(
     r"([^（；\n]+?\.(?:" + "|".join(AUDIO_SUFFIXES) + r"))(?=（|$)", re.IGNORECASE
 )
-# The screenplay's dialogue grammar, mirrored from the write skill's
-# screenplay_index.py (DIALOGUE_RE, and TAG_RE + VOICE_TAG_BODY_RE for [VO] and
-# [OS]). Each is matched against a whole paragraph, so a line that wraps onto
-# the next physical line is still one line of dialogue.
+# Clock-like keys (`07:30`) never start an emphasised field name either.
 _NOT_CLOCK_PREFIX = r"(?!\d{1,2}[:：]\d{2}(?:\D|$))"
-_MAX_SPEAKER_LENGTH = 40
-_SPEAKER_TOKEN = r"[^\s：:（）()\[\]#，。！？；,!?;—]+"
-_SPEAKER_LABEL = (
-    rf"(?=.{{1,{_MAX_SPEAKER_LENGTH}}}(?:[ \t\u3000]*[（(]|：|:))"
-    rf"{_SPEAKER_TOKEN}(?: {_SPEAKER_TOKEN}){{0,3}}"
+# BEGIN SHARED: dialogue
+# 剧本.md dialogue, as `short-drama-write/references/screenplay-format.md` §3.2
+# defines it: `角色名（可选提示）：台词`. A Chinese screenplay puts a full-width
+# `：` after the speaker; a half-width `:` is dialogue only for a declared or
+# recurring speaker, and inside a `[VO]` / `[OS]` line. Every reader -- the write
+# skill's estimate, the cross-document checker, the dashboard and the edit
+# tool -- reads speakers through this one grammar.
+DIALOGUE_WS = r"[ \t　]"
+MAX_SPEAKER_LENGTH = 40
+VOICED_TAGS = frozenset({"VO", "OS"})
+PRODUCTION_TAGS = ("VO", "OS", "SFX", "画面文字", "连续性", "转场")
+# A clock (`07:30`) or a URL scheme is never a speaker.
+NOT_SPEAKER_PREFIX = (
+    r"(?!\d{1,2}[:：]\d{2}(?:\D|$))"
+    r"(?![A-Za-z][A-Za-z0-9+.-]*://)"
+    r"(?!(?:https?|ftp|mailto|file|ws|wss):(?://|\s|$))"
 )
-_OPTIONAL_CUE = r"(?:[ \t\u3000]*(?:（[^（）\r\n]+）|\([^()\r\n]+\)))?"
-SCREENPLAY_DIALOGUE_RE = re.compile(
-    rf"^{_NOT_CLOCK_PREFIX}(?P<speaker>{_SPEAKER_LABEL}){_OPTIONAL_CUE}[：:][ \t\u3000]*(?P<text>\S[\s\S]*)$"
+SPEAKER_TOKEN = r"[^\s：:（）()\[\]#，。！？；,!?;—]+"
+SPEAKER_LABEL = (
+    rf"(?=.{{1,{MAX_SPEAKER_LENGTH}}}(?:{DIALOGUE_WS}*[（(]|：|:))"
+    rf"{SPEAKER_TOKEN}(?: {SPEAKER_TOKEN}){{0,3}}"
 )
-SCREENPLAY_VOICE_TAG_RE = re.compile(
-    rf"^\[(?:VO|OS)\][ \t\u3000]*{_NOT_CLOCK_PREFIX}(?P<speaker>{_SPEAKER_LABEL}){_OPTIONAL_CUE}[：:][ \t\u3000]*(?P<text>\S[\s\S]*)$"
+OPTIONAL_CUE = (
+    rf"(?:{DIALOGUE_WS}*(?:（(?P<cue_fw>[^（）\r\n]+)）|\((?P<cue_hw>[^()\r\n]+)\)))?"
 )
-# A later line of a paragraph that starts another block (the index's
-# ASCII_DIALOGUE_RE, ANY_TAG_RE and MALFORMED_TAG_RE): the paragraph is missing
-# a separator and the index emits no dialogue for it.
-SCREENPLAY_BLOCK_START_RE = re.compile(
-    rf"^{_NOT_CLOCK_PREFIX}{_SPEAKER_LABEL}{_OPTIONAL_CUE}:\s*\S"
-    r"|^\[[^\]\r\n]+\]"
-    r"|^\[(?:VO|OS|SFX|画面文字|连续性|转场)(?:\s|：|:)"
+OPTIONAL_CUE_UNNAMED = rf"(?:{DIALOGUE_WS}*(?:（[^（）\r\n]+）|\([^()\r\n]+\)))?"
+# Any speaker, full-width colon: dialogue when the speaker is declared, otherwise
+# a colon-led phrase the write owner must sort out (`第二格：…`).
+FULLWIDTH_DIALOGUE_RE = re.compile(
+    rf"^{NOT_SPEAKER_PREFIX}(?P<speaker>{SPEAKER_LABEL}){OPTIONAL_CUE}："
+    rf"{DIALOGUE_WS}*(?P<text>\S[\s\S]*)$"
 )
+# Either colon: a declared speaker's line, or the body of a `[VO]` / `[OS]` tag.
+DIALOGUE_LINE_RE = re.compile(
+    rf"^{NOT_SPEAKER_PREFIX}(?P<speaker>{SPEAKER_LABEL}){OPTIONAL_CUE}[：:]"
+    rf"{DIALOGUE_WS}*(?P<text>\S[\s\S]*)$"
+)
+ASCII_DIALOGUE_HEAD_RE = re.compile(
+    rf"^{NOT_SPEAKER_PREFIX}{SPEAKER_LABEL}{OPTIONAL_CUE_UNNAMED}:{DIALOGUE_WS}*\S"
+)
+PRODUCTION_TAG_RE = re.compile(
+    r"^\[(?P<tag>VO|OS|SFX|画面文字|连续性|转场)\]\s*(?P<body>\S[\s\S]*)$"
+)
+ANY_TAG_RE = re.compile(r"^\[(?P<tag>[^\]\r\n]+)\]")
+MALFORMED_TAG_RE = re.compile(r"^\[(?:VO|OS|SFX|画面文字|连续性|转场)(?:\s|：|:)")
+# `人物：` declares the cast, before the first scene or right under a scene heading.
 CAST_LINE_RE = re.compile(
-    r"^[ \t\u3000]*(?:[-*+][ \t\u3000]+)?(?:"
-    r"人物[ \t\u3000]*[：:]"
-    r"|\*\*\*人物(?:[ \t\u3000]*\*\*\*[ \t\u3000]*[：:]|[ \t\u3000]*[：:][ \t\u3000]*\*\*\*)"
-    r"|___人物(?:[ \t\u3000]*___[ \t\u3000]*[：:]|[ \t\u3000]*[：:][ \t\u3000]*___)"
-    r"|\*\*人物(?:[ \t\u3000]*\*\*[ \t\u3000]*[：:]|[ \t\u3000]*[：:][ \t\u3000]*\*\*)"
-    r"|__人物(?:[ \t\u3000]*__[ \t\u3000]*[：:]|[ \t\u3000]*[：:][ \t\u3000]*__)"
-    r"|\*人物(?:[ \t\u3000]*\*[ \t\u3000]*[：:]|[ \t\u3000]*[：:][ \t\u3000]*\*)"
-    r"|_人物(?:[ \t\u3000]*_[ \t\u3000]*[：:]|[ \t\u3000]*[：:][ \t\u3000]*_)"
-    r").*$"
+    rf"^{DIALOGUE_WS}*(?:[-*+]{DIALOGUE_WS}+)?(?:人物{DIALOGUE_WS}*[：:]|"
+    rf"(?P<m>\*\*\*|___|\*\*|__|\*|_)人物(?:{DIALOGUE_WS}*(?P=m){DIALOGUE_WS}*[：:]"
+    rf"|{DIALOGUE_WS}*[：:]{DIALOGUE_WS}*(?P=m))"
+    rf"){DIALOGUE_WS}*(?P<body>.*)$"
 )
+CAST_PLACEHOLDERS = frozenset(
+    {
+        "无", "暂无", "待定", "待补", "待确认", "待填", "填写", "未定", "略", "空", "未知",
+        "tbd", "todo", "tba", "none", "null", "n/a", "na", "nil",
+    }
+)
+DIALOGUE_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+CLOCK_PREFIX_RE = re.compile(r"^\d{1,2}[:：]\d{2}(?=\D|$)")
+URL_SCHEME_NON_SPEAKER_RE = re.compile(r"^(?:https?|ftp|mailto|file|ws|wss)$", re.IGNORECASE)
+BARE_INTEGER_RE = re.compile(r"^(?:[0０]+|[1-9１-９]\d*)$")
+DISQUALIFYING_SPEAKER_PUNCT_RE = re.compile(r"[，。！？；、,;!?”“’‘\"—…《》<>\[\]【】]")
+
+
+def is_placeholder_cast_token(token: str) -> bool:
+    return (
+        not token
+        or token.lower() in CAST_PLACEHOLDERS
+        or token.startswith(("【", "[", "<", "〈", "《", "{"))
+        or token.endswith(("】", "]", ">", "〉", "》", "}"))
+        or (token.startswith("__") and token.endswith("__"))
+        or re.fullmatch(r"[-–—.~…？?＊*＿_]+", token) is not None
+    )
+
+
+def parse_cast_speakers(raw_body: str) -> set[str]:
+    """Valid speaker names from a `人物：` declaration body."""
+    cleaned = DIALOGUE_COMMENT_RE.sub("", raw_body).strip()
+    previous: Optional[str] = None
+    while previous != cleaned:
+        previous = cleaned
+        cleaned = re.sub(r"（[^（）]*）|\([^()]*\)", "", cleaned)
+    cleaned = re.sub(
+        r"[。．；;，,、\s]+$", "", re.sub(r"(?i)\bn\s*/\s*a\b", "", cleaned)
+    ).strip()
+    if not cleaned or is_placeholder_cast_token(cleaned):
+        return set()
+    speakers: set[str] = set()
+    # Only explicit list separators split the cast: a space may sit inside one
+    # name (陈 默, Dr. Lin), so guessing from spacing splits or merges wrongly.
+    for raw_item in re.split(r"[、，,；;｜|/]+", cleaned):
+        normalized = " ".join(re.sub(r"[。．]+$", "", raw_item.strip()).strip().split())
+        if (
+            not is_placeholder_cast_token(normalized)
+            and len(normalized) <= MAX_SPEAKER_LENGTH
+            and FULLWIDTH_DIALOGUE_RE.fullmatch(f"{normalized}：占位") is not None
+        ):
+            speakers.add(normalized)
+    return speakers
+
+
+def is_latin_speaker_phrase(name: str) -> bool:
+    tokens = name.split()
+    if not (1 <= len(tokens) <= 4 and len(name) <= MAX_SPEAKER_LENGTH):
+        return False
+    has_latin = False
+    for ch in name:
+        if ch.isspace() or ch in ".-'’" or (ch.isascii() and ch.isdigit()):
+            continue
+        if ch.isalpha() and "LATIN" in unicodedata.name(ch, ""):
+            has_latin = True
+            continue
+        return False
+    return has_latin
+
+
+def is_plausible_auto_speaker(candidate: str, occurrences: int) -> bool:
+    """Structural-only speaker filter when no `人物：` is declared."""
+    name = " ".join(candidate.split())
+    if (
+        not name
+        or len(name) > MAX_SPEAKER_LENGTH
+        or name.startswith(("[", "【"))
+        or CLOCK_PREFIX_RE.match(name) is not None
+        or URL_SCHEME_NON_SPEAKER_RE.fullmatch(name) is not None
+        or BARE_INTEGER_RE.fullmatch(name) is not None
+        or DISQUALIFYING_SPEAKER_PUNCT_RE.search(name) is not None
+    ):
+        return False
+    if occurrences >= 2 or is_latin_speaker_phrase(name):
+        return True
+    return 1 <= len(re.sub(r"[\s.\-·・]", "", name)) <= 6
+
+
+def _starts_another_block(line: str) -> bool:
+    return (
+        DIALOGUE_LINE_RE.fullmatch(line) is not None
+        or ASCII_DIALOGUE_HEAD_RE.match(line) is not None
+        or PRODUCTION_TAG_RE.fullmatch(line) is not None
+        or ANY_TAG_RE.match(line) is not None
+        or MALFORMED_TAG_RE.match(line) is not None
+    )
+
+
+def discover_speakers(paragraphs: Iterable[str]) -> frozenset[str]:
+    """Speakers of a screenplay with no `人物：`, from its in-scene paragraphs.
+
+    A name counts once it opens a line with a full-width colon or a `[VO]` /
+    `[OS]` line, or opens two lines with any colon -- and still looks like a name.
+    """
+    counts: dict[str, int] = {}
+    strong: dict[str, int] = {}
+
+    def record(raw: str, is_strong: bool) -> None:
+        name = " ".join(raw.split())
+        counts[name] = counts.get(name, 0) + 1
+        if is_strong:
+            strong[name] = strong.get(name, 0) + 1
+
+    for raw in paragraphs:
+        paragraph = DIALOGUE_COMMENT_RE.sub("", raw).strip()
+        lines = [line.strip() for line in paragraph.splitlines() if line.strip()]
+        if len(lines) > 1 and any(_starts_another_block(line) for line in lines[1:]):
+            continue
+        tag = PRODUCTION_TAG_RE.fullmatch(paragraph)
+        if tag and tag.group("tag") in VOICED_TAGS:
+            voice = DIALOGUE_LINE_RE.fullmatch(tag.group("body"))
+            if voice:
+                record(voice.group("speaker"), True)
+        elif not (tag or ANY_TAG_RE.match(paragraph) or MALFORMED_TAG_RE.match(paragraph)):
+            fullwidth = FULLWIDTH_DIALOGUE_RE.fullmatch(paragraph)
+            if fullwidth is not None:
+                record(fullwidth.group("speaker"), True)
+            else:
+                either = DIALOGUE_LINE_RE.fullmatch(paragraph)
+                if either is not None:
+                    record(either.group("speaker"), False)
+
+    return frozenset(
+        name
+        for name, count in counts.items()
+        if (strong.get(name, 0) >= 1 or count >= 2) and is_plausible_auto_speaker(name, count)
+    )
+
+
+def spoken_line(
+    paragraph: str, speakers: Iterable[str]
+) -> Optional[tuple[str, re.Match[str]]]:
+    """`(tag, match)` when the paragraph is a spoken line, else None.
+
+    `tag` is `VO`, `OS` or `""`; the match carries `speaker`, `cue_fw` / `cue_hw`
+    and `text`. `[VO]` / `[OS]` lines speak whoever they name; a plain line only
+    when its speaker is one of `speakers`. A paragraph whose later line opens
+    another block lacks a separator and is not a spoken line.
+    """
+    active = frozenset(speakers)
+    text = DIALOGUE_COMMENT_RE.sub("", paragraph).strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) > 1:
+        for line in lines[1:]:
+            later = DIALOGUE_LINE_RE.fullmatch(line)
+            if (later is not None and later.group("speaker") in active) or (
+                FULLWIDTH_DIALOGUE_RE.fullmatch(line) is not None
+                or ASCII_DIALOGUE_HEAD_RE.match(line) is not None
+                or PRODUCTION_TAG_RE.fullmatch(line) is not None
+                or ANY_TAG_RE.match(line) is not None
+                or MALFORMED_TAG_RE.match(line) is not None
+            ):
+                return None
+    tag = PRODUCTION_TAG_RE.fullmatch(text)
+    if tag is not None:
+        if tag.group("tag") not in VOICED_TAGS:
+            return None
+        voice = DIALOGUE_LINE_RE.fullmatch(tag.group("body"))
+        return (tag.group("tag"), voice) if voice is not None else None
+    if ANY_TAG_RE.match(text) or MALFORMED_TAG_RE.match(text):
+        return None
+    plain = DIALOGUE_LINE_RE.fullmatch(text)
+    if plain is not None and plain.group("speaker") in active:
+        return ("", plain)
+    return None
+
+
+WORD_SCRIPTS = ("LATIN", "CYRILLIC", "GREEK")
+WORD_JOINERS = frozenset("'’-")
+_VOICED_CJK_PUNCT_RE = re.compile(r"[，。！？、；：「」『』《》【】￥…]")
+_VOICED_NUMERIC_CUE_RE = re.compile(r"[$€£¢%/!?.]")
+
+
+def strip_comments_and_format_chars(text: str) -> str:
+    return "".join(
+        ch for ch in DIALOGUE_COMMENT_RE.sub("", text) if unicodedata.category(ch) != "Cf"
+    )
+
+
+def spoken_characters(line: str) -> int:
+    """Characters on the page that are spoken: no whitespace, comments or directions.
+
+    This is the `dialogue_characters` the estimate reports and the dashboard
+    shows; `voiced_units` below is what pacing prices (punctuation is silent).
+    """
+    return len(
+        re.sub(r"\s", "", re.sub(r"（[^）]*）|\([^)]*\)", "", strip_comments_and_format_chars(line)))
+    )
+
+
+def is_word_letter(character: str) -> bool:
+    return character.isalpha() and any(
+        script in unicodedata.name(character, "") for script in WORD_SCRIPTS
+    )
+
+
+def voiced_units(line: str, *, prefer_words: bool = False) -> tuple[int, int]:
+    """What a speaker actually pronounces, as (characters, words).
+
+    Directions in brackets, whitespace, punctuation and symbols are silent;
+    Latin, Cyrillic and Greek count as words, everything else per character.
+    """
+    cleaned = strip_comments_and_format_chars(line)
+    text = "".join(
+        ch
+        for ch in unicodedata.normalize("NFC", re.sub(r"（[^）]*）|\([^)]*\)", "", cleaned))
+        if unicodedata.category(ch) != "Cf"
+    )
+    characters = words = 0
+    digit_runs: list[int] = []
+    position, length = 0, len(text)
+    while position < length:
+        character = text[position]
+        if is_word_letter(character) or character.isdigit():
+            end, has_letter, digits = position, False, 0
+            while end < length:
+                current = text[end]
+                if is_word_letter(current):
+                    has_letter = True
+                elif unicodedata.category(current).startswith("M"):
+                    pass
+                elif current.isdigit():
+                    digits += 1
+                elif (
+                    not has_letter
+                    and digits > 0
+                    and current in ".,"
+                    and end + 1 < length
+                    and text[end + 1].isdigit()
+                ):
+                    pass
+                elif not (
+                    current in WORD_JOINERS
+                    and end + 1 < length
+                    and (is_word_letter(text[end + 1]) or text[end + 1].isdigit())
+                ):
+                    break
+                end += 1
+            if has_letter:
+                words += 1
+            else:
+                digit_runs.append(digits)
+            position = end
+            continue
+        if not character.isspace() and unicodedata.category(character)[0] not in "PMSC":
+            characters += 1
+        position += 1
+    if (words and not characters) or (
+        not words
+        and not characters
+        and digit_runs
+        and _VOICED_CJK_PUNCT_RE.search(text) is None
+        and (prefer_words or _VOICED_NUMERIC_CUE_RE.search(text) is not None)
+    ):
+        words += len(digit_runs)
+    else:
+        characters += sum(digit_runs)
+    return characters, words
+# END SHARED: dialogue
 # `EP001-SC001` is the documented shape, but a project that scopes ids by season
 # writes `S01-EP001-SC001`. Both are one stable scene id, so the pattern takes
 # any hyphenated prefix rather than exactly one segment.
@@ -1071,18 +1352,21 @@ def _valid_scene_heading_id(line: str) -> Optional[str]:
     return match.group("scene")
 
 
-def _screenplay_dialogue(screenplay: str) -> set[str]:
-    """Every speaking character in 剧本.md, read the way screenplay_index.py reads it.
+_SCREENPLAY_FENCE_RE = re.compile(r"^[ \t\u3000]{0,3}(`{3,}|~{3,})")
 
-    Mirrors `_parse_screenplay` block by block: closed comments are stripped with
-    line preservation, and an unclosed comment ends the parse; a heading sets or
-    clears the scene (scene ids use FULL_SCENE_HEADING_RE); a paragraph runs
-    until a blank line, a heading or a comment and counts only inside a scene; a
-    later line that starts another block means a missing separator, so the
-    paragraph is not dialogue.
+
+def screenplay_paragraphs(screenplay: str) -> tuple[set[str], list[str]]:
+    """`人物：` names and in-scene paragraphs of 剧本.md, as the write skill splits them.
+
+    Closed comments are stripped with line preservation, and an unclosed comment
+    ends the parse; a heading sets or clears the scene (scene ids use
+    FULL_SCENE_HEADING_RE); a paragraph runs until a blank line, a heading or a
+    comment and counts only inside a scene. A `人物：` line counts before the
+    first scene or right under a scene heading.
     """
     screenplay = _strip_html_comments(screenplay)
-    speakers: set[str] = set()
+    cast: set[str] = set()
+    paragraphs: list[str] = []
     scene: Optional[str] = None
     seen_first_scene = False
     at_scene_head = False
@@ -1102,6 +1386,17 @@ def _screenplay_dialogue(screenplay: str) -> set[str]:
                 break
             index = end + 1
             continue
+        fence = _SCREENPLAY_FENCE_RE.match(raw_line)
+        if fence is not None:
+            # A fenced example is not screenplay: skip it, so a sample
+            # `人物：` inside it never becomes the cast (the estimate does the same).
+            marker = fence.group(1)
+            close = re.compile(rf"^[ \t\u3000]{{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t\u3000]*$")
+            index += 1
+            while index < len(lines) and close.match(lines[index]) is None:
+                index += 1
+            index += 1
+            continue
         if stripped.startswith("#"):
             if re.match(r"^##(?![#])", stripped):
                 seen_first_scene = True
@@ -1113,7 +1408,9 @@ def _screenplay_dialogue(screenplay: str) -> set[str]:
                     at_scene_head = False
             index += 1
             continue
-        if (not seen_first_scene or at_scene_head) and CAST_LINE_RE.match(raw_line):
+        cast_line = CAST_LINE_RE.match(raw_line)
+        if (not seen_first_scene or at_scene_head) and cast_line:
+            cast |= parse_cast_speakers(cast_line.group("body"))
             index += 1
             continue
         was_before_first_scene = not seen_first_scene
@@ -1124,22 +1421,32 @@ def _screenplay_dialogue(screenplay: str) -> set[str]:
             following = next_raw.strip()
             if not following or following.startswith(("#", "<!--")):
                 break
+            if _SCREENPLAY_FENCE_RE.match(next_raw) is not None:
+                break
             if was_before_first_scene and CAST_LINE_RE.match(next_raw):
                 break
             end += 1
         paragraph = [line.strip() for line in lines[index : end + 1]]
         index = end + 1
-        if scene is None or any(
-            SCREENPLAY_DIALOGUE_RE.fullmatch(line) or SCREENPLAY_BLOCK_START_RE.match(line)
-            for line in paragraph[1:]
-        ):
-            continue
-        text = "\n".join(paragraph)
-        match = SCREENPLAY_VOICE_TAG_RE.fullmatch(text) or SCREENPLAY_DIALOGUE_RE.fullmatch(
-            text
-        )
-        if match is not None and match.group("text").strip():
-            speakers.add(match.group("speaker"))
+        if scene is not None:
+            paragraphs.append("\n".join(paragraph))
+    return cast, paragraphs
+
+
+def screenplay_speakers(cast: set[str], paragraphs: list[str]) -> frozenset[str]:
+    """Who may speak with a plain colon: the declared cast, or the recurring names."""
+    return frozenset(cast) if cast else discover_speakers(paragraphs)
+
+
+def _screenplay_dialogue(screenplay: str) -> set[str]:
+    """Every speaking character in 剧本.md, read with the shared dialogue grammar."""
+    cast, paragraphs = screenplay_paragraphs(screenplay)
+    active = screenplay_speakers(cast, paragraphs)
+    speakers: set[str] = set()
+    for paragraph in paragraphs:
+        spoken = spoken_line(paragraph, active)
+        if spoken is not None and spoken[1].group("text").strip():
+            speakers.add(spoken[1].group("speaker"))
     return speakers
 
 
@@ -1782,10 +2089,6 @@ def _duration_format_error(owner: str, value: str) -> str:
 
 MIN_SPEECH_RATE = 1e-3
 SPEECH_RATE_WARN_RATIO = 1.35
-_WORD_SCRIPTS = ("LATIN", "CYRILLIC", "GREEK")
-_WORD_JOINERS = frozenset("'’-")
-_CJK_PUNCT_RE = re.compile(r"[，。！？、；：「」『』《》【】￥…]")
-_ASCII_NUMERIC_TOKEN_CUE_RE = re.compile(r"[$€£¢%/!?.]")
 _D_TAG_RE = re.compile(r"<d>([\s\S]*?)</d>", re.IGNORECASE)
 _D_LANG_PREFIX_RE = re.compile(r"^\s*\[[^\]\r\n]{1,32}\]\s*")
 _D_CONTROL_TAG_RE = re.compile(r"<(?:scenetrans|cutoff)\s*/?>", re.IGNORECASE)
@@ -1839,77 +2142,6 @@ def _declared_speech_rates(
         _positive_rate(pacing.get("spoken_characters_per_second")),
         _positive_rate(pacing.get("spoken_words_per_second")),
     )
-
-
-def _is_word_letter(character: str) -> bool:
-    return character.isalpha() and any(
-        script in unicodedata.name(character, "") for script in _WORD_SCRIPTS
-    )
-
-
-def _voiced_units(line: str) -> tuple[int, int]:
-    """Count actually voiced (characters, words) matching duration_estimate.py."""
-    text = "".join(
-        ch
-        for ch in unicodedata.normalize(
-            "NFC", re.sub(r"（[^）]*）|\([^)]*\)", "", line)
-        )
-        if unicodedata.category(ch) != "Cf"
-    )
-    characters = 0
-    words = 0
-    digit_runs: list[int] = []
-    position = 0
-    length = len(text)
-    while position < length:
-        character = text[position]
-        if _is_word_letter(character) or character.isdigit():
-            end = position
-            has_letter = False
-            digits = 0
-            while end < length:
-                current = text[end]
-                if _is_word_letter(current):
-                    has_letter = True
-                elif unicodedata.category(current).startswith("M"):
-                    pass
-                elif current.isdigit():
-                    digits += 1
-                elif (
-                    not has_letter
-                    and digits > 0
-                    and current in ".,"
-                    and end + 1 < length
-                    and text[end + 1].isdigit()
-                ):
-                    pass
-                elif not (
-                    current in _WORD_JOINERS
-                    and end + 1 < length
-                    and (_is_word_letter(text[end + 1]) or text[end + 1].isdigit())
-                ):
-                    break
-                end += 1
-            if has_letter:
-                words += 1
-            else:
-                digit_runs.append(digits)
-            position = end
-            continue
-        if not character.isspace() and unicodedata.category(character)[0] not in "PMSC":
-            characters += 1
-        position += 1
-    if (words and not characters) or (
-        not words
-        and not characters
-        and digit_runs
-        and _CJK_PUNCT_RE.search(text) is None
-        and _ASCII_NUMERIC_TOKEN_CUE_RE.search(text) is not None
-    ):
-        words += len(digit_runs)
-    else:
-        characters += sum(digit_runs)
-    return characters, words
 
 
 def _extract_spoken_lines(prompt: str) -> list[str]:
@@ -1996,7 +2228,7 @@ def _check_motion_speech_rates(
         voiced_chars = 0
         voiced_words = 0
         for line in utterances:
-            chars_count, words_count = _voiced_units(line)
+            chars_count, words_count = voiced_units(line)
             voiced_chars += chars_count
             voiced_words += words_count
         implied_seconds = 0.0

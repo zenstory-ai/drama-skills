@@ -572,7 +572,7 @@ class RelaxedGateContractTests(EpisodeCase):
 
         # ASCII-colon foreign dialogue is recognized in `_screenplay_dialogue`
         speakers = check._screenplay_dialogue(
-            "<!-- 场记注释 -->\n## EP001-SC001 外 · Pier · 夜\n\nElena: Stay back.\n\n12:30 灯亮。\n"
+            "<!-- 场记注释 -->\n人物：Elena\n\n## EP001-SC001 外 · Pier · 夜\n\nElena: Stay back.\n\n12:30 灯亮。\n"
         )
         self.assertEqual(speakers, {"Elena"})
 
