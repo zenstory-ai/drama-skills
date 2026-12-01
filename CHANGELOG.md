@@ -31,6 +31,7 @@
 
 ### Fixed
 
+- Seedance 2.5 方言更正参考素材上限：单次最多 30 张图、10 段视频、10 段音频（Flash 为 10 / 5 / 5），原写的 9 张图已过时。
 - MiniMax H3 方言更正 H3-Max 与 H3-Max-Turbo 的能力：两者同样支持参考模式（`full-reference`），并补充默认开启的提示词扩写参数 `prompt_expansion_mode`。
 - 外文借词估时丢字段与画面文字未计价标签口径不一致（`short-drama-write`）：修复 `duration_estimate.py` 在中文剧本夹带少量外文借词且仅声明 `spoken_characters_per_second` 时整项丢弃 `speech_seconds` / `speech_share` 的问题（现照常输出已计价发声时长并标记 `speech_partial: true`，同时保留 `untimed_speech` 提醒）；修复已声明 `on_screen_text_characters_per_second` 时 `counts.untimed_tag_lines` 仍残留 `画面文字`、与 `untimed.tag_lines` 口径不一致的问题。
 - 无编号单句定时字幕解析与复合过渡景别统计（`short-drama-edit`、`short-drama`）：修复 `edit_tool.py` 原仅支持 `- 字幕时间：` 而无法解析单句行内定时 `- 字幕：<起>-<止> <台词>`（含冒号入加粗写法）的问题，收紧时间窗正则并拦截冲突混用；修复 `creator_views.py` 漏计中文复合过渡景别（如 `中景缓推至近景`、`中景推至特写`、`全景推进至手部细节`）及英文近景/特写表达导致近景占比统计偏低的问题。
