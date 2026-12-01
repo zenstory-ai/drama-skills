@@ -62,3 +62,5 @@ license: MIT
 - Seedance 2.0 标记语法与三种互斥起点：[Seedance 2.0 提示词写法](references/seedance-2.0.md)
 - Seedance 2.5 时间戳分段、`任务类型` 与合生注意项：[Seedance 2.5 提示词写法](references/seedance-2.5.md)
 - Wan 3.0 自然指令、`图N` 编号与扩写开关：[Wan 3.0 提示词写法](references/wan-3.0.md)
+- Kling 4.0 四段结构、`@ImageN` 点名、智能分镜与音色：[Kling 4.0 提示词写法](references/kling-4.0.md)
+- MAGI-2 分段时间轴、首尾帧与参考互斥、增强开关：[MAGI-2 提示词写法](references/magi-2.md)

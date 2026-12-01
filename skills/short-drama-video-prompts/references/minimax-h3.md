@@ -80,7 +80,8 @@ non_diegetic_music: N/A
 
 ## 参数上限、对白与 Context-IR
 
-- **素材、画幅、字数与时长上限**：提示词正文上限 **7000 字符**；单次上限为 1 张首帧、1 张尾帧、9 张 `reference_image`、3 段 `reference_video`、3 段 `reference_audio`（音视频单段 2–15 秒且同类总长 ≤15 秒）；分辨率支持 `768P` / `2K`，画幅比例支持 `1:1`、`3:4`、`4:3`、`9:16`、`16:9`、`21:9`（图生与参考模式另支持 `adaptive`，纯文生须显式指定具体比例）。`MiniMax-H3` 的 `duration` 必填且支持 **4–15 秒任意整数**；`MiniMax-H3-Max` 支持 5–15 秒（480P/768P），仅支持文生与首尾帧，不支持 `full-reference`。
+- **素材、画幅、字数与时长上限**：提示词正文上限 **7000 字符**；单次上限为 1 张首帧、1 张尾帧、9 张 `reference_image`、3 段 `reference_video`、3 段 `reference_audio`（音视频单段 2–15 秒且同类总长 ≤15 秒）；分辨率支持 `480P` / `768P` / `2K`，画幅比例支持 `1:1`、`3:4`、`4:3`、`9:16`、`16:9`、`21:9`（图生与参考模式另支持 `adaptive`，纯文生须显式指定具体比例）。`MiniMax-H3` 的 `duration` 必填且支持 **4–15 秒任意整数**。
+- **`MiniMax-H3-Max` 与 `MiniMax-H3-Max-Turbo`**：与 H3 同样支持文生、首帧 / 首尾帧与 `full-reference` 三种模式，写法同上；时长 5–15 秒，分辨率 480P / 768P（不支持 2K）。两者另有 `extra.prompt_expansion_mode`（`disabled` / `balanced` / `quality`），默认 `balanced` 会扩写提示词，直连接口时传 `disabled`，或出片后核对逐字台词与切点。
 - **Context-IR**：提示词扩写接口本身不出视频，调生成接口仍须传 `duration`，启用扩写后核查逐字台词是否被改动。
 
 ### 对白说话人绑定与参考音频
@@ -91,6 +92,6 @@ non_diegetic_music: N/A
 官方依据（2026-09-07 核对）：
 - [Base 提示词指南](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/base-en.txt)：对白位置、说话人、语速描述、切镜时间戳与跨镜发声。
 - [Full-reference 指南](https://github.com/MiniMax-AI/MiniMax-H3/blob/main/skills/h3-prompt-writing/references/ref-en.txt)：六段结构、音频引用与复用语义。
-- [视频生成 API](https://platform.minimax.io/docs/api-reference/video-generation-v2-create)：必填时长、型号差异和输入模式互斥。
+- [视频生成 API](https://platform.minimax.io/docs/api-reference/video-generation-v2-create)：必填时长、型号差异和输入模式互斥（H3-Max 系列的模式、分辨率与 `prompt_expansion_mode` 于 2026-11-30 复核）。
 - [官方 CLI 的 H3 指南](https://github.com/MiniMax-AI/cli/blob/main/skill/h3-video/references/h3-video.md)：音频配合视觉参考，声画配合与生成后检查。
 - [Context-IR API](https://platform.minimax.io/docs/api-reference/video-generation-v2-h3-context-ir)：提示词增强和独立的时长输入。

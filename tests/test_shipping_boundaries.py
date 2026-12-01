@@ -51,6 +51,19 @@ ALLOWED_PROVIDER_URLS = {
         "https://docs.volcengine.com/docs/82379/1520757",
         "https://docs.volcengine.com/docs/82379/2607689",
     },
+    "skills/short-drama-video-prompts/references/kling-4.0.md": {
+        "https://kling.ai/document-api/api/usage-guide/kling-4-0.md",
+        "https://kling.ai/document-api/api/video/4-0/video-omni.md",
+        "https://kling.ai/document-api/api/video/4-0/image-to-video.md",
+        "https://kling.ai/document-api/api/usage-guide/kling-4-0-prompt-guide.md",
+        "https://kling.ai/document-api/api/video/4-0-flash/video-omni.md",
+    },
+    "skills/short-drama-video-prompts/references/magi-2.md": {
+        "https://platform.sand.ai/docs/create-generation/",
+        "https://platform.sand.ai/docs/ark-generations",
+        "https://sand.ai/blog/magi-2/",
+        "https://github.com/SandAI-org/MAGI-2-preview",
+    },
     "skills/short-drama-video-prompts/references/wan-3.0.md": {
         "https://help.aliyun.com/zh/model-studio/wan3-video-generation-api-reference",
         "https://platform.qianwenai.com/docs/developer-guides/video-generation/wan30-video",
