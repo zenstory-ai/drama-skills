@@ -148,7 +148,24 @@ MINIMAX_H3_REFERENCE_LIMITS = {
 }
 
 
-def _safe_detail(value: object) -> str | None:
+# BEGIN SHARED: error_detail
+# A provider's error text is shown only when it carries no location or secret:
+# no URL, no absolute path (`/etc/passwd`, `~/x`, a drive letter, a UNC share),
+# no bearer token, API key or credential assignment. A slash inside ordinary
+# text (`9/16`, `10/min`, `HTTP/1.1`) is not a path and stays.
+_UNSAFE_DETAIL_RE = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*://"
+    r"|(?<![\w./\\-])~?/[^\s/]"
+    r"|\b[A-Za-z]:[\\/]"
+    r"|\\\\[^\s\\]+\\"
+    r"|\bbearer\s+\S+|\bsk-[A-Za-z0-9_-]{8,}"
+    r"|\b(?:authorization|password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]",
+    re.IGNORECASE,
+)
+
+
+def safe_error_detail(value: object) -> str | None:
+    """One short line of provider error text, or None when it may not be shown."""
     if not isinstance(value, str):
         return None
     collapsed = " ".join(value.split())
@@ -156,18 +173,14 @@ def _safe_detail(value: object) -> str | None:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
         return None
-    # Any slash may be a path or URL, and a denylist of path roots always
-    # misses one (`/opt/app/secret.txt`); drop such details entirely.
-    if "/" in collapsed or "\\" in collapsed:
-        return None
-    if re.search(
-        r"\bbearer\s+\S+|\bsk-[A-Za-z0-9_-]{8,}"
-        r"|\b(?:authorization|password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]",
-        collapsed,
-        re.IGNORECASE,
-    ):
+    if _UNSAFE_DETAIL_RE.search(collapsed):
         return None
     return collapsed
+# END SHARED: error_detail
+
+
+def _safe_detail(value: object) -> str | None:
+    return safe_error_detail(value)
 
 
 def _safe_public_id(value: object) -> str | None:
@@ -543,7 +556,7 @@ def compile_seedance_payload(
             or _is_inline_reference(url)
         ):
             raise ValueError(
-                "Seedance reference URL must be HTTPS, asset:// or a base64 data URI"
+                "Seedance reference URL must use https, the asset scheme or a base64 data URI"
             )
         content.append({"type": field, field: {"url": url}, "role": role})
     body: dict[str, Any] = {"model": model.strip(), "content": content}
@@ -613,6 +626,10 @@ def _seedance_runtime_profile(
     return allowed_ratios, duration_range
 
 
+MINIMAX_PROMPT_EXPANSION_MODELS = frozenset({"MiniMax-H3-Max", "MiniMax-H3-Max-Turbo"})
+MINIMAX_PROMPT_EXPANSION_MODES = frozenset({"disabled", "balanced", "quality"})
+
+
 def compile_minimax_h3_payload(
     job: Mapping[str, Any],
     *,
@@ -640,7 +657,8 @@ def compile_minimax_h3_payload(
     if Path(job["outputs"][0]).suffix.casefold() != ".mp4":
         raise ValueError("MiniMax video adapter requires an MP4 target")
     parameters = _take(
-        parameters, {"duration", "ratio", "resolution", "prompt_language"}
+        parameters,
+        {"duration", "ratio", "resolution", "prompt_language", "prompt_expansion_mode"},
     )
     prompt_language = _pop_prompt_language(parameters)
 
@@ -732,7 +750,7 @@ def compile_minimax_h3_payload(
             or _is_inline_reference(url)
         ):
             raise ValueError(
-                "MiniMax reference URL must be HTTPS, mm_file:// or a base64 data URI"
+                "MiniMax reference URL must use https, the mm_file scheme or a base64 data URI"
             )
         field = MINIMAX_VIDEO_ROLES[role]
         content.append({"type": field, field: {"url": url}, "role": role})
@@ -756,6 +774,21 @@ def compile_minimax_h3_payload(
         if ratio.strip() == "adaptive" and len(content) == 1:
             raise ValueError("MiniMax text-to-video cannot use an adaptive ratio")
         body["ratio"] = ratio.strip()
+    expansion = parameters.get("prompt_expansion_mode")
+    if expansion is not None:
+        # Only the Max models take it; it rewrites the prompt by default
+        # (`balanced`), so a job that must keep verbatim dialogue sends `disabled`.
+        if model.strip() not in MINIMAX_PROMPT_EXPANSION_MODELS:
+            raise ValueError(
+                "prompt_expansion_mode is only accepted by "
+                + " and ".join(sorted(MINIMAX_PROMPT_EXPANSION_MODELS))
+            )
+        if expansion not in MINIMAX_PROMPT_EXPANSION_MODES:
+            raise ValueError(
+                "prompt_expansion_mode must be one of "
+                + ", ".join(sorted(MINIMAX_PROMPT_EXPANSION_MODES))
+            )
+        body["extra"] = {"prompt_expansion_mode": expansion}
     return body
 
 

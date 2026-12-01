@@ -321,6 +321,9 @@ def find_heading_lines(lines: list[str]) -> tuple[list[dict[str, Any]], int]:
     long_lines = 0
     for offset, line in enumerate(lines):
         candidate = line.removeprefix("\ufeff") if offset == 0 else line
+        # A CRLF source keeps `\r` on each line (offsets are counted on the raw
+        # text); the heading itself is read without it.
+        candidate = candidate.removesuffix("\r")
         match = CHAPTER_RE.match(candidate)
         if match is None:
             continue

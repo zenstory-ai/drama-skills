@@ -124,8 +124,7 @@ def canonical_slot_punctuation(value: str) -> str:
 # same questions, so `无(文生视频)` or `无(待补参考图：…)` cannot be text-to-video
 # for one stage and a broken declaration for the next.
 _NONE_BRACKETS = {"（": "）", "(": ")"}
-_PENDING_SUFFIX_RE = re.compile(r"[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
-_NO_EXTERNAL_RE = re.compile(r"无(?:外部参考)?(?:（[^）\n]+）|\([^)\n]+\))?(?:[；;][^\n]*)?。?")
+_PENDING_SUFFIX_RE = re.compile(r"[ \t]*[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
 
 
 def _mentions_slot(value: str) -> bool:
@@ -178,17 +177,34 @@ def has_pending_references(value: str) -> bool:
 
 def strip_pending_suffix(value: str) -> str:
     """The declaration without its trailing `；待补参考图：…` gap list."""
-    return _PENDING_SUFFIX_RE.sub("", value.strip())
+    return _PENDING_SUFFIX_RE.sub("", value.strip()).rstrip()
 
 
 def is_no_external_reference(value: str) -> bool:
     """An image prompt's 参考 that sends no picture: `无`, `无外部参考`, a note, a remark."""
     stripped = value.strip()
-    return (
-        not _mentions_slot(stripped)
-        and "待补参考图" not in stripped
-        and bool(_NO_EXTERNAL_RE.fullmatch(stripped))
-    )
+    if _mentions_slot(stripped) or "待补参考图" in stripped:
+        return False
+    if stripped.endswith("。"):
+        stripped = stripped[:-1].rstrip()
+    # The head ends at the first `；` outside brackets; a remark may follow it.
+    depth = 0
+    head = stripped
+    for index, ch in enumerate(stripped):
+        if ch in _NONE_BRACKETS:
+            depth += 1
+        elif ch in {"）", ")"} and depth > 0:
+            depth -= 1
+        elif ch in {"；", ";"} and depth == 0:
+            head = stripped[:index].rstrip()
+            break
+    for prefix in ("无外部参考", "无"):
+        if head.startswith(prefix):
+            rest = head[len(prefix):]
+            # The note follows the same rule as `none_note`: one bracket pair of
+            # either width, brackets inside it balanced.
+            return rest == "" or none_note("无" + rest) not in (None, "")
+    return False
 # END SHARED: ref_slots
 
 
@@ -760,6 +776,31 @@ def spoken_line(
     return None
 
 
+# A fenced example in 剧本.md is not screenplay. The opener follows CommonMark:
+# up to three spaces of indent, three or more backticks or tildes, and a
+# backtick fence whose info string contains a backtick is not a fence.
+SCREENPLAY_FENCE_OPEN_RE = re.compile(r"^[ \t\u3000]{0,3}(`{3,}|~{3,})([^\r\n]*)$")
+
+
+def fence_open(line_text: str) -> Optional[tuple[str, int]]:
+    """The fence character and length if `line_text` opens a fenced block."""
+    match = SCREENPLAY_FENCE_OPEN_RE.match(line_text)
+    if match is None or (match.group(1)[0] == "`" and "`" in match.group(2)):
+        return None
+    return match.group(1)[0], len(match.group(1))
+
+
+def fence_close(line_text: str, fence_char: str, min_length: int) -> bool:
+    """Whether `line_text` closes a fence opened with `fence_char` × `min_length`."""
+    return (
+        re.match(
+            rf"^[ \t\u3000]{{0,3}}{re.escape(fence_char)}{{{min_length},}}[ \t\u3000]*$",
+            line_text,
+        )
+        is not None
+    )
+
+
 WORD_SCRIPTS = ("LATIN", "CYRILLIC", "GREEK")
 WORD_JOINERS = frozenset("'’-")
 _VOICED_CJK_PUNCT_RE = re.compile(r"[，。！？、；：「」『』《》【】￥…]")
@@ -882,10 +923,27 @@ BLOCKING_HEADING_RE = re.compile(
     re.MULTILINE,
 )
 SCENE_ID_RE = re.compile(SCENE_ID_PATTERN)
-# The scene ids a 来源 field opens with: one id, or several joined by 、/，.
-LEADING_SCENES_RE = re.compile(
-    rf"{SCENE_ID_PATTERN}(?:[ \t\u3000]*[、,，][ \t\u3000]*{SCENE_ID_PATTERN})*(?![A-Za-z0-9-])"
+# BEGIN SHARED: scene_source
+# A `来源` field opens with the scene id this shot carries, or several joined by
+# 、/，; a quote or note after them is prose about the shot. Only that opening
+# list names sources, so 「紧接 EP001-SC001 的争吵」 does not add a scene. The
+# checker, the dashboard and the edit tool read it this way.
+SOURCE_SCENE_ID_PATTERN = r"(?:[A-Za-z0-9]+-)+SC[0-9]+"
+LEADING_SOURCE_SCENES_RE = re.compile(
+    rf"{SOURCE_SCENE_ID_PATTERN}(?:[ \t　]*[、,，][ \t　]*{SOURCE_SCENE_ID_PATTERN})*"
+    r"(?![A-Za-z0-9-])"
 )
+
+
+def leading_source_scenes(value: str) -> tuple[str, ...]:
+    """The scene ids a `来源` value opens with, in order; () if it opens with none."""
+    leading = LEADING_SOURCE_SCENES_RE.match(value.strip())
+    if leading is None:
+        return ()
+    return tuple(dict.fromkeys(re.findall(SOURCE_SCENE_ID_PATTERN, leading.group(0))))
+# END SHARED: scene_source
+# The scene ids a 来源 field opens with: one id, or several joined by 、/，.
+LEADING_SCENES_RE = LEADING_SOURCE_SCENES_RE
 # A quoted span of the source line, 「…」, 『…』, “…” or "...".
 QUOTE_RE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|\"[^\"]*\"")
 # A scene the storyboard decided not to film. SHT-01 has always allowed the
@@ -1352,9 +1410,6 @@ def _valid_scene_heading_id(line: str) -> Optional[str]:
     return match.group("scene")
 
 
-_SCREENPLAY_FENCE_RE = re.compile(r"^[ \t\u3000]{0,3}(`{3,}|~{3,})")
-
-
 def screenplay_paragraphs(screenplay: str) -> tuple[set[str], list[str]]:
     """`人物：` names and in-scene paragraphs of 剧本.md, as the write skill splits them.
 
@@ -1386,14 +1441,13 @@ def screenplay_paragraphs(screenplay: str) -> tuple[set[str], list[str]]:
                 break
             index = end + 1
             continue
-        fence = _SCREENPLAY_FENCE_RE.match(raw_line)
+        fence = fence_open(raw_line)
         if fence is not None:
             # A fenced example is not screenplay: skip it, so a sample
             # `人物：` inside it never becomes the cast (the estimate does the same).
-            marker = fence.group(1)
-            close = re.compile(rf"^[ \t\u3000]{{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t\u3000]*$")
+            fence_char, fence_length = fence
             index += 1
-            while index < len(lines) and close.match(lines[index]) is None:
+            while index < len(lines) and not fence_close(lines[index], fence_char, fence_length):
                 index += 1
             index += 1
             continue
@@ -1421,7 +1475,7 @@ def screenplay_paragraphs(screenplay: str) -> tuple[set[str], list[str]]:
             following = next_raw.strip()
             if not following or following.startswith(("#", "<!--")):
                 break
-            if _SCREENPLAY_FENCE_RE.match(next_raw) is not None:
+            if fence_open(next_raw) is not None:
                 break
             if was_before_first_scene and CAST_LINE_RE.match(next_raw):
                 break
@@ -2318,8 +2372,19 @@ def _check_delivery_groups(
         group_input = fields.get("输入参考图", "")
         if group_input:
             _references(group_input, group_id, project_root, errors, entries)
-            if not partial and _has_pending_references(group_input):
+            pending = _has_pending_references(group_input)
+            if not partial and pending:
                 errors.append(f"{group_id}: 仍有待补参考图，不能生成最终视频提示词")
+            elif (
+                not pending
+                and none_note(group_input) not in (None, "")
+                and not is_text_to_video(group_input)
+            ):
+                # The same rule as a MOTION entry: a group either binds real
+                # pictures or is text-to-video; 「无（由分镜承接）」 is neither.
+                errors.append(
+                    f"{group_id}: 分组输入参考图只能绑定真实参考图，或写「无」/「无（文生视频）」"
+                )
         listed = _group_members(fields.get("成员", ""))
         members = _unique(listed)
         if len(members) != len(listed):

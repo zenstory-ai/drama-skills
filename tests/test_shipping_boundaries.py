@@ -327,6 +327,43 @@ class ShippingBoundaryTests(unittest.TestCase):
                     findings.append(f"{path.relative_to(SUITE)}: {name}")
         self.assertEqual(findings, [], "machine paths shipped:\n" + "\n".join(findings))
 
+    def test_examples_are_portable_text_without_media_locators_or_placeholders(
+        self,
+    ) -> None:
+        """`examples/` is copied by creators as-is: plain UTF-8 text, nothing local."""
+
+        patterns = {
+            "URL": re.compile(r"\b(?:https?|file)://", re.IGNORECASE),
+            "machine path": re.compile(
+                r"(?<![\w.])/(?:Users|home|private|var|tmp)/|\b[A-Za-z]:[\\/]"
+            ),
+            "IPv4 address": re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"),
+            "unfilled placeholder": re.compile(r"<(?!!--)[^>\n]+>"),
+        }
+        text_suffixes = {".md", ".json", ".jsonl", ".txt"}
+        examples = [name for name in tracked_paths() if name.startswith("examples/")]
+        self.assertTrue(examples)
+        findings: list[str] = []
+        for relative in examples:
+            path = SUITE / relative
+            if path.is_symlink():
+                findings.append(f"{relative}: symlink")
+                continue
+            if path.suffix.lower() not in text_suffixes:
+                findings.append(f"{relative}: not a text example")
+                continue
+            try:
+                text = path.read_bytes().decode("utf-8")
+            except UnicodeDecodeError:
+                findings.append(f"{relative}: not UTF-8")
+                continue
+            if "\x00" in text:
+                findings.append(f"{relative}: NUL byte")
+            for label, pattern in patterns.items():
+                if pattern.search(text):
+                    findings.append(f"{relative}: {label}")
+        self.assertEqual(findings, [], "examples are not portable:\n" + "\n".join(findings))
+
     def test_deterministic_scripts_do_not_import_network_or_private_runtime_clients(
         self,
     ) -> None:

@@ -111,8 +111,7 @@ def canonical_slot_punctuation(value: str) -> str:
 # same questions, so `无(文生视频)` or `无(待补参考图：…)` cannot be text-to-video
 # for one stage and a broken declaration for the next.
 _NONE_BRACKETS = {"（": "）", "(": ")"}
-_PENDING_SUFFIX_RE = re.compile(r"[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
-_NO_EXTERNAL_RE = re.compile(r"无(?:外部参考)?(?:（[^）\n]+）|\([^)\n]+\))?(?:[；;][^\n]*)?。?")
+_PENDING_SUFFIX_RE = re.compile(r"[ \t]*[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
 
 
 def _mentions_slot(value: str) -> bool:
@@ -165,15 +164,32 @@ def has_pending_references(value: str) -> bool:
 
 def strip_pending_suffix(value: str) -> str:
     """The declaration without its trailing `；待补参考图：…` gap list."""
-    return _PENDING_SUFFIX_RE.sub("", value.strip())
+    return _PENDING_SUFFIX_RE.sub("", value.strip()).rstrip()
 
 
 def is_no_external_reference(value: str) -> bool:
     """An image prompt's 参考 that sends no picture: `无`, `无外部参考`, a note, a remark."""
     stripped = value.strip()
-    return (
-        not _mentions_slot(stripped)
-        and "待补参考图" not in stripped
-        and bool(_NO_EXTERNAL_RE.fullmatch(stripped))
-    )
+    if _mentions_slot(stripped) or "待补参考图" in stripped:
+        return False
+    if stripped.endswith("。"):
+        stripped = stripped[:-1].rstrip()
+    # The head ends at the first `；` outside brackets; a remark may follow it.
+    depth = 0
+    head = stripped
+    for index, ch in enumerate(stripped):
+        if ch in _NONE_BRACKETS:
+            depth += 1
+        elif ch in {"）", ")"} and depth > 0:
+            depth -= 1
+        elif ch in {"；", ";"} and depth == 0:
+            head = stripped[:index].rstrip()
+            break
+    for prefix in ("无外部参考", "无"):
+        if head.startswith(prefix):
+            rest = head[len(prefix):]
+            # The note follows the same rule as `none_note`: one bracket pair of
+            # either width, brackets inside it balanced.
+            return rest == "" or none_note("无" + rest) not in (None, "")
+    return False
 # END SHARED: ref_slots

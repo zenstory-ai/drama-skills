@@ -54,6 +54,20 @@ SHARED_TARGETS: dict[str, tuple[str, tuple[str, ...]]] = {
             "skills/short-drama/scripts/creator_views.py",
         ),
     ),
+    "error_detail": (
+        "src/_shared/error_detail.py",
+        (
+            "skills/short-drama-produce/scripts/provider_adapters.py",
+            "skills/short-drama-produce/scripts/production_tool.py",
+        ),
+    ),
+    "scene_source": (
+        "src/_shared/scene_source.py",
+        (
+            "skills/short-drama/scripts/creator_markdown_check.py",
+            "skills/short-drama-edit/scripts/edit_tool.py",
+        ),
+    ),
 }
 
 

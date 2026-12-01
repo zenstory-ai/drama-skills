@@ -463,6 +463,31 @@ def spoken_line(
     return None
 
 
+# A fenced example in 剧本.md is not screenplay. The opener follows CommonMark:
+# up to three spaces of indent, three or more backticks or tildes, and a
+# backtick fence whose info string contains a backtick is not a fence.
+SCREENPLAY_FENCE_OPEN_RE = re.compile(r"^[ \t\u3000]{0,3}(`{3,}|~{3,})([^\r\n]*)$")
+
+
+def fence_open(line_text: str) -> Optional[tuple[str, int]]:
+    """The fence character and length if `line_text` opens a fenced block."""
+    match = SCREENPLAY_FENCE_OPEN_RE.match(line_text)
+    if match is None or (match.group(1)[0] == "`" and "`" in match.group(2)):
+        return None
+    return match.group(1)[0], len(match.group(1))
+
+
+def fence_close(line_text: str, fence_char: str, min_length: int) -> bool:
+    """Whether `line_text` closes a fence opened with `fence_char` × `min_length`."""
+    return (
+        re.match(
+            rf"^[ \t\u3000]{{0,3}}{re.escape(fence_char)}{{{min_length},}}[ \t\u3000]*$",
+            line_text,
+        )
+        is not None
+    )
+
+
 WORD_SCRIPTS = ("LATIN", "CYRILLIC", "GREEK")
 WORD_JOINERS = frozenset("'’-")
 _VOICED_CJK_PUNCT_RE = re.compile(r"[，。！？、；：「」『』《》【】￥…]")
@@ -983,8 +1008,13 @@ _SPEC_SECONDS = re.compile(r"(?:约|大约)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒|
 _SPEC_MINUTES = re.compile(
     r"(?:约|大约)?\s*([0-9]+)\s*(?:分钟?|min)\s*(?:([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒)?)?", re.I
 )
-_SPEC_CLOCK = re.compile(r"([0-9]+)[:：]([0-5][0-9](?:\.[0-9]+)?)")
+_SPEC_CLOCK = re.compile(r"(?:约|大约)?\s*([0-9]+)[:：]([0-5][0-9](?:\.[0-9]+)?)")
 _SPEC_NUMBER = r"[+-]?[0-9]+(?:\.[0-9]+)?"
+# A unit is followed by anything but another Latin letter: `-1 dBTP上限` reads,
+# `\b` would not (a CJK character is a word character to `re`). A `± 1`
+# tolerance after the target is allowed and not used.
+_UNIT_END = r"(?![A-Za-z])"
+_TOLERANCE = r"(?:\s*±\s*[0-9]+(?:\.[0-9]+)?)?"
 
 
 def strip_parentheticals(value: str) -> str:
@@ -1023,6 +1053,14 @@ def parse_spec_seconds(value: str) -> float:
     )
 
 
+def _search_first(pattern: str, texts: tuple[str, ...]) -> re.Match[str] | None:
+    for text in texts:
+        found = re.search(pattern, text, re.I)
+        if found:
+            return found
+    return None
+
+
 def read_delivery_field(name: str, value: str) -> dict[str, Any]:
     """What one 交付规格 field sets: keys among target / lufs / true_peak / burn /
     grain / shot_match / frame / fps. An unrelated field sets nothing."""
@@ -1030,8 +1068,10 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
         return {"target": parse_spec_seconds(value)}
     if name == "交付响度":
         value = value.translate(_MINUS_SIGNS)
+        # Body text first: a number in a （…） note is a remark, not the target.
+        texts = (strip_parentheticals(value), value)
         found: dict[str, Any] = {}
-        peak = re.search(rf"({_SPEC_NUMBER})\s*dBTP\b", value, re.I)
+        peak = _search_first(rf"({_SPEC_NUMBER}){_TOLERANCE}\s*dBTP{_UNIT_END}", texts)
         if peak:
             parsed_peak = float(peak.group(1))
             low, high = TRUE_PEAK_RANGE_DBTP
@@ -1040,12 +1080,12 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
                     f"交付响度的真峰 {parsed_peak:g} dBTP 超出允许范围（{low:g} 到 {high:g} dBTP）"
                 )
             found["true_peak"] = parsed_peak
-        lufs = re.search(rf"({_SPEC_NUMBER})\s*LUFS\b", value, re.I)
+        lufs = _search_first(rf"({_SPEC_NUMBER}){_TOLERANCE}\s*LUFS{_UNIT_END}", texts)
         if lufs:
             loudness = float(lufs.group(1))
         else:
             outside = re.sub(
-                rf"{_SPEC_NUMBER}\s*dBTP\b", " ", strip_parentheticals(value), flags=re.I
+                rf"{_SPEC_NUMBER}{_TOLERANCE}\s*dBTP{_UNIT_END}", " ", texts[0], flags=re.I
             )
             bare = re.search(_SPEC_NUMBER, outside)
             if bare is None:
@@ -1059,9 +1099,9 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
         found["lufs"] = loudness
         return found
     if name == "字幕":
-        return {"burn": value.strip() != "无" and "不烧" not in value}
+        return {"burn": spec_value(value) != "无" and "不烧" not in value}
     if name == "颗粒":
-        if value.strip() in {"无", "不加"}:
+        if spec_value(value) in {"无", "不加"}:
             return {"grain": None}
         amount_text = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", spec_value(value))
         if amount_text is None:
@@ -1073,15 +1113,21 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
             )
         return {"grain": amount or None}
     if name == "接镜匹配":
-        return {"shot_match": value.strip() not in {"无", "关"}}
+        return {"shot_match": spec_value(value) not in {"无", "关"}}
     if name == "画幅与帧率":
         result: dict[str, Any] = {}
-        size = re.search(r"([0-9]{2,5})\s*[×x*]\s*([0-9]{2,5})", value)
+        size = re.search(r"([0-9]{2,5})\s*[×xX*]\s*([0-9]{2,5})", value)
         if size:
-            result["frame"] = (int(size.group(1)), int(size.group(2)))
+            width, height = int(size.group(1)), int(size.group(2))
+            if width <= 0 or height <= 0:
+                raise ValueError(f"画幅「{size.group(0)}」的宽高必须大于 0")
+            result["frame"] = (width, height)
         rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:fps|帧)", value, re.I)
         if rate:
-            result["fps"] = float(rate.group(1))
+            fps = float(rate.group(1))
+            if fps <= 0:
+                raise ValueError(f"帧率「{rate.group(0)}」必须大于 0")
+            result["fps"] = fps
         if not result:
             raise ValueError(f"看不懂画幅与帧率「{value.strip()}」；写成如 1080×1920 · 24fps")
         return result
@@ -3394,11 +3440,32 @@ def _heading_fields(path: Path, heading: re.Pattern[str], field: str) -> dict[st
     return found
 
 
+# BEGIN SHARED: scene_source
+# A `来源` field opens with the scene id this shot carries, or several joined by
+# 、/，; a quote or note after them is prose about the shot. Only that opening
+# list names sources, so 「紧接 EP001-SC001 的争吵」 does not add a scene. The
+# checker, the dashboard and the edit tool read it this way.
+SOURCE_SCENE_ID_PATTERN = r"(?:[A-Za-z0-9]+-)+SC[0-9]+"
+LEADING_SOURCE_SCENES_RE = re.compile(
+    rf"{SOURCE_SCENE_ID_PATTERN}(?:[ \t　]*[、,，][ \t　]*{SOURCE_SCENE_ID_PATTERN})*"
+    r"(?![A-Za-z0-9-])"
+)
+
+
+def leading_source_scenes(value: str) -> tuple[str, ...]:
+    """The scene ids a `来源` value opens with, in order; () if it opens with none."""
+    leading = LEADING_SOURCE_SCENES_RE.match(value.strip())
+    if leading is None:
+        return ()
+    return tuple(dict.fromkeys(re.findall(SOURCE_SCENE_ID_PATTERN, leading.group(0))))
+# END SHARED: scene_source
+
+
 def _shot_scenes(shot: Optional[str], sources: dict[str, str]) -> tuple[str, ...]:
+    """The scene ids the shot's `来源` opens with; a note naming another scene is prose."""
     if not shot:
         return ()
-    unquoted = QUOTED_SPAN.sub(" ", sources.get(shot, ""))
-    return tuple(dict.fromkeys(SCENE_ID.findall(unquoted)))
+    return leading_source_scenes(sources.get(shot, ""))
 
 
 def _scene_keys(episode: Path, cuts: Sequence[Cut]) -> list[Optional[tuple[str, ...]]]:
