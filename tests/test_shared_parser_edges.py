@@ -198,7 +198,12 @@ class AudioSlotTests(unittest.TestCase):
 
 
 class ErrorDetailTests(unittest.TestCase):
-    SHOWN = ("ratio must be 9/16 or 16:9", "rate limit 10/min", "HTTP/1.1 503 Service Unavailable")
+    SHOWN = (
+        "ratio must be 9/16 or 16:9",
+        "rate limit 10/min",
+        "HTTP/1.1 503 Service Unavailable",
+        "use either both width/height or size",
+    )
     HIDDEN = (
         "error at /etc/passwd",
         "file /opt/app/secret.txt missing",
@@ -208,6 +213,8 @@ class ErrorDetailTests(unittest.TestCase):
         "fetch https://api.example/v1 failed",
         "token at ~/keys/a",
         'path="/var/x"',
+        "cannot read “/private/project/secret.txt”",
+        "cannot read `/srv/app/key.pem`",
         "Authorization: Bearer abcdef",
     )
 

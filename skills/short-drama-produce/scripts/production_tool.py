@@ -2253,7 +2253,7 @@ def _generic_adapter_error(
 # text (`9/16`, `10/min`, `HTTP/1.1`) is not a path and stays.
 _UNSAFE_DETAIL_RE = re.compile(
     r"[A-Za-z][A-Za-z0-9+.-]*://"
-    r"|(?:^|(?<=[\s\"'(\[<=,:：（「]))~?/[^\s/]"
+    r"|(?<![\w./\\-])~?/[^\s/]"
     r"|\b[A-Za-z]:[\\/]"
     r"|\\\\[^\s\\]+\\"
     r"|\bbearer\s+\S+|\bsk-[A-Za-z0-9_-]{8,}"
