@@ -645,46 +645,6 @@ class SuiteAnatomyTests(unittest.TestCase):
         self.assertIn("text_policy", prop)
 
 
-class DiagnosticCatalogueTests(unittest.TestCase):
-    """Every public checker code must appear in its skill's public guidance.
-
-    Retired JSON fixture checkers remain executable for maintainer regression,
-    but creator-first SKILL.md files must not advertise their diagnostics.
-    """
-
-    CODE_RE = re.compile(r'_finding\(\s*"([A-Z][A-Z0-9]*_[A-Z0-9_]+)"')
-
-    def emitted_codes(self, scripts: set[Path]) -> set[str]:
-        codes: set[str] = set()
-        for script in sorted(scripts):
-            codes |= set(self.CODE_RE.findall(script.read_text(encoding="utf-8")))
-        return codes
-
-    def test_every_emitted_code_is_catalogued(self) -> None:
-        for skill in sorted((SUITE / "skills").iterdir()):
-            if not skill.is_dir():
-                continue
-            skill_md = skill / "SKILL.md"
-            linked_scripts = {
-                (skill / target).resolve()
-                for target in local_markdown_targets(skill_md)
-                if target.endswith(".py") and (skill / target).is_file()
-            }
-            emitted = self.emitted_codes(linked_scripts)
-            if not emitted:
-                continue
-            catalogue = "\n".join(
-                path.read_text(encoding="utf-8") for path in sorted(skill.rglob("*.md"))
-            )
-            missing = sorted(code for code in emitted if code not in catalogue)
-            with self.subTest(skill=skill.name):
-                self.assertEqual(
-                    missing,
-                    [],
-                    f"{skill.name} emits codes no reference document lists",
-                )
-
-
 class MarkdownBoldRunTests(unittest.TestCase):
     """A bold run must actually render as bold on GitHub.
 

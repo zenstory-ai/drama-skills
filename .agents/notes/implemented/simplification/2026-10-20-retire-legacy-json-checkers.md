@@ -31,3 +31,5 @@ Status: implemented
 - **收益**：创作者与第三方工作流在技能里只会遇到 `creator_markdown_check.py` 一套结构检查；审查技能不再附带与自身格式相反的脚本；带季前缀的项目在写作、跨文档检查与剪辑三处读到同一个场景 ID。
 - **代价**：五个技能失去 selftest；`tests/test_workflow_evaluation.py` 的发布闸门仍验证旧结构格式，五文档格式的完整实跑需要另行补上。技能包内容变化，ClawHub 版本与 `packageDigest` 在发版时按 `.clawhub/README.md` 更新。
 - **验证**：全量 unittest 与 ruff 通过；新增场景 ID 前缀与示例配对两条行为测试，在未修复的代码/文档上各自失败。
+
+后续：2026-11-30 起 `tests/legacy/` 与旧格式回归已整体删除，见 [删除 tests/legacy 与旧格式回归](2026-11-30-remove-legacy-test-checkers.md)。

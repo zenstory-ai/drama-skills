@@ -1,52 +1,21 @@
-"""Semantic references must name something that is actually there.
+"""Pointers in shipped templates must name fields their target schema carries.
 
 A reference that names a real file can still point at nothing: ``field`` can
 name a key the target record does not carry, ``projected_fields`` can name a
 contract field that was removed, and ``source_step_pointer`` can name a causal
-step that no longer exists. None of that is caught by checking that the
-*artifact* exists, which is all the reference resolver does.
-
-This is not hypothetical. Shrinking the episode map removed the single-step
-``causal_escalation`` field and left eight episode cards pointing at
-``/causal_escalation/0``. Every existing test stayed green; the dangling
-pointers were found by reading. This module is the test that would have caught
-them.
-
-It runs over the golden project because that is the one complete, fully
-resolvable project in the repository. Templates point at ``剧集/<EP>/...``
-placeholders that resolve to nothing by design, so they are out of scope here.
+step that no longer exists. Checking that the *artifact* exists catches none of
+that. SKILL.md tells the writer to copy these templates, so a dangling pointer
+in a template becomes a dangling pointer in every project.
 """
 
 from __future__ import annotations
 
-import contextlib
-import importlib.util
-import io
 import json
-import os
-import subprocess
-import sys
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
-from unittest import mock
 
 SUITE = Path(__file__).resolve().parents[1]
-GOLDEN = SUITE / "examples/golden-project"
-
-
-def _load_compact_refs() -> Any:
-    tool_path = SUITE / "tools/compact_refs.py"
-    spec = importlib.util.spec_from_file_location("test_compact_refs_module", tool_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module
-
-
-compact_refs = _load_compact_refs()
 
 # Keys whose value is a JSON pointer into the artifact the same object (or its
 # enclosing record) references.
@@ -113,57 +82,6 @@ def resolve_reference(reference: Any, sources: dict[str, Any]) -> dict[str, Any]
         return merged
     if isinstance(reference.get("artifact"), str):
         return dict(reference)
-    return None
-
-
-def identity_key(records: list[Any]) -> set[str]:
-    """The key that identifies a record, as opposed to one that points elsewhere.
-
-    Records carry several ``*_id`` fields: an occurrence has ``occurrence_id``
-    but also ``episode_id`` and ``scene_id``, and an acceptance has
-    ``decision_id`` alongside ``artifact_id``. Matching any ``*_id`` would let a
-    reference resolve against some other record's *foreign key* and report a
-    dangling reference as fine -- the exact failure this module exists to catch.
-
-    An identity key is unique among the records that carry it. Foreign keys
-    repeat -- many occurrences share one ``episode_id`` -- so they are excluded.
-    A file may hold more than one record type (a screenplay index opens with a
-    meta record and continues with blocks), so candidates are gathered from
-    every record rather than from the first one.
-
-    Limitation worth knowing: a foreign key that happens to be unique *and*
-    present on every record of its type is indistinguishable from a co-identity
-    without a schema. Acceptance records are the real case -- each decision is
-    about exactly one artifact, so ``artifact_id`` is unique and total. Treating
-    it as an identity is right there; if a genuine foreign key ever acquires
-    that shape, this resolver would accept a reference to it.
-    """
-    rows = [record for record in records if isinstance(record, dict)]
-    keys = {key for row in rows for key in row if key.endswith("_id")}
-    identities = set()
-    for key in keys:
-        carriers = [row for row in rows if isinstance(row.get(key), str)]
-        if not carriers:
-            continue
-        values = [row[key] for row in carriers]
-        if len(set(values)) != len(values):
-            continue  # repeats, so it points at something else
-        # A key carried by only some records of a type is a foreign key on those
-        # records, not the identity of the type.
-        same_shape = [row for row in rows if row.get("record_type") == carriers[0].get("record_type")]
-        if len(carriers) == len(same_shape):
-            identities.add(key)
-    return identities
-
-
-def record_by_id(records: list[Any], record_id: str) -> Any:
-    identities = identity_key(records)
-    for record in records:
-        if not isinstance(record, dict):
-            continue
-        for key in identities:
-            if record.get(key) == record_id:
-                return record
     return None
 
 
@@ -243,81 +161,6 @@ def iter_pointer_claims(path: Path):
     return claims
 
 
-class ReferenceIntegrityTests(unittest.TestCase):
-    def test_every_semantic_pointer_resolves_in_its_target(self) -> None:
-        checked = 0
-        for path in sorted(GOLDEN.rglob("*")):
-            if not path.is_file() or path.suffix not in {".json", ".jsonl"}:
-                continue
-            for location, artifact, record_id, pointer in iter_pointer_claims(path):
-                target = GOLDEN / artifact
-                where = f"{path.relative_to(GOLDEN)}:{location} -> {artifact}"
-                self.assertTrue(target.is_file(), f"{where}: target file is missing")
-                records = data_records(target)
-                if record_id is not None and not records:
-                    continue
-                if record_id is not None:
-                    document = record_by_id(records, str(record_id))
-                    self.assertIsNotNone(document, f"{where}#{record_id}: no such record")
-                elif len(records) == 1:
-                    document = records[0]
-                else:
-                    # A pointer into a multi-record file without naming the
-                    # record cannot be checked; the reference itself is the
-                    # defect, and the shape tests already report it.
-                    continue
-                checked += 1
-                self.assertTrue(
-                    pointer_resolves(document, pointer),
-                    f"{where}{'#' + str(record_id) if record_id else ''}: "
-                    f"{pointer} names nothing in the target",
-                )
-        self.assertGreater(checked, 0, "no semantic pointers were checked")
-
-    def test_every_record_id_reference_names_a_real_record(self) -> None:
-        checked = 0
-        for path in sorted(GOLDEN.rglob("*")):
-            if not path.is_file() or path.suffix not in {".json", ".jsonl"}:
-                continue
-            docs = documents(path)
-            sources = declared_sources(docs)
-
-            def walk(
-                node: Any,
-                cursor: str,
-                *,
-                _sources: dict[str, dict[str, Any]] = sources,
-                _path: Path = path,
-            ) -> None:
-                nonlocal checked
-                if isinstance(node, dict):
-                    resolved = resolve_reference(node, _sources)
-                    record_id = node.get("record_id")
-                    if resolved and isinstance(record_id, str):
-                        artifact = resolved.get("artifact")
-                        if isinstance(artifact, str):
-                            target = GOLDEN / artifact
-                            where = f"{_path.relative_to(GOLDEN)}:{cursor} -> {artifact}"
-                            self.assertTrue(target.is_file(), f"{where}: missing target")
-                            records = data_records(target)
-                            if not records:
-                                return
-                            checked += 1
-                            self.assertIsNotNone(
-                                record_by_id(records, record_id),
-                                f"{where}#{record_id}: no such record",
-                            )
-                    for key, child in node.items():
-                        walk(child, f"{cursor}/{key}", _sources=_sources, _path=_path)
-                elif isinstance(node, list):
-                    for index, child in enumerate(node):
-                        walk(child, f"{cursor}/{index}", _sources=_sources, _path=_path)
-
-            for index, document in enumerate(docs):
-                walk(document, f"#doc{index}")
-        self.assertGreater(checked, 0, "no record references were checked")
-
-
 # Artifact basename -> the repository sample that defines its schema.
 # Samples may be current skill assets or test-only authoring records. The
 # episode path is a placeholder, but its schema remains checkable by basename.
@@ -358,10 +201,10 @@ GENERATED_TARGETS = {
 class ShippedTemplateReferenceTests(unittest.TestCase):
     """Templates that name a real schema path must resolve against it.
 
-    The golden-project tests skip templates because their ``剧集/<EP>/...``
-    references are placeholders that resolve to nothing by design. That excuse
-    does not cover the schema those placeholders point into, which is fixed and
-    ships in this repository. SKILL.md tells the writer to copy the template, so
+    A template's ``剧集/<EP>/...`` references are placeholders that resolve to
+    nothing by design. That does not cover the schema those placeholders point
+    into, which is fixed and ships in this repository. SKILL.md tells the writer
+    to copy the template, so
     a pointer naming a removed field is not a placeholder, it is an instruction
     to produce a dangling reference.
 
@@ -527,140 +370,6 @@ class ShippedTemplateReferenceTests(unittest.TestCase):
         for record in data_records(SUITE / "skills" / SCHEMA_TEMPLATES["episode-map.jsonl"]):
             walk(record, "")
         self.assertEqual(concrete, [])
-
-
-class CompactRefsMigrationSafetyTests(unittest.TestCase):
-    @staticmethod
-    def _expandable_payload() -> str:
-        return (
-            json.dumps(
-                {
-                    "upstream_refs": [
-                        {
-                            "owner": "short-drama",
-                            "artifact": "short-drama.json",
-                            "record_id": f"R{i}",
-                        }
-                        for i in range(1, 4)
-                    ]
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-            + "\n"
-        )
-
-    def test_migrate_leaves_no_partial_writes_when_later_file_has_broken_reference(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            proj = Path(directory) / "proj"
-            ep_dir = proj / "剧集/EP001"
-            ep_dir.mkdir(parents=True)
-            (proj / "short-drama.json").write_text('{"title": "测试"}\n', encoding="utf-8")
-
-            first = ep_dir / "a.json"
-            second = ep_dir / "z.json"
-            original_first = self._expandable_payload().encode("utf-8")
-            original_second = (
-                json.dumps(
-                    {"upstream_ref": {"src": "undeclared"}},
-                    ensure_ascii=False,
-                    indent=2,
-                )
-                + "\n"
-            ).encode("utf-8")
-            first.write_bytes(original_first)
-            second.write_bytes(original_second)
-
-            stdout, stderr = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                rc = compact_refs.main(["--migrate", str(proj)])
-
-            self.assertEqual(rc, 1)
-            self.assertIn("REF_SRC_IS_NOT_DECLARED", stderr.getvalue())
-            self.assertEqual(first.read_bytes(), original_first)
-            self.assertEqual(second.read_bytes(), original_second)
-
-    def test_migrate_rolls_back_earlier_atomic_writes_when_later_replace_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            proj = Path(directory) / "proj"
-            ep_dir = proj / "剧集/EP001"
-            ep_dir.mkdir(parents=True)
-            (proj / "short-drama.json").write_text('{"title": "测试"}\n', encoding="utf-8")
-
-            first = ep_dir / "a.json"
-            second = ep_dir / "z.json"
-            original_bytes = self._expandable_payload().encode("utf-8")
-            first.write_bytes(original_bytes)
-            second.write_bytes(original_bytes)
-
-            real_replace = os.replace
-            failed_once = False
-
-            def flaky_replace(src: Any, dst: Any) -> None:
-                nonlocal failed_once
-                if Path(dst) == second and not failed_once:
-                    failed_once = True
-                    raise OSError("simulated atomic replace failure on z.json")
-                real_replace(src, dst)
-
-            stderr = io.StringIO()
-            with (
-                mock.patch("os.replace", side_effect=flaky_replace),
-                contextlib.redirect_stderr(stderr),
-            ):
-                rc = compact_refs.migrate(proj)
-
-            self.assertEqual(rc, 1)
-            self.assertIn("simulated atomic replace failure", stderr.getvalue())
-            self.assertEqual(first.read_bytes(), original_bytes)
-            self.assertEqual(second.read_bytes(), original_bytes)
-            leftovers = [entry.name for entry in ep_dir.iterdir() if entry.name.endswith(".tmp")]
-            self.assertEqual(leftovers, [])
-
-    def test_cli_returns_clean_exit_code_1_on_symlinked_input_without_traceback(self) -> None:
-        tool = SUITE / "tools/compact_refs.py"
-        with tempfile.TemporaryDirectory() as directory:
-            base = Path(directory)
-            outside = base / "outside.json"
-            outside.write_text('{"secret": true}\n', encoding="utf-8")
-
-            proj = base / "proj"
-            proj.mkdir()
-            (proj / "short-drama.json").write_text('{"title": "测试"}\n', encoding="utf-8")
-            try:
-                (proj / "linked.json").symlink_to(outside)
-            except (OSError, NotImplementedError) as exc:
-                self.skipTest(f"symlinks unavailable: {exc}")
-
-            for flag in ("--check", "--migrate"):
-                proc = subprocess.run(
-                    [sys.executable, "-B", str(tool), flag, str(proj)],
-                    cwd=base,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(proc.returncode, 1, f"{flag}: {proc.stderr}")
-                self.assertNotIn("Traceback", proc.stderr)
-                self.assertIn("SYMLINK_NOT_ALLOWED", proc.stdout + proc.stderr)
-
-            (proj / "linked.json").unlink()
-            link_parent = base / "link-parent"
-            try:
-                link_parent.symlink_to(base, target_is_directory=True)
-            except (OSError, NotImplementedError) as exc:
-                self.skipTest(f"symlinks unavailable: {exc}")
-            for flag in ("--check", "--migrate"):
-                proc = subprocess.run(
-                    [sys.executable, "-B", str(tool), flag, "link-parent/proj"],
-                    cwd=base,
-                    check=False,
-                    capture_output=True,
-                    text=True,
-                )
-                self.assertEqual(proc.returncode, 1, f"{flag}: {proc.stderr}")
-                self.assertNotIn("Traceback", proc.stderr)
-                self.assertIn("error:", proc.stderr)
 
 
 if __name__ == "__main__":
