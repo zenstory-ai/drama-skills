@@ -163,7 +163,9 @@ def _parse_cast_speakers(raw_body: str) -> set[str]:
     if not cleaned or _is_placeholder_cast_token(cleaned):
         return set()
     speakers: set[str] = set()
-    for raw_item in re.split(r"[、，,；;｜|/]+|(?<![A-Za-z.\-])\s+(?![A-Za-z])", cleaned):
+    # Only explicit list separators split the cast: a space may sit inside one
+    # name (陈 默, Dr. Lin), so guessing from spacing splits or merges wrongly.
+    for raw_item in re.split(r"[、，,；;｜|/]+", cleaned):
         normalized = " ".join(re.sub(r"[。．]+$", "", raw_item.strip()).strip().split())
         if (
             not _is_placeholder_cast_token(normalized)
@@ -522,14 +524,19 @@ def parse_script_blocks(
     items, structural_issues, cast_speakers = _scan_structure(
         _decode_lines(screenplay), cast_as_speaker="人物" in (explicit | extra)
     )
-    base = frozenset(cast_speakers | explicit) if (speakers is not None or cast_speakers) else _discover_script_speakers(items)
+    declared = speakers is not None or bool(cast_speakers)
+    base = frozenset(cast_speakers | explicit) if declared else _discover_script_speakers(items)
     blocks, issues = _classify_items(items, structural_issues, base | extra)
-    review = {
+    review: dict[str, Any] = {
         "review_status": "review_required" if issues else "clean",
         "source_issue_count": len(issues),
         "needs_human_review": bool(issues),
         "issue_codes": sorted({str(issue["issue_code"]) for issue in issues if "issue_code" in issue}),
     }
+    if not declared and base:
+        # Guessed from colon lines, so a label such as 字幕 or 手机屏幕 can be
+        # among them; the report lists them instead of counting them silently.
+        review["auto_discovered_speakers"] = sorted(base)
     return blocks, review
 
 
@@ -754,6 +761,12 @@ def estimate(
         target = project["format"].get("target_seconds_per_episode")
 
     result: dict[str, Any] = {"counts": counts, "rates": rates, "seconds": None, "target_seconds": _rate(target)}
+    guessed = (review or {}).get("auto_discovered_speakers")
+    if guessed:
+        result["auto_discovered_speakers"] = {
+            "names": list(guessed),
+            "note": "no 人物： line or --speaker was given, so these speakers were guessed from colon lines and their lines are counted as dialogue; if any is a label such as 字幕 or 手机屏幕, declare 人物： and estimate again",
+        }
     if (vo_share := accepted_vo_share(counts, project)) is not None:
         result["vo_share"] = vo_share
 

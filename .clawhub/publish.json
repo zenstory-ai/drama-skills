@@ -19,7 +19,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "d8bda0dc925028b110b738a9b7172db999df26571cf7823b0bd7a4eacde69d41",
+      "packageDigest": "30f74c5b03c405850da7666f22df6cbf09d51c4448c63494d1acf563f0a72f85",
       "path": "skills/short-drama",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -30,16 +30,16 @@
       "runtimeDependsOn": [
         "bin:python>=3.9",
         "skill:worldwonderer/short-drama-assets@1.0.37",
-        "skill:worldwonderer/short-drama-breakdown@1.0.12",
-        "skill:worldwonderer/short-drama-develop@1.0.41",
-        "skill:worldwonderer/short-drama-edit@1.0.26",
+        "skill:worldwonderer/short-drama-breakdown@1.0.13",
+        "skill:worldwonderer/short-drama-develop@1.0.42",
+        "skill:worldwonderer/short-drama-edit@1.0.27",
         "skill:worldwonderer/short-drama-image-prompts@1.0.18",
-        "skill:worldwonderer/short-drama-novel-analyze@1.0.40",
-        "skill:worldwonderer/short-drama-produce@1.0.15",
+        "skill:worldwonderer/short-drama-novel-analyze@1.0.41",
+        "skill:worldwonderer/short-drama-produce@1.0.16",
         "skill:worldwonderer/short-drama-review@1.0.20",
         "skill:worldwonderer/short-drama-storyboard@1.0.26",
         "skill:worldwonderer/short-drama-video-prompts@1.0.27",
-        "skill:worldwonderer/short-drama-write@1.0.26"
+        "skill:worldwonderer/short-drama-write@1.0.27"
       ],
       "slug": "short-drama",
       "supportedRuntimes": [],
@@ -49,7 +49,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.50"
+      "version": "1.0.51"
     },
     {
       "catalogMigration": true,
@@ -96,7 +96,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "9ec468a4bbc7878a178ec63ba25d124a4cd4081c5bc7b0239150aeb79f184a64",
+      "packageDigest": "ee0772f3a09592173c4dc20cb0dc5b5c96b40f3893283a8bc9954c2a70faed74",
       "path": "skills/short-drama-breakdown",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -117,7 +117,7 @@
         "video-analysis",
         "benchmark"
       ],
-      "version": "1.0.12"
+      "version": "1.0.13"
     },
     {
       "catalogMigration": true,
@@ -132,7 +132,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "0b7891734be655c18d3f2c2c82257449720c581a32e568509afdb81e5972da39",
+      "packageDigest": "df2480eb9dcf6e4697d49638f36f0110156d50d9c412712c895be655438b5e66",
       "path": "skills/short-drama-develop",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -151,7 +151,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.41"
+      "version": "1.0.42"
     },
     {
       "catalogMigration": true,
@@ -166,7 +166,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "6389b874d42e6ca333540d45d6f5d0d95f728308be759d62244c6b8bcd4f9dfe",
+      "packageDigest": "0dacf30b3c9806261b1624a80c8e897f50d2cf33b9bd619c8857747133ebbf41",
       "path": "skills/short-drama-edit",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -190,7 +190,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.26"
+      "version": "1.0.27"
     },
     {
       "catalogMigration": true,
@@ -237,7 +237,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "12a60ab2f392ccd6626c2c1b8027fffe1b1b907ce31b9602ecd1162b4c11399d",
+      "packageDigest": "12fe6c6bcf0ac1d2460d4026b034cdf825023ab1ab9a1bb8e84cfaddcccf73c2",
       "path": "skills/short-drama-novel-analyze",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -256,7 +256,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.40"
+      "version": "1.0.41"
     },
     {
       "catalogMigration": true,
@@ -271,7 +271,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "2fb50899a21bd53f5869778a5c9be2a51840449749b79d0836a6a007e4fcd728",
+      "packageDigest": "18a2fecc1df8ded7aa77a16056dc254823faa7beda4d5b11da864ea4bb2dac0d",
       "path": "skills/short-drama-produce",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -290,7 +290,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.15"
+      "version": "1.0.16"
     },
     {
       "catalogMigration": true,
@@ -401,7 +401,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "5b6ae965ef77551ce986f399ee0f2276bb569e5c5aa458173c275bdaa5909783",
+      "packageDigest": "36f00d6f6c7a4636bf34b3371f10ff394565501707b97eaf7d9b31af0b143f74",
       "path": "skills/short-drama-write",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -420,7 +420,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.26"
+      "version": "1.0.27"
     }
   ]
 }

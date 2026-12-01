@@ -1533,6 +1533,20 @@ class ProviderRuntimeTests(unittest.TestCase):
             self.assertEqual(resolutions, frozenset({"768P", "2K"}))
             self.assertIsNone(duration_range)
 
+    def test_provider_error_details_with_any_path_are_dropped(self) -> None:
+        for leaky in (
+            "error at /opt/app/secret.txt",
+            "failed reading C:\\data\\key.txt",
+            "see https://internal.example/trace",
+            "Authorization: Bearer abc",
+        ):
+            with self.subTest(detail=leaky):
+                self.assertIsNone(provider_adapters._safe_detail(leaky))
+        self.assertEqual(
+            provider_adapters._safe_detail("prompt rejected by moderation"),
+            "prompt rejected by moderation",
+        )
+
     def test_prompt_reference_binding_lookahead_does_not_treat_index_10_as_index_1(
         self,
     ) -> None:
@@ -1559,6 +1573,10 @@ class ProviderRuntimeTests(unittest.TestCase):
             ("请避免出现@图片10里的杂物。", ()),
             ("Keep <Picture 10> out of frame.", ()),
             ("不要混入图10的背景。", ()),
+            ("竖屏，人物位于三分构图1/3处。", ()),
+            ("镜头扫过墙上的地图1秒。", ()),
+            ("主角沿用图1的五官。", ()),
+            ("Match <Picture 1> identity.", ()),
         ):
             with self.subTest(false_hit=false_hit, tokens=tokens):
                 self.assertFalse(
@@ -1577,7 +1595,6 @@ class ProviderRuntimeTests(unittest.TestCase):
         for genuine, tokens in (
             ("主角沿用@图片1的五官与发型。", ["@图片1"]),
             ("Match <Picture 1> identity.", ["<Picture 1>"]),
-            ("主角沿用图1的五官。", ()),
         ):
             with self.subTest(genuine=genuine, tokens=tokens):
                 self.assertTrue(

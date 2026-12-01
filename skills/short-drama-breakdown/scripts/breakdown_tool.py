@@ -69,15 +69,22 @@ FIXED_LENGTH_SPREAD_SECONDS = 3.0
 # Strongest first: 第N集, then an EPISODE/EP/E marker that does not sit inside
 # a word (``Love2026_EP001``, ``Season2_Episode03``), then a 第N that is not a
 # season or a part.
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+_EPISODE_COUNT = r"(\d{1,4}|[零〇一二两三四五六七八九十百千]{1,6})"
 EPISODE_MARKERS = (
-    re.compile(r"第\s*0*(\d{1,4})\s*[集话話]"),
+    re.compile(r"第\s*" + _EPISODE_COUNT + r"\s*[集话話]"),
     re.compile(
         r"(?<![A-Za-z])(?:(?:EPISODE|EP)[\s._-]*|E\s*)0*(\d{1,4})(?!\d)",
         re.IGNORECASE,
     ),
     re.compile(r"第\s*0*(\d{1,4})(?![\d季部])"),
 )
-EPISODE_BARE = re.compile(r"(?<!\d)0*(\d{1,4})(?!\d)")
+# Last resort only, and reported as a guess: a bare number that is not a
+# resolution (1080P, 4K). The last one wins, since a year or title number
+# usually comes first (重生之我在1998 03).
+EPISODE_BARE = re.compile(r"(?<!\d)0*(\d{1,4})(?![\dpPkK])")
 SRT_TIME = re.compile(
     r"(\d+):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d+):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
@@ -438,7 +445,7 @@ def measure_video(video: Path, out_dir: Path, threshold: float, sheet: bool) -> 
     tail_candidates = _detect_tail_candidates(video, last_start, info["duration"])
     record = {
         "source": video.name,
-        "episode": episode_number(video.stem),
+        **_episode_fields(video.stem),
         "kind": "footage",
         **info,
         "source_sha256": file_sha256(video),
@@ -546,7 +553,7 @@ def measure_audio(video: Path, out_dir: Path, noise_db: float, min_silence: floa
     duration = info["duration"]
     record: Dict[str, Any] = {
         "source": video.name,
-        "episode": episode_number(video.stem),
+        **_episode_fields(video.stem),
         "duration": duration,
         "source_sha256": file_sha256(video),
         "evidence": "measured",
@@ -967,7 +974,7 @@ def scan_subtitles(video: Path, out_dir: Path, band: Tuple[float, float, float, 
         sheets = _write_subtitle_sheets(ffmpeg, video.stem, out_dir, events, pic_w, pic_h)
     record = {
         "source": video.name,
-        "episode": episode_number(video.stem),
+        **_episode_fields(video.stem),
         "duration": info["duration"],
         "source_sha256": file_sha256(video),
         "evidence": "measured",
@@ -1202,12 +1209,46 @@ def subtitle_sheet(videos: Sequence[Path], out_dir: Path, frames: int = SUBTITLE
 # ----------------------------------------------------------- transcripts
 
 
-def episode_number(stem: str) -> Optional[int]:
-    for marker in (*EPISODE_MARKERS, EPISODE_BARE):
+def _count(text: str) -> Optional[int]:
+    """An episode count written in Arabic or Chinese numerals (三, 十二, 一百零五)."""
+
+    if text.isdigit():
+        return int(text)
+    total, digit = 0, None
+    for char in text:
+        if char in _CN_DIGITS:
+            digit = _CN_DIGITS[char]
+        elif char in _CN_UNITS:
+            total += (1 if digit is None else digit) * _CN_UNITS[char]
+            digit = None
+        else:
+            return None
+    total += digit or 0
+    return total or None
+
+
+def _episode_with_source(stem: str) -> tuple[Optional[int], bool]:
+    """The episode number and whether it was only guessed from a bare number."""
+
+    for marker in EPISODE_MARKERS:
         found = marker.search(stem)
         if found:
-            return int(found.group(1))
-    return None
+            number = _count(found.group(1))
+            if number is not None:
+                return number, False
+    bare = EPISODE_BARE.findall(stem)
+    if bare:
+        return int(bare[-1]), True
+    return None, False
+
+
+def episode_number(stem: str) -> Optional[int]:
+    return _episode_with_source(stem)[0]
+
+
+def _episode_fields(stem: str) -> Dict[str, Any]:
+    number, guessed = _episode_with_source(stem)
+    return {"episode": number, **({"episode_guessed": True} if guessed else {})}
 
 
 def _seconds(hours: Optional[str], minutes: str, seconds: str, fraction: str) -> float:
@@ -1470,6 +1511,12 @@ def profile(records: Sequence[Dict[str, Any]], opening: int) -> Dict[str, Any]:
         warnings.append(
             f"集号 {ep} 重复出现 {len(names)} 次（{', '.join(names)}）；"
             "已全部保留未覆盖，请核对文件名或集号解析"
+        )
+    guessed = [str(record.get("source") or "未命名") for record in ordered if record.get("episode_guessed")]
+    if guessed:
+        warnings.append(
+            f"有 {len(guessed)} 份记录的集号只是从文件名里的数字猜的（{', '.join(guessed)}），"
+            "文件名写成「第N集」或 EP01 可以免猜"
         )
     if unnumbered:
         names = [str(record.get("source") or "未命名") for record in unnumbered]

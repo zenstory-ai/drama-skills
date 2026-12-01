@@ -131,15 +131,15 @@ CREATOR_SOURCE_ENTRIES: dict[str, tuple[str | tuple[str, ...], str, str]] = {
 REF_SLOT_RE = re.compile(r"REF-[A-Z0-9][A-Z0-9-]{0,79}")
 # A slot head, not a bare substring: a real reference file may legitimately be
 # named `plan-sheet.png`, and that is not a creator-supplied declaration.
-PLAN_SLOT_HEAD_RE = re.compile(r"PLAN-[A-Za-z0-9][A-Za-z0-9-]{0,79}（顺序：")
+# Slot punctuation is read in either width, with any spacing around the
+# separator dot: `（顺序：1）· `, `(顺序:1)·`, `（顺序：1）・ ` are one slot head.
+_SLOT_ORDER = r"[（(]顺序[：:][ \t]*([1-9]\d*)[ \t]*[）)][ \t]*[·・][ \t]*"
+PLAN_SLOT_HEAD_RE = re.compile(r"PLAN-[A-Za-z0-9][A-Za-z0-9-]{0,79}[（(]顺序[：:]")
 PLAN_SLOT_RE = re.compile(
-    r"PLAN-[A-Za-z0-9][A-Za-z0-9-]{0,79}（顺序：[1-9]\d*）· "
-    r"(?:IMG|SHOT)-[A-Za-z0-9-]+《[^》\n]+》（[^）\n]*）"
+    r"PLAN-[A-Za-z0-9][A-Za-z0-9-]{0,79}" + _SLOT_ORDER
+    + r"(?:IMG|SHOT)-[A-Za-z0-9-]+《[^》\n]+》[ \t]*[（(][^）)\n]*[）)]"
 )
-T2V_EMPTY_INPUT_REFERENCE_RE = re.compile(r"无(?:（文生视频）)?。?")
-EMPTY_INPUT_REFERENCE_RE = re.compile(
-    r"无(?:[（(](?:[^（）()\n]|[（(](?:[^（）()\n]|[（(](?:[^（）()\n]|[（(][^（）()\n]*[）)])*[）)])*[）)])+[）)])?。?"
-)
+T2V_EMPTY_INPUT_REFERENCE_RE = re.compile(r"无(?:[（(]文生视频[）)])?。?")
 TRAILING_PENDING_REFERENCE_RE = re.compile(r"[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
 SOURCE_ENTRY_RE = re.compile(r"[A-Z][A-Z0-9-]{1,99}")
 REFERENCE_SUFFIX_RE = r"(?:png|jpe?g|webp)"
@@ -147,10 +147,13 @@ REFERENCE_SUFFIX_RE = r"(?:png|jpe?g|webp)"
 # job's own `role` is its production translation. The segment is optional so a
 # declaration written before that field existed still prepares, and so the
 # creator-side diagnostic stays with creator_markdown_check.py.
+_SLOT_SCOPE = (
+    r"[ \t]*[（(](?:用途[：:][ \t]*([^；;）)\n]+?)[ \t]*[；;][ \t]*)?"
+    r"控制[：:][ \t]*([^；;）)\n]+?)[ \t]*[；;][ \t]*不得控制[：:][ \t]*([^）)\n]+?)[ \t]*[）)]"
+)
 REFERENCE_LINE_WITH_PURPOSE_RE = re.compile(
-    rf"(REF-[A-Z0-9][A-Z0-9-]{{0,79}})（顺序：([1-9]\d*)）· "
-    rf"([^；\n]+?\.{REFERENCE_SUFFIX_RE})《([^》\n]+)》"
-    r"（(?:用途：([^；）\n]+)；)?控制：([^；）\n]+)；不得控制：([^）\n]+)）",
+    r"(REF-[A-Z0-9][A-Z0-9-]{0,79})" + _SLOT_ORDER
+    + rf"([^；;\n]+?\.{REFERENCE_SUFFIX_RE})[ \t]*《([^》\n]+)》" + _SLOT_SCOPE,
     re.IGNORECASE,
 )
 BUILTIN_AUDIO_CAPABLE_PROVIDERS = frozenset({"seedance", "minimax-h3"})
@@ -169,11 +172,33 @@ BUILTIN_DEFAULT_VIDEO_ROLES = frozenset(
 # 顺序 stays the provider's own audio numbering (`@音频N`, `<Audio N>`).
 AUDIO_REFERENCE_ROLE = "reference_audio"
 AUDIO_REFERENCE_LINE_RE = re.compile(
-    r"(REF-[A-Z0-9][A-Z0-9-]{0,79})（顺序：([1-9]\d*)）· "
-    r"([^；\n]+?\.(?:wav|mp3|m4a|aac|flac|opus))《([^》\n]+)》"
-    r"（用途：[^；）\n]+；角色：([^；）\n]+)；控制：([^；）\n]+)；不得控制：([^）\n]+)）",
+    r"(REF-[A-Z0-9][A-Z0-9-]{0,79})" + _SLOT_ORDER
+    + r"([^；;\n]+?\.(?:wav|mp3|m4a|aac|flac|opus))[ \t]*《([^》\n]+)》"
+    r"[ \t]*[（(]用途[：:][^；;）)\n]+[；;][ \t]*角色[：:][ \t]*([^；;）)\n]+?)[ \t]*[；;][ \t]*"
+    r"控制[：:][ \t]*([^；;）)\n]+?)[ \t]*[；;][ \t]*不得控制[：:][ \t]*([^）)\n]+?)[ \t]*[）)]",
     re.IGNORECASE,
 )
+
+
+def _slot_problem(clause: str) -> str:
+    """Name the first part of a reference slot that does not read, for the error."""
+
+    text = clause.strip()
+    if not re.match(r"(?:REF|PLAN)-[A-Za-z0-9]", text):
+        return "slot must start with REF-... or PLAN-..."
+    if not re.search(r"[（(]顺序[：:][ \t]*[1-9]\d*[ \t]*[）)]", text):
+        return "missing （顺序：N）"
+    if not re.search(r"[）)][ \t]*[·・]", text):
+        return "missing · between （顺序：N） and the file"
+    if text.startswith(("REF-", "ref-")) and not re.search(
+        r"\.(?:png|jpe?g|webp|wav|mp3|m4a|aac|flac|opus)[ \t]*《", text, re.IGNORECASE
+    ):
+        return "file path must end in a supported image or audio extension before 《名称》"
+    if not re.search(r"《[^》\n]+》", text):
+        return "missing 《名称》"
+    if not re.search(r"控制[：:]", text) or not re.search(r"不得控制[：:]", text):
+        return "missing （控制：…；不得控制：…）"
+    return "slot punctuation does not match （用途：…；控制：…；不得控制：…）"
 
 
 class ConfirmationRequiredError(RuntimeError):
@@ -1075,9 +1100,9 @@ def _split_slot_clauses(value: str) -> list[str]:
     paren_depth = 0
     quote_depth = 0
     for idx, ch in enumerate(trimmed):
-        if ch == "（":
+        if ch in "（(":
             paren_depth += 1
-        elif ch == "）":
+        elif ch in "）)":
             paren_depth -= 1
             if paren_depth < 0:
                 raise ValueError("source entry input-reference declaration is invalid")
@@ -1087,7 +1112,7 @@ def _split_slot_clauses(value: str) -> list[str]:
             quote_depth -= 1
             if quote_depth < 0:
                 raise ValueError("source entry input-reference declaration is invalid")
-        elif ch == "；" and paren_depth == 0 and quote_depth == 0:
+        elif ch in "；;" and paren_depth == 0 and quote_depth == 0:
             clause = trimmed[start:idx]
             if not clause:
                 raise ValueError("source entry input-reference declaration is invalid")
@@ -1158,8 +1183,6 @@ def _is_empty_input_reference(value: str) -> bool:
     """Match single-line `无` plus an optional balanced `（…）` / `(…)` note."""
     if "\n" in value or "\r" in value:
         return False
-    if EMPTY_INPUT_REFERENCE_RE.fullmatch(value) is not None:
-        return True
     trimmed = value[:-1] if value.endswith("。") else value
     if trimmed == "无":
         return True
@@ -1250,13 +1273,19 @@ def _markdown_reference_bindings_with_purpose(
                     "source entry declares creator-supplied references (PLAN-...); "
                     "bind the real files as REF-... before producing"
                 )
-            if PLAN_SLOT_RE.fullmatch(clause) is None:
-                raise ValueError("source entry input-reference declaration is invalid")
+            if PLAN_SLOT_RE.fullmatch(clause.strip()) is None:
+                raise ValueError(
+                    "source entry input-reference declaration is invalid: "
+                    + _slot_problem(clause)
+                )
             had_plan_slots = True
             continue
-        match = REFERENCE_LINE_WITH_PURPOSE_RE.fullmatch(clause)
+        match = REFERENCE_LINE_WITH_PURPOSE_RE.fullmatch(clause.strip())
         if match is None:
-            raise ValueError("source entry input-reference declaration is invalid")
+            raise ValueError(
+                "source entry input-reference declaration is invalid: "
+                + _slot_problem(clause)
+            )
         parsed.append(
             (
                 {
@@ -1321,12 +1350,18 @@ def _markdown_audio_bindings(section: str) -> list[dict[str, Any]]:
     matches = list(AUDIO_REFERENCE_LINE_RE.finditer(value))
     cursor = 0
     for index, match in enumerate(matches):
-        if value[cursor : match.start()] != ("" if index == 0 else "；"):
+        gap = value[cursor : match.start()]
+        if (gap.strip() if index == 0 else gap.strip(" \t")) not in (
+            {""} if index == 0 else {"；", ";"}
+        ):
             matches = []
             break
         cursor = match.end()
-    if not matches or value[cursor:] not in {"", "。"}:
-        raise ValueError("source entry 参考音频 declaration is invalid")
+    if not matches or value[cursor:].strip() not in {"", "。"}:
+        raise ValueError(
+            "source entry 参考音频 declaration is invalid: "
+            + _slot_problem(value.split("；")[0].split(";")[0])
+        )
     bindings = sorted(
         (
             {

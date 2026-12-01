@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Iterable, NamedTuple, Optional, Sequence, Union
 
@@ -178,12 +179,16 @@ SOUND_OPTION = re.compile(r"^(起点|增益)[：:]\s*([+-]?[0-9]+(?:\.[0-9]+)?)\
 AUDIBLE_RANGE_DB = 40.0
 AUDIBLE_WINDOW = 0.02
 AUDIBLE_RATE = 8000
-SUBTITLE_WINDOW = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*[-–~]\s*([0-9]+(?:\.[0-9]+)?)\s*$")
+# A time range: any dash an input method produces (`-–—－−~～`) separates the
+# two seconds, and each side is a plain decimal so `1..5` is refused, not crashed on.
+_RANGE_DASH = r"[-–—－−~～]"
+_SECONDS = r"[0-9]+(?:\.[0-9]+)?"
+SUBTITLE_WINDOW = re.compile(rf"^\s*({_SECONDS})\s*{_RANGE_DASH}\s*({_SECONDS})\s*$")
 # One shot can carry several lines: an exchange of three is one shot, not three.
 # Numbered fields keep them ordered and let each one state its own window.
 SUBTITLE_FIELD = re.compile(r"^字幕(?:\s*(\d+))?$")
 SUBTITLE_CUE = re.compile(
-    r"^\s*([0-9]+(?:\.[0-9]+)?)\s*[-–~]\s*([0-9]+(?:\.[0-9]+)?)\s+(.+?)\s*$"
+    rf"^\s*({_SECONDS})\s*{_RANGE_DASH}\s*({_SECONDS})\s+(.+?)\s*$"
 )
 # Burned subtitles follow GY/T 288 and short-drama practice: no closing
 # punctuation, a pause inside a line shows as a full-width space, and ？ ！ stay
@@ -202,8 +207,8 @@ SUBTITLE_END_MARKS = "".join(
 # wrap on word boundaries at 40 characters so words are never chopped mid-word.
 SUBTITLE_MAX_VISIBLE = 12
 SUBTITLE_MAX_LATIN = 40
-_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]")
-_LATIN_WORD_RE = re.compile(r"[A-Za-z]")
+# Scripts written without spaces between words; any other letters wrap on spaces.
+_UNSPACED_SCRIPTS = ("CJK", "HIRAGANA", "KATAKANA", "HANGUL")
 # 「字幕：… （重点：词｜词）」 marks words to highlight; they must occur in the line.
 SUBTITLE_KEYWORDS = re.compile(r"[（(]重点[：:]\s*(.+?)\s*[）)]\s*$")
 # Colour by who is speaking, read from 剧本.md rather than written again here:
@@ -219,8 +224,9 @@ SPOKEN_BLOCK_HEAD = re.compile(
     r"(?:[ \t]*(?:（[^（）\r\n]*）|\([^()\r\n]*\)))?\s*[：:]\s*(.*)$"
 )
 NON_SPOKEN_TAG_LINE = re.compile(r"^\s*\[(?!(?:VO|OS)\])[^\]\r\n]+\]")
-SYSTEM_SPEAKER = "系统"
-_SYSTEM_SPEAKER_EN = re.compile(r"\bsystem\b", re.I)
+# The system voice is a speaker whose name ends in 系统 / System (签到系统,
+# AI SYSTEM), not any name that merely contains it (系统管理员老王 is a person).
+_SYSTEM_SPEAKER = re.compile(r"(?:系统|(?<![A-Za-z])system)$", re.I)
 # The same values as the Remotion layer's `src/screen/tokens.ts`.
 SUBTITLE_COLOURS = {"line": "#FFFFFF", "vo": "#9FE8FF", "system": "#3FE0FF"}
 SUBTITLE_KEYWORD_COLOUR = "#FFD400"
@@ -236,7 +242,9 @@ SCREEN_TEXT_STYLES = {
     "角标": "corner",
 }
 SCREEN_TEXT = re.compile(
-    r"^\s*([0-9.]+)\s*[-–~]\s*([0-9.]+)\s+(" + "|".join(SCREEN_TEXT_STYLES) + r")\s+(.+?)\s*$"
+    rf"^\s*({_SECONDS})\s*{_RANGE_DASH}\s*({_SECONDS})\s+("
+    + "|".join(SCREEN_TEXT_STYLES)
+    + r")\s+(.+?)\s*$"
 )
 SCREEN_TEXT_ITEM_SEPARATOR = "｜"
 COUNTDOWN = re.compile(r"[（(]倒计时[：:]\s*([0-9]+(?:\.[0-9]+)?|接续)\s*[）)]\s*$")
@@ -636,6 +644,38 @@ def _strip_parentheticals(value: str) -> str:
     return "".join(out)
 
 
+_MINUS_SIGNS = str.maketrans({"−": "-", "－": "-", "﹣": "-", "＋": "+"})
+_SPEC_SECONDS = re.compile(r"(?:约|大约)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒|sec)?", re.I)
+_SPEC_MINUTES = re.compile(
+    r"(?:约|大约)?\s*([0-9]+)\s*(?:分钟?|min)\s*(?:([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒)?)?", re.I
+)
+_SPEC_CLOCK = re.compile(r"([0-9]+)[:：]([0-5][0-9](?:\.[0-9]+)?)")
+LOUDNESS_RANGE_LUFS = (-70.0, -5.0)
+
+
+def _spec_value(value: str) -> str:
+    """A delivery value with its notes removed and every minus sign made ASCII."""
+
+    return _strip_parentheticals(value).translate(_MINUS_SIGNS).strip()
+
+
+def _parse_spec_seconds(value: str) -> float:
+    text = _spec_value(value)
+    found = _SPEC_SECONDS.fullmatch(text)
+    if found:
+        return float(found.group(1))
+    found = _SPEC_MINUTES.fullmatch(text)
+    if found:
+        return int(found.group(1)) * 60 + float(found.group(2) or 0)
+    found = _SPEC_CLOCK.fullmatch(text)
+    if found:
+        return int(found.group(1)) * 60 + float(found.group(2))
+    raise EditError(
+        f"{CUT_LIST_NAME}: 看不懂成片目标时长「{value.strip()}」；"
+        "写成秒数（如 90 秒）、分秒（如 1分30秒）或 1:30"
+    )
+
+
 def _parse_delivery(lines: Sequence[str]) -> Delivery:
     target = None
     loudness = None
@@ -651,10 +691,9 @@ def _parse_delivery(lines: Sequence[str]) -> Delivery:
             continue
         name, value = matched
         if name == "成片目标时长":
-            found = re.search(r"[0-9]+(?:\.[0-9]+)?", value)
-            if found:
-                target = float(found.group(0))
+            target = _parse_spec_seconds(value)
         elif name == "交付响度":
+            value = value.translate(_MINUS_SIGNS)
             tp_found = re.search(r"([+-]?[0-9]+(?:\.[0-9]+)?)\s*dBTP\b", value, re.I)
             if tp_found:
                 parsed_tp = float(tp_found.group(1))
@@ -676,6 +715,16 @@ def _parse_delivery(lines: Sequence[str]) -> Delivery:
                 found = re.search(r"[+-]?[0-9]+(?:\.[0-9]+)?", outside)
                 if found:
                     loudness = float(found.group(0))
+            if loudness is None:
+                raise EditError(
+                    f"{CUT_LIST_NAME}: 看不懂交付响度「{value.strip()}」；写成如 -16 LUFS"
+                )
+            low, high = LOUDNESS_RANGE_LUFS
+            if not low <= loudness <= high:
+                raise EditError(
+                    f"{CUT_LIST_NAME}: 交付响度 {loudness:g} LUFS 超出 {low:g} 到 {high:g} LUFS；"
+                    "检查负号是否写对"
+                )
         elif name == "字幕":
             burn = value.strip() != "无" and "不烧" not in value
         elif name == "颗粒":
@@ -686,24 +735,32 @@ def _parse_delivery(lines: Sequence[str]) -> Delivery:
             if value.strip() in {"无", "不加"}:
                 grain = None
             else:
-                found = re.search(r"[0-9]+(?:\.[0-9]+)?", value)
-                if found:
-                    amount = float(found.group(0))
-                    if not 0.0 <= amount <= GRAIN_LIMIT:
-                        raise EditError(
-                            f"{CUT_LIST_NAME}: 颗粒 {amount} 超出 0–{GRAIN_LIMIT:g}；"
-                            "这一档以上不再像胶片，像信号故障"
-                        )
-                    grain = amount or None
+                found = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", _spec_value(value))
+                if found is None:
+                    raise EditError(
+                        f"{CUT_LIST_NAME}: 看不懂颗粒「{value.strip()}」；写 0–{GRAIN_LIMIT:g} 的数字或「无」"
+                    )
+                amount = float(found.group(0))
+                if not 0.0 <= amount <= GRAIN_LIMIT:
+                    raise EditError(
+                        f"{CUT_LIST_NAME}: 颗粒 {amount} 超出 0–{GRAIN_LIMIT:g}；"
+                        "这一档以上不再像胶片，像信号故障"
+                    )
+                grain = amount or None
         elif name == "接镜匹配":
             shot_match = value.strip() not in {"无", "关"}
         elif name == "画幅与帧率":
             size = re.search(r"([0-9]{2,5})\s*[×x*]\s*([0-9]{2,5})", value)
             if size:
                 frame_size = (int(size.group(1)), int(size.group(2)))
-            rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*fps", value, re.I)
+            rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:fps|帧)", value, re.I)
             if rate:
                 fps = float(rate.group(1))
+            if size is None and rate is None:
+                raise EditError(
+                    f"{CUT_LIST_NAME}: 看不懂画幅与帧率「{value.strip()}」；"
+                    "写成如 1080×1920 · 24fps"
+                )
     return Delivery(target, loudness, burn, frame_size, fps, grain, shot_match, true_peak)
 
 
@@ -1204,12 +1261,13 @@ def _parse_subtitles(
         return ()
     raw_value, where = entries[0][1], entries[0][2]
     inline_cue = SUBTITLE_CUE.match(raw_value)
-    # On an unnumbered `字幕：` line, a plain integer range like `3-5 天内交货`
-    # or `10-15 minutes left` is dialogue, not inline timing. Require at least
-    # one decimal timestamp (e.g. `0.20-1.40` or `0-1.5`) for inline unnumbered
-    # cues; numbered `字幕 N` always parses via SUBTITLE_CUE above.
+    # On an unnumbered `字幕：` line, a range the dialogue itself opens with --
+    # `3-5 天内交货`, `3.5-5 折，最后一天` -- is dialogue, not inline timing.
+    # Inline timing needs both ends written as decimals (`0.20-1.40`); anything
+    # else stays text, and check notes a line that opens like a range. Numbered
+    # `字幕 N` always parses via SUBTITLE_CUE above.
     if inline_cue is not None and (
-        "." in inline_cue.group(1) or "." in inline_cue.group(2)
+        "." in inline_cue.group(1) and "." in inline_cue.group(2)
     ):
         if window_raw is not None:
             raise EditError(
@@ -1884,7 +1942,13 @@ def _inspect_cuts(
                         f"{CUT_LIST_NAME}:{cut.line_number}: {cut.cut_id} 出点 {cut.end:.2f} "
                         f"超过素材实际时长 {available:.2f}"
                     )
-        for _, _, text, _ in cut.subtitles:
+        for start, _, text, _ in cut.subtitles:
+            if start is None and len(cut.subtitles) == 1 and SUBTITLE_CUE.match(text):
+                notices.append(
+                    f"{CUT_LIST_NAME}:{cut.line_number}: {cut.cut_id} 的字幕以数字区间开头，"
+                    "已按台词原文处理；若要定时，两端都写成小数（如 0.20-1.50）"
+                    "或改用「字幕时间」"
+                )
             if screenplay and _normalize(text) not in _normalize(screenplay):
                 findings.append(
                     f"{CUT_LIST_NAME}:{cut.line_number}: {cut.cut_id} 的字幕在《"
@@ -2300,9 +2364,19 @@ def _overlap_findings(
 
 
 def _normalize(text: str) -> str:
-    """Compare dialogue and screen text ignoring punctuation and whitespace."""
+    """Compare dialogue and screen text ignoring punctuation, symbols and spacing.
 
-    return re.sub(r"[\s,，。！？、；：/／…—·\-“”‘’\"'()（）]", "", text)
+    NFKC folds full- and half-width forms together; every punctuation, symbol
+    and separator character is then dropped by its Unicode category, so `?`
+    and `？`, `「」`, `～` and Markdown emphasis such as `**` never decide a match.
+    """
+
+    folded = unicodedata.normalize("NFKC", text)
+    return "".join(
+        char
+        for char in folded
+        if not char.isspace() and unicodedata.category(char)[0] not in "PZS"
+    )
 
 
 def _is_within_root(path: Path, root: Path) -> bool:
@@ -3724,8 +3798,15 @@ def _visible(text: str) -> int:
     return len(re.sub(r"[ 　]", "", text))
 
 
+def _is_unspaced_letter(char: str) -> bool:
+    return unicodedata.name(char, "").startswith(_UNSPACED_SCRIPTS)
+
+
 def _is_latin_subtitle(text: str) -> bool:
-    return bool(_LATIN_WORD_RE.search(text)) and not _CJK_RE.search(text)
+    """True when the line's letters are all from scripts that space their words."""
+
+    letters = [char for char in text if char.isalpha()]
+    return bool(letters) and not any(_is_unspaced_letter(char) for char in letters)
 
 
 def _split_latin_display(text: str, limit: int, held: set[int]) -> list[str]:
@@ -3853,7 +3934,7 @@ def _split_display(
 
 
 def _is_system_speaker(speaker: str) -> bool:
-    return SYSTEM_SPEAKER in speaker or _SYSTEM_SPEAKER_EN.search(speaker) is not None
+    return _SYSTEM_SPEAKER.search(speaker.strip()) is not None
 
 
 def _screenplay_text(episode: Path) -> str:

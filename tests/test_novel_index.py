@@ -1170,5 +1170,22 @@ class EnglishChapterHeadingTests(unittest.TestCase):
             self.assertEqual(drifted.returncode, 1)
 
 
+
+class ProseThatStartsLikeAHeadingTests(unittest.TestCase):
+    def test_a_sentence_glued_to_the_unit_is_not_a_heading(self) -> None:
+        lines = [
+            "第一章重生",
+            "第三集团军已经到了。",
+            "第二回合他又输了。",
+            "第二章 他死了。",
+            "第三章：终局",
+        ]
+        headings, _ = novel_index.find_heading_lines(lines)
+        self.assertEqual(
+            [heading["raw"] for heading in headings],
+            ["第一章重生", "第二章 他死了。", "第三章：终局"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
