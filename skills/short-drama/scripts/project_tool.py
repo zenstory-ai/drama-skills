@@ -42,7 +42,10 @@ PROJECT_FILE = "short-drama.json"
 STATE_FILE = Path(".short-drama/state.json")
 STATE_SCHEMA = "2.0"
 DEFAULT_PROMPT_LANGUAGE = "en"
-LANGUAGE_TAG_RE = re.compile(r"[A-Za-z]{2,8}(?:-[A-Za-z0-9]{1,8})*")
+# BCP 47 shape: a 2–3 letter primary language subtag, then optional subtags.
+# `Chinese` or `Mandarin` is a language name, not a tag, and would make every
+# `startswith("zh")` reader treat a Chinese project as foreign.
+LANGUAGE_TAG_RE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{1,8})*")
 DELIVERY_SUFFIXES = {".md", ".json", ".jsonl"}
 CREATOR_DOCUMENTS = (
     "剧本.md",

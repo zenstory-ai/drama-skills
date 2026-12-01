@@ -1181,10 +1181,12 @@ class ProjectStore:
                 musts = [item for item in findings if item["sev"] == "must"]
                 review_tone: str | None = None
                 review_label = ""
+                review_kind = ""
                 if has["review"]:
                     review_label = str((review_doc or {}).get("verdict") or "")
                     raw_tone = str((review_doc or {}).get("verdictTone") or "warn")
                     review_tone = "bad" if musts else raw_tone
+                    review_kind = str((review_doc or {}).get("verdictKind") or "")
                 rows.append(
                     {
                         "id": episode,
@@ -1197,6 +1199,7 @@ class ProjectStore:
                         "review": views.review_counts(review_doc),
                         "reviewTone": review_tone,
                         "reviewLabel": review_label,
+                        "reviewKind": review_kind,
                         "must": [
                             {"id": item["id"], "title": item["title"]} for item in musts
                         ],

@@ -345,7 +345,7 @@ LOCK_HEAD_RE = re.compile(
     r"(LOCK-[A-Z0-9-]+)《([^》\n]+)》",
     re.MULTILINE,
 )
-OVERLAY_ONLY_RE = re.compile(r"只在后期叠加")
+OVERLAY_ONLY = "只在后期叠加"
 
 
 def _strip_emphasis(key: str) -> str:
@@ -407,7 +407,7 @@ def parse_settings(text: str) -> dict[str, Any]:
             "fields": {k: v for k, v in fields.items() if k not in ("连戏锁", "提示词名称")},
             "lock": lock,
             "locks": entry_locks,
-            "overlay": bool(OVERLAY_ONLY_RE.search(body)),
+            "overlay": OVERLAY_ONLY in body,
         })
     if not items:
         raise ValueError("没有找到 `## 人物 · 名称` 这样的设定条目")
@@ -551,7 +551,10 @@ def start_frame(shot: dict[str, Any]) -> Optional[str]:
 
 # ------------------------------------------------------------------ prompts
 
-IMG_HEADING_RE = re.compile(r"^##[ \t\u3000]+(IMG-[A-Z0-9-]+) · ([^\r\n]+)\r?$", re.MULTILINE)
+IMG_HEADING_RE = re.compile(
+    r"^##[ \t\u3000]+(IMG-[A-Z0-9-]+)" + check.TITLE_SEPARATOR + r"([^\n]+?)[ \t\u3000]*$",
+    re.MULTILINE,
+)
 
 
 def parse_image_prompts(text: str) -> list[dict[str, Any]]:
@@ -667,13 +670,16 @@ def usable_groups(
         motion_id: check._plain(check._fields(body, owner=motion_id, errors=[]).get("分镜", ""))
         for motion_id, body in motions.items()
     }
-    # Findings about the documents as a whole (unpaired shots, repeated
-    # headings) name no entry, yet they can be about any group's members.
+    # Every checker finding opens with its owner -- an entry id or a document
+    # name -- and names the other entries it touches by id. A finding owned by
+    # the storyboard or the video prompts as a whole that names no entry
+    # (unpaired shots, repeated headings) can be about any group's members.
+    subjects = [check.finding_subjects(finding) for finding in findings]
     whole = [
         finding
-        for finding in findings
-        if finding.startswith(("分镜.md", "视频提示词.md"))
-        and not re.search(r"\b(?:SHOT|MOTION|GROUP)-[A-Z0-9-]+", finding)
+        for finding, about_ids in zip(findings, subjects)
+        if check.finding_owner(finding) in check.WHOLE_DOCUMENT_OWNERS
+        and about_ids == {check.finding_owner(finding)}
     ]
     board = documents.get(STORYBOARD)
     shots = (
@@ -681,7 +687,7 @@ def usable_groups(
         if board
         else None
     )
-    ids = re.findall(r"^##[ \t\u3000]+(GROUP-[A-Z0-9-]+)\b", clean_text, re.MULTILINE)
+    ids = check._titled_headings(clean_text, "GROUP")[0]
     usable = []
     for group in parse_video_groups(clean_text):
         if whole:
@@ -709,11 +715,7 @@ def usable_groups(
             problems.append(f"{VIDEO_PROMPTS}：{group['id']} 标题重复，按逐镜显示")
             continue
         names = {group["id"], *group["members"], *(shot_of.get(m, "") for m in group["members"])} - {""}
-        about = [
-            finding
-            for finding in findings
-            if any(re.search(rf"(?<![A-Z0-9-]){re.escape(name)}(?![A-Z0-9-])", finding) for name in names)
-        ]
+        about = [finding for finding, about_ids in zip(findings, subjects) if about_ids & names]
         if about or not group["members"]:
             detail = about[0] if about else "没有成员"
             problems.append(f"{VIDEO_PROMPTS}：{group['id']} 未并入复制队列（{detail}），按逐镜显示")
@@ -737,12 +739,16 @@ MOVE_RE = re.compile(r"^(推近|拉远|左移|右移|上移|下移)\s*([0-9]+)\s
 MOVE_RATE_RE = re.compile(r"^(推近|拉远|左移|右移|上移|下移)\s*([0-9]+(?:\.[0-9]+)?)\s*[%％]\s*[/／]\s*秒$")
 BED_RE = re.compile(r"^\s*(?:(-?[0-9]+(?:\.[0-9]+)?)\s+)?(.+?)\s*$")
 VOICE_RE = re.compile(r"^\s*(-?[0-9]+(?:\.[0-9]+)?)\s+(.+?)\s*$")
-WINDOW_RE = re.compile(r"^\s*([0-9.]+)\s*[-–~]\s*([0-9.]+)\s*$")
-CUE_RE = re.compile(r"^\s*([0-9.]+)\s*[-–~]\s*([0-9.]+)\s+(.+?)\s*$")
+# Seconds as the edit tool writes them: digits with at most one decimal part.
+# `[0-9.]+` let `0.5.1` through to float() and the whole cut list fell back to
+# raw text with a Python error; a malformed time now simply does not match.
+_SECONDS = r"([0-9]+(?:\.[0-9]+)?)"
+WINDOW_RE = re.compile(rf"^\s*{_SECONDS}\s*[-–~]\s*{_SECONDS}\s*$")
+CUE_RE = re.compile(rf"^\s*{_SECONDS}\s*[-–~]\s*{_SECONDS}\s+(.+?)\s*$")
 KEYWORDS_RE = re.compile(r"[（(]重点[：:]\s*(.+?)\s*[）)]\s*$")
 SCREEN_TEXT_STYLES = ("卡片", "系统面板", "任务面板", "角标", "字卡")
 SCREEN_TEXT_RE = re.compile(
-    r"^\s*([0-9.]+)\s*[-–~]\s*([0-9.]+)\s+(" + "|".join(SCREEN_TEXT_STYLES) + r")\s+(.+?)\s*$"
+    rf"^\s*{_SECONDS}\s*[-–~]\s*{_SECONDS}\s+(" + "|".join(SCREEN_TEXT_STYLES) + r")\s+(.+?)\s*$"
 )
 COUNTDOWN_RE = re.compile(r"[（(]倒计时[：:]\s*([0-9]+(?:\.[0-9]+)?|接续)\s*[）)]\s*$")
 RARITY_RE = re.compile(r"[（(](传说|史诗|稀有)[）)]$")
@@ -1098,13 +1104,16 @@ SEVERITIES = {
     "blocker": "must", "必须改": "must", "major": "should", "建议改": "should",
     "minor": "could", "可以更好": "could",
 }
+# The review skill writes one of these values in `- 结论：`. Label, tone and
+# the next-step kind are read from the value, never from free text: a
+# sentence like 「不可以继续」 contains 「可以继续」.
 VERDICTS = {
-    "PASS": ("可以继续", "ok"),
-    "REVISE": ("需要修改", "bad"),
-    "APPROVE": ("可以继续", "ok"),
-    "APPROVE_WITH_NOTES": ("可以继续，有建议", "ok"),
-    "PROVISIONAL": ("待补材料复核", "warn"),
-    "REJECT": ("需要重做", "bad"),
+    "PASS": ("可以继续", "ok", "continue"),
+    "REVISE": ("需要修改", "bad", "revise"),
+    "APPROVE": ("可以继续", "ok", "continue"),
+    "APPROVE_WITH_NOTES": ("可以继续，有建议", "ok", "continue"),
+    "PROVISIONAL": ("待补材料复核", "warn", "recheck"),
+    "REJECT": ("需要重做", "bad", "redo"),
 }
 TARGET_RE = re.compile(r"SHOT-[A-Z0-9-]+|CUT-[A-Z0-9-]+|(?:[A-Za-z0-9]+-)+SC[0-9]+")
 
@@ -1143,23 +1152,15 @@ def parse_review(text: str) -> dict[str, Any]:
             if cleaned:
                 deleted_hooks.append(cleaned)
     verdict = head.get("结论", "").strip()
-    upper = verdict.upper()
-    mapped = VERDICTS.get(upper)
-    verdict_label = mapped[0] if mapped else verdict
-    if mapped:
-        verdict_tone = mapped[1]
-    elif not verdict:
-        verdict_tone = "warn"
-    elif "可以继续" in verdict:
-        verdict_tone = "ok"
-    elif "待补" in verdict:
-        verdict_tone = "warn"
-    else:
-        verdict_tone = "bad"
+    mapped = VERDICTS.get(verdict.upper())
+    # A value outside the list is shown as written and asks for a look: the
+    # dashboard does not guess whether a sentence means pass or fail.
+    verdict_label, verdict_tone, verdict_kind = mapped if mapped else (verdict, "warn", "")
     return {
         "scope": head.get("范围", "").strip(),
         "verdict": verdict_label,
         "verdictTone": verdict_tone,
+        "verdictKind": verdict_kind,
         "independent": "独立" in head.get("复核方式", ""),
         "findings": findings,
         "deleted_hooks": deleted_hooks,
