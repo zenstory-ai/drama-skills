@@ -28,6 +28,7 @@
 
 ### Added
 
+- 首集交代全剧前提（`short-drama-develop`、`short-drama-novel-analyze`、`short-drama-write`、`short-drama-review`）：第一集要让没读过原著的观众看懂主角是谁、从哪来、凭什么能做到、为何非做不可；改编时写「压缩」须写明用什么保住（一句 `[VO]`、短闪回、物证或字卡），主角穿越、重生这类来历不再当设定百科删掉；剧本补写新人物首次出场的身份交代与压缩后的换场衔接，审查增加对应抽查。
 - 视频提示词的台词时长估算（`short-drama-video-prompts`）补充 MiniMax H3 首帧与首尾帧模式开口偏晚的提示：台词接近占满镜长时，按台词、镜长与模式判断是否加长镜长、精简台词或拆镜，生成后回听句尾。
 - 分镜首帧写法（`short-drama-storyboard`）：机位大换朝向时按画面从左到右写出看得见的固定陈设，并点名画外的陈设；实测摘要见 [模型行为观察摘要](evaluations/model-behavior-probes.md)。
 - 新增 Kling 4.0（含快速版）与 MAGI-2 视频提示词方言（`short-drama-video-prompts`，`target_video_model: kling-4.0` / `magi-2`），含推荐配置、输入模式与上限、素材点名、多镜时间轴与对白写法；实测摘要见 [模型行为观察摘要](evaluations/model-behavior-probes.md)。
