@@ -285,7 +285,7 @@ class CheckerLanguageAndDialogueTests(unittest.TestCase):
         )
         speakers = checker._screenplay_dialogue(screenplay)
         self.assertEqual(speakers, {"Elena Vance", "陈予安"})
-        english = checker.SCREENPLAY_DIALOGUE_RE.fullmatch(
+        english = checker.DIALOGUE_LINE_RE.fullmatch(
             "Elena Vance： Stay right there."
         )
         self.assertIsNotNone(english)

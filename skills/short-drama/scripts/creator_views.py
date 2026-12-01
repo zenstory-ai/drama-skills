@@ -159,8 +159,9 @@ def is_close_framing(framing: str) -> bool:
 
 # ------------------------------------------------------------------ screenplay
 
-# The write stage's grammar (screenplay_index.py): one scene heading per scene,
-# one paragraph per block, production tags in half-width brackets.
+# The write stage's grammar (duration_estimate.py and the shared dialogue grammar
+# the checker vendors): one scene heading per scene, one paragraph per block,
+# production tags in half-width brackets.
 _EPISODE = r"EP(?:[0-9]{3}|[1-9][0-9]{3,})"
 # The same spelling project_tool.py's EPISODE_ID_RE enforces on 剧集/<EP>/.
 EPISODE_ID_RE = re.compile(_EPISODE)
@@ -169,20 +170,9 @@ TITLE_RE = re.compile(r"^#[ \t\u3000]+(?:" + _EPISODE + r")?[ \t\u3000]*(?:·[ \
 # (`S01-EP001-SC001`), so a screenplay the index accepts never drops scenes here.
 SCENE_RE = check.FULL_SCENE_HEADING_RE
 TAG_RE = re.compile(r"^\[(?P<tag>VO|OS|SFX|画面文字|连续性|转场)\][ \t\u3000]*(?P<body>\S[\s\S]*)$")
-_MAX_SPEAKER_LENGTH = 40
-_SPEAKER_TOKEN = r"[^\s：:（）()\[\]#，。！？；,!?;—]+"
-_SPEAKER_LABEL = (
-    rf"(?=.{{1,{_MAX_SPEAKER_LENGTH}}}(?:[ \t\u3000]*[（(]|[：:]))"
-    rf"{_SPEAKER_TOKEN}(?: {_SPEAKER_TOKEN}){{0,3}}"
-)
-_OPTIONAL_CUE = (
-    r"(?:[ \t\u3000]*(?:（(?P<cue_fw>[^（）\r\n]+)）|\((?P<cue_hw>[^()\r\n]+)\)))?"
-)
-_NOT_CLOCK_PREFIX = r"(?!\d{1,2}[:：]\d{2}(?:\D|$))"
-DIALOGUE_RE = re.compile(
-    rf"^{_NOT_CLOCK_PREFIX}(?P<speaker>{_SPEAKER_LABEL}){_OPTIONAL_CUE}[：:][ \t\u3000]*(?P<text>\S[\s\S]*)$"
-)
-VOICED_TAGS = frozenset({"VO", "OS"})
+VOICED_TAGS = check.VOICED_TAGS
+# Field keys that look like a clock (`07:30`) are not emphasised field names.
+_NOT_CLOCK_PREFIX = check._NOT_CLOCK_PREFIX
 
 
 def _normalize_text(text: str) -> str:
@@ -199,10 +189,9 @@ def _speaker_cue(match: re.Match[str]) -> str:
 
 
 def spoken_characters(line: str) -> int:
-    """What is voiced: no whitespace, no bracketed direction (duration_estimate.py)."""
+    """The estimate's `dialogue_characters` for one line (shared dialogue grammar)."""
 
-    stripped = re.sub(r"（[^）]*）|\([^)]*\)", "", line)
-    return len(re.sub(r"\s", "", stripped))
+    return int(check.spoken_characters(line))
 
 
 def _paragraphs(text: str) -> list[str]:
@@ -249,6 +238,9 @@ def parse_screenplay(text: str) -> dict[str, Any]:
     """Scenes with their action, dialogue and production-tag blocks, in order."""
 
     text = _normalize_text(text)
+    # Who may speak with a plain colon is settled over the whole screenplay first:
+    # the declared cast, or the names that recur (the write skill's rule).
+    speakers = check.screenplay_speakers(*check.screenplay_paragraphs(text))
     title = ""
     scenes: list[dict[str, Any]] = []
     current: Optional[dict[str, Any]] = None
@@ -282,24 +274,17 @@ def parse_screenplay(text: str) -> dict[str, Any]:
         if at_scene_head and check.CAST_LINE_RE.match(paragraph):
             continue
         at_scene_head = False
+        spoken = check.spoken_line(paragraph, speakers)
+        if spoken is not None:
+            voice_tag, line = spoken
+            current["blocks"].append({
+                "k": "line", "tag": voice_tag, "who": line.group("speaker"),
+                "paren": _speaker_cue(line), "text": line.group("text").strip(),
+            })
+            continue
         tag = TAG_RE.fullmatch(paragraph)
         if tag:
-            body = tag.group("body").strip()
-            voice = DIALOGUE_RE.fullmatch(body) if tag.group("tag") in VOICED_TAGS else None
-            if voice:
-                current["blocks"].append({
-                    "k": "line", "tag": tag.group("tag"), "who": voice.group("speaker"),
-                    "paren": _speaker_cue(voice), "text": voice.group("text").strip(),
-                })
-            else:
-                current["blocks"].append({"k": "tag", "tag": tag.group("tag"), "text": body})
-            continue
-        dialogue = DIALOGUE_RE.fullmatch(paragraph)
-        if dialogue:
-            current["blocks"].append({
-                "k": "line", "tag": "", "who": dialogue.group("speaker"),
-                "paren": _speaker_cue(dialogue), "text": dialogue.group("text").strip(),
-            })
+            current["blocks"].append({"k": "tag", "tag": tag.group("tag"), "text": tag.group("body").strip()})
             continue
         current["blocks"].append({"k": "action", "text": paragraph})
     if not scenes:
