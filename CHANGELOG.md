@@ -13,6 +13,10 @@
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-01
+
+本版新增 Kling 4.0（含快速版）与 MAGI-2 视频提示词方言，支持在 Google Antigravity 中发现与安装技能；检查器、投产、剪辑、估时与创作台改为共用同一套文档读法（参考声明、时间区间、交付规格、剧本对白等收进共享实现），读不出的写法直接报出，语义猜测不再阻断创作或静默改写外发给生成接口的内容；同时删除旧格式示例与退役测试。
+
 *升级*：以下写法以前会被猜着读，现在直接报错，升级前请检查既有草稿：
 
 1. **时长**：分镜与视频提示词的 `时长` 写秒数（`65s`、`5 秒`），`1分05秒`、`0:05`、`3-5s` 报格式错误；还没定写「待定」。
@@ -2166,7 +2170,8 @@ image-prompts / storyboard / video-prompts / review。
 fresh-agent 双臂盲测、独立 reviewer verdict 与 protected-release gate 三项未完成，
 由维护者知情后放行；相应记录以 `hold` 而非 `promotion` 留在仓库外的受控工作区。
 
-[Unreleased]: https://github.com/zenstory-ai/drama-skills/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/zenstory-ai/drama-skills/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/zenstory-ai/drama-skills/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/zenstory-ai/drama-skills/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/zenstory-ai/drama-skills/compare/v0.11.2...v0.12.0
