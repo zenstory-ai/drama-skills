@@ -15,6 +15,7 @@
 
 ### Added
 
+- 分镜首帧写法（`short-drama-storyboard`）：机位大换朝向时按画面从左到右写出看得见的固定陈设，并点名画外的陈设；实测摘要见 [模型行为观察摘要](evaluations/model-behavior-probes.md)。
 - 新增 Kling 4.0（含快速版）与 MAGI-2 视频提示词方言（`short-drama-video-prompts`，`target_video_model: kling-4.0` / `magi-2`），含推荐配置、输入模式与上限、素材点名、多镜时间轴与对白写法；实测摘要见 [模型行为观察摘要](evaluations/model-behavior-probes.md)。
 
 - 宿主适配（Google Antigravity）：新增 `.agents/skills.json` 供 Antigravity（CLI `agy`、IDE、App）在仓库工作区内自动发现全部 12 个公共技能，在中英文 README、贡献指南、设计文档与创作指南中补齐 Antigravity 全局（`~/.gemini/config/skills/`）与项目级（`.agents/skills/`）安装方式及 `/short-drama*` 调用写法，并补充安装布局与配置发现回归测试。
