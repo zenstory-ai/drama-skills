@@ -356,10 +356,11 @@ class ScreenTextPlacementTests(unittest.TestCase):
         graph = final[final.index("-filter_complex") + 1]
         self.assertLess(graph.index("overlay="), graph.index("ass="))
         dialogue = [row for row in ass.splitlines() if row.startswith("Dialogue")]
-        # Dialogue in the style's white; the system voice cyan, its keyword yellow.
+        # Every subtitle in the style's white: no colour override for the system
+        # voice or for its 重点 words.
         self.assertTrue(dialogue[0].endswith(",十几个号　粉丝加起来　没号多"), dialogue)
-        self.assertTrue(dialogue[1].endswith(
-            ",{\\c&H00FFE03F&}发布任务　{\\c&H0000D4FF&}军宣新星{\\c&H00FFE03F&}"), dialogue)
+        self.assertTrue(dialogue[1].endswith(",发布任务　军宣新星"), dialogue)
+        self.assertFalse(any("\\c" in row for row in dialogue), dialogue)
 
 
 class VerifyPlacementTests(unittest.TestCase):
@@ -816,11 +817,11 @@ console.log(JSON.stringify({ twoItem, threeItem, withReward }));
                 edit._screenplay_text(project.episode),
             )
             self.assertEqual([cue.kind for cue in cues], ["vo", "vo"])
-            vo_colour = edit._ass_colour(edit.SUBTITLE_COLOURS["vo"])
             ass = edit._build_ass(cues, 720, 1280)
             dialogue = [row for row in ass.splitlines() if row.startswith("Dialogue:")]
             self.assertEqual(len(dialogue), 2)
-            self.assertTrue(all(f"{{\\c{vo_colour}}}" in row for row in dialogue), dialogue)
+            # A voice-over is classified as such but still burned in white.
+            self.assertFalse(any("\\c" in row for row in dialogue), dialogue)
 
     def test_screenplay_html_comments_multiline_vo_paragraphs_and_interleaved_countdowns(
         self,
@@ -1328,11 +1329,8 @@ class ScreenTextFallbackAndAssTests(unittest.TestCase):
         self.assertLessEqual(landscape_margin_v, 1080 * 0.10)
         self.assertAlmostEqual(portrait_margin_v, round(1920 * 0.24))
 
-        # Overlapping keywords at the same start index choose the longest match ("十万元" beats "十万").
-        yellow = edit._ass_colour(edit.SUBTITLE_KEYWORD_COLOUR)
-        white = edit._ass_colour(edit.SUBTITLE_COLOURS["line"])
-        rendered = edit._ass_line(cue)
-        self.assertIn(f"{{\\c{yellow}}}十万元{{\\c{white}}}", rendered)
+        # 重点 words no longer change colour: the burned line is plain white text.
+        self.assertEqual(edit._ass_line(cue), "给你十万元现金")
 
         # Case-insensitive English System VO speaker classifies as `system`.
         screenplay = (

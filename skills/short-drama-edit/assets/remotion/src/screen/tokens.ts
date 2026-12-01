@@ -1,5 +1,5 @@
 import { interpolate, spring } from "remotion";
-import { CueKind, Rarity, ScreenText } from "../schema";
+import { Rarity, ScreenText } from "../schema";
 
 /**
  * Shared look for subtitles and every screen-text style. Sizes are in `u`, one
@@ -33,10 +33,9 @@ export const COLOURS = {
   captionSub: "rgba(247, 250, 252, 0.80)",
 };
 
-/** Subtitle fill by who speaks; the same values are in edit_tool.py for the ASS route. */
-export const SUBTITLE: { fill: Record<CueKind, string>; keyword: string; rim: string } = {
-  fill: { line: "#FFFFFF", vo: "#9FE8FF", system: "#3FE0FF" },
-  keyword: "#FFD400",
+/** Every subtitle is white over a dark rim, whoever speaks; the ASS route in edit_tool.py matches. */
+export const SUBTITLE: { fill: string; rim: string } = {
+  fill: "#FFFFFF",
   rim: "#0B0D12",
 };
 

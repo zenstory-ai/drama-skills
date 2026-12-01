@@ -776,6 +776,28 @@ def spoken_line(
     return None
 
 
+# `[VO]` / `[OS]` belong at the head of the line. Written after the speaker
+# (`系统音（冰冷机械音）[VO]：…`, `林晚[OS]：…`) the line matches no dialogue
+# grammar and would silently read as action.
+MISPLACED_VOICE_TAG_RE = re.compile(
+    rf"^{NOT_SPEAKER_PREFIX}(?P<speaker>{SPEAKER_LABEL}){OPTIONAL_CUE}"
+    rf"{DIALOGUE_WS}*\[(?P<tag>VO|OS)\]{OPTIONAL_CUE_UNNAMED}{DIALOGUE_WS}*[：:]"
+)
+
+
+def misplaced_voice_tag(paragraph: str) -> Optional[str]:
+    """The `VO` / `OS` tag written after the speaker's name, or None.
+
+    Checks the paragraph's first line; a correct line-leading tag never matches.
+    """
+    text = DIALOGUE_COMMENT_RE.sub("", paragraph).strip()
+    first = text.splitlines()[0].strip() if text else ""
+    if not first or ANY_TAG_RE.match(first):
+        return None
+    found = MISPLACED_VOICE_TAG_RE.match(first)
+    return found.group("tag") if found is not None else None
+
+
 # A fenced example in 剧本.md is not screenplay. The opener follows CommonMark:
 # up to three spaces of indent, three or more backticks or tildes, and a
 # backtick fence whose info string contains a backtick is not a fence.
@@ -1502,6 +1524,18 @@ def _screenplay_dialogue(screenplay: str) -> set[str]:
         if spoken is not None and spoken[1].group("text").strip():
             speakers.add(spoken[1].group("speaker"))
     return speakers
+
+
+def _check_misplaced_voice_tags(screenplay: str, warnings: list[str]) -> None:
+    """Warn on `[VO]` / `[OS]` written after the speaker instead of at line start."""
+    _, paragraphs = screenplay_paragraphs(screenplay)
+    for paragraph in paragraphs:
+        tag = misplaced_voice_tag(paragraph)
+        if tag is not None:
+            warnings.append(
+                f"剧本.md: [{tag}] 写在了说话者后面，这句会被当成动作、不按台词计时；"
+                f"改成行首「[{tag}] 角色名（提示）：台词」: {_excerpt(paragraph.splitlines()[0])}"
+            )
 
 
 def _voice_records(visual: str, errors: list[str]) -> dict[str, str]:
@@ -2672,6 +2706,8 @@ def validate_documents_with_warnings(
         has_screenplay=has_screenplay,
     )
     _check_role_voices(visual_entries, role_voices, voices, errors)
+    if has_screenplay:
+        _check_misplaced_voice_tags(screenplay, warnings)
     other_headings = {
         match.group(2).strip(): match.group(1).strip()
         for match in OTHER_SETTING_HEADING_RE.finditer(visual)

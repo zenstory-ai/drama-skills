@@ -463,6 +463,28 @@ def spoken_line(
     return None
 
 
+# `[VO]` / `[OS]` belong at the head of the line. Written after the speaker
+# (`系统音（冰冷机械音）[VO]：…`, `林晚[OS]：…`) the line matches no dialogue
+# grammar and would silently read as action.
+MISPLACED_VOICE_TAG_RE = re.compile(
+    rf"^{NOT_SPEAKER_PREFIX}(?P<speaker>{SPEAKER_LABEL}){OPTIONAL_CUE}"
+    rf"{DIALOGUE_WS}*\[(?P<tag>VO|OS)\]{OPTIONAL_CUE_UNNAMED}{DIALOGUE_WS}*[：:]"
+)
+
+
+def misplaced_voice_tag(paragraph: str) -> Optional[str]:
+    """The `VO` / `OS` tag written after the speaker's name, or None.
+
+    Checks the paragraph's first line; a correct line-leading tag never matches.
+    """
+    text = DIALOGUE_COMMENT_RE.sub("", paragraph).strip()
+    first = text.splitlines()[0].strip() if text else ""
+    if not first or ANY_TAG_RE.match(first):
+        return None
+    found = MISPLACED_VOICE_TAG_RE.match(first)
+    return found.group("tag") if found is not None else None
+
+
 # A fenced example in 剧本.md is not screenplay. The opener follows CommonMark:
 # up to three spaces of indent, three or more backticks or tildes, and a
 # backtick fence whose info string contains a backtick is not a fence.
@@ -591,9 +613,6 @@ NON_SPOKEN_TAG_LINE = re.compile(r"^\s*\[(?!(?:VO|OS)\])[^\]\r\n]+\]")
 # The system voice is a speaker whose name ends in 系统 / System (签到系统,
 # AI SYSTEM), not any name that merely contains it (系统管理员老王 is a person).
 _SYSTEM_SPEAKER = re.compile(r"(?:系统|(?<![A-Za-z])system)$", re.I)
-# The same values as the Remotion layer's `src/screen/tokens.ts`.
-SUBTITLE_COLOURS = {"line": "#FFFFFF", "vo": "#9FE8FF", "system": "#3FE0FF"}
-SUBTITLE_KEYWORD_COLOUR = "#FFD400"
 # Text the picture had to leave blank -- a system panel, a countdown, follower
 # counts on a monitor -- because video models garble it. It is drawn here, over
 # the finished picture, and every item must come from a [画面文字] line.
@@ -4595,30 +4614,11 @@ def _build_srt(cues: Sequence[DisplayCue]) -> str:
     )
 
 
-def _ass_colour(hex_rgb: str) -> str:
-    """`#RRGGBB` as ASS writes it: blue, green, red."""
-
-    red, green, blue = hex_rgb[1:3], hex_rgb[3:5], hex_rgb[5:7]
-    return f"&H00{blue}{green}{red}&".upper()
-
-
 def _ass_line(cue: DisplayCue) -> str:
-    """Escaped text with the speaker's colour and the highlighted words in yellow."""
+    """Escaped subtitle text. Every subtitle is white: the style sets the colour,
+    and neither the speaker nor a `（重点：…）` word changes it."""
 
-    base = _ass_colour(SUBTITLE_COLOURS[cue.kind])
-    marked = "{\\c" + base + "}" if cue.kind != "line" else ""
-    rest = cue.text
-    while rest:
-        hits = [(rest.find(word), word) for word in cue.keys if word in rest]
-        if not hits:
-            marked += _ass_text(rest)
-            break
-        at, word = min(hits, key=lambda item: (item[0], -len(item[1])))
-        marked += _ass_text(rest[:at])
-        marked += "{\\c" + _ass_colour(SUBTITLE_KEYWORD_COLOUR) + "}" + _ass_text(word)
-        marked += "{\\c" + base + "}"
-        rest = rest[at + len(word):]
-    return marked
+    return _ass_text(cue.text)
 
 
 def _build_ass(cues: Sequence[DisplayCue], width: int, height: int) -> str:
