@@ -64,7 +64,7 @@ license: MIT
 
 > **无终端 / 无 Python 兜底**：若当前对话环境不支持运行本地脚本，可直接在对话中按台词字数/词数与动作段落数结合项目语速（如中文快节奏参考约 4 字/秒、英文约 3 词/秒）给出透明的估算范围，并标明为口头估算。
 
-有 `short-drama.json` 时可追加 `--project short-drama.json` 读取项目语速与节奏设定；本集单独设了目标时长时可追加 `--target-seconds <秒数>`；若罕见单次角色名触发 `incomplete`，可追加 `--extra-speaker <角色名>`（可重复传入，在自动识别与篇首/场首 `人物：` 声明之上补充；`--speaker <角色名>` 则覆盖说话人白名单）。
+有 `short-drama.json` 时可追加 `--project short-drama.json` 读取项目语速与节奏设定；本集单独设了目标时长时可追加 `--target-seconds <秒数>`；若罕见单次角色名触发 `incomplete`，可追加 `--extra-speaker <角色名>`（可重复传入，在自动识别与篇首/场首 `人物：` 声明之上补充；`--speaker <角色名>` 则覆盖说话人白名单）。没有 `人物：` 也没传 `--speaker` 时，说话人是从冒号行里猜的，报告会在 `auto_discovered_speakers` 列出猜到的名字；其中若有 `字幕`、`手机屏幕` 这类标签，补上 `人物：` 再估一次。`人物：` 只按 `、，,；;｜|/` 分隔，名字里的空格（如 `Dr. Lin`）不拆。
 
 统计说明：
 - `dialogue_characters`（含标点）用来算 `vo_share`（`[VO]` 占全部台词字数比例；`[OS]` 计入分母、不计入分子）；`voiced_characters`（去标点实读字）与空格分词外语 `voiced_words` 分别按字数/词数语速折算秒数，未配置语速的单位列在 `untimed_speech`。

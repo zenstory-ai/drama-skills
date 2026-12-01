@@ -4108,5 +4108,36 @@ class ConfirmedProductionTests(unittest.TestCase):
             )
 
 
+
+class ReferenceSlotGrammarTests(unittest.TestCase):
+    def bindings(self, declaration: str):
+        section = f"## MOTION-EP001-001 · 测试\n\n- 输入参考图：{declaration}\n"
+        return production_tool._markdown_reference_bindings_with_purpose(
+            section, field_name="输入参考图"
+        )
+
+    def test_either_width_and_spacing_read_as_the_same_slot(self) -> None:
+        canonical = "REF-HERO（顺序：1）· 输入/hero.png《女主》（用途：主体；控制：身份；不得控制：构图）"
+        expected = self.bindings(canonical)
+        for variant in (
+            "REF-HERO(顺序:1)· 输入/hero.png《女主》(用途:主体;控制:身份;不得控制:构图)",
+            "REF-HERO（顺序：1）·输入/hero.png《女主》（用途：主体；控制：身份；不得控制：构图）",
+            "REF-HERO（顺序：1）・ 输入/hero.png《女主》（用途：主体；控制：身份； 不得控制：构图）",
+        ):
+            with self.subTest(variant=variant):
+                self.assertEqual(self.bindings(variant), expected)
+
+    def test_a_malformed_slot_names_the_missing_part(self) -> None:
+        for declaration, part in (
+            ("REF-HERO· 输入/hero.png《女主》（控制：身份；不得控制：构图）", "顺序"),
+            ("REF-HERO（顺序：1）· 输入/hero.gif《女主》（控制：身份；不得控制：构图）", "extension"),
+            ("REF-HERO（顺序：1）· 输入/hero.png（控制：身份；不得控制：构图）", "名称"),
+            ("REF-HERO（顺序：1）· 输入/hero.png《女主》（身份；构图）", "控制"),
+        ):
+            with self.subTest(declaration=declaration):
+                with self.assertRaisesRegex(ValueError, part):
+                    self.bindings(declaration)
+
+
 if __name__ == "__main__":
     unittest.main()

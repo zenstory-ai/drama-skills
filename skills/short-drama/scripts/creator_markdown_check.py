@@ -23,6 +23,46 @@ if sys.version_info < MINIMUM_PYTHON:
     )
 
 
+# BEGIN SHARED: ref_slots
+# A creator types slot punctuation in either width and with loose spacing:
+# `REF-A(顺序:1)·a.png 《名》(用途:外貌; 控制:脸; 不得控制:衣服)`. Every reader of
+# 输入参考图 / 参考 / 参考音频 rewrites the fixed punctuation to its canonical
+# form first, so the cross-document checker and the production stage accept
+# exactly the same declarations. Paths, names and scope text are left as written.
+_SLOT_HEAD_PUNCTUATION_RE = re.compile(
+    r"((?:REF|PLAN)-[A-Za-z0-9][A-Za-z0-9-]*)[ \t]*[（(][ \t]*顺序[ \t]*[：:][ \t]*"
+    r"([1-9][0-9]*)[ \t]*[）)][ \t]*[·・][ \t]*",
+    re.IGNORECASE,
+)
+_SLOT_SCOPE_PUNCTUATION_RE = re.compile(r"[ \t]*《([^》\n]*)》[ \t]*[（(]([^（）()\n]*)[）)]")
+_SLOT_SCOPE_KEY_RE = re.compile(r"[ \t]*[；;]?[ \t]*(用途|角色|不得控制|控制)[ \t]*[：:][ \t]*")
+_SLOT_JOIN_RE = re.compile(r"[ \t]*[；;][ \t]*(?=(?:REF|PLAN)-[A-Za-z0-9])", re.IGNORECASE)
+
+
+def canonical_slot_punctuation(value: str) -> str:
+    """`REF-A(顺序:1)・ a.png 《名》(控制:脸; 不得控制:衣服)` -> the fullwidth form."""
+
+    def head(match: re.Match[str]) -> str:
+        return f"{match.group(1)}（顺序：{match.group(2)}）· "
+
+    def scope(match: re.Match[str]) -> str:
+        inner = match.group(2).strip(" \t")
+        keys = list(_SLOT_SCOPE_KEY_RE.finditer(inner))
+        if not keys or keys[0].start() != 0:
+            return match.group(0)
+        parts = []
+        for index, key in enumerate(keys):
+            end = keys[index + 1].start() if index + 1 < len(keys) else len(inner)
+            text = inner[key.end():end].strip(" \t")
+            parts.append(key.group(1) + "：" + text)
+        return f"《{match.group(1)}》（{'；'.join(parts)}）"
+
+    value = _SLOT_HEAD_PUNCTUATION_RE.sub(head, value)
+    value = _SLOT_SCOPE_PUNCTUATION_RE.sub(scope, value)
+    return _SLOT_JOIN_RE.sub("；", value)
+# END SHARED: ref_slots
+
+
 REQUIRED_DOCUMENTS = (
     "剧本.md",
     "视觉设定.md",
@@ -447,7 +487,8 @@ UNFILMED_ENTRY_RE = re.compile(
     r"(" + SCENE_ID_PATTERN + r")（理由：([^）\n]+)）"
 )
 EXPLICIT_TEXT_TO_VIDEO = "无（文生视频）"
-PENDING_REFERENCE_SUFFIX_RE = re.compile(r"；待补参考图：[^；。\n]+。?$")
+# Same reading as the production stage: either width of ；/：.
+PENDING_REFERENCE_SUFFIX_RE = re.compile(r"[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
 VISUAL_CATEGORIES = ("人物", "造型", "地点", "道具")
 # A malformed entry always tries to name something; a heading that is only the
 # category word is a section divider ("## 人物"), and rejecting it left the
@@ -659,7 +700,7 @@ def _is_explicit_text_to_video(value: str) -> bool:
 
 def _has_pending_references(value: str) -> bool:
     plain = _plain(value)
-    return plain.startswith("无（待补参考图") or bool(
+    return plain.startswith(("无（待补参考图", "无(待补参考图")) or bool(
         re.search(r"[；;]\s*待补参考图[：:][^；;。\n]+。?$", value.strip())
     )
 
@@ -768,41 +809,6 @@ class EntryIndex(NamedTuple):
     shots: Optional[frozenset[str]]
 
 
-# Halfwidth or spaced variants of the slot grammar's fixed punctuation. The
-# grammar stays exact (the production stage reads the same declaration); these
-# only turn "必须使用完整 REF 语法" into the one change the creator has to make.
-_SLOT_PUNCTUATION_HINTS = (
-    (
-        re.compile(r"(?:REF|PLAN)-[A-Za-z0-9-]+[ \t]*(?:\([ \t]*顺序|（[ \t]*顺序[ \t]*:)"),
-        "`（顺序：n）` 用全角括号和全角冒号",
-    ),
-    (
-        re.compile(r"顺序：[1-9]\d*[ \t]*\)"),
-        "`（顺序：n）` 用全角括号和全角冒号",
-    ),
-    (
-        re.compile(r"顺序：[1-9]\d*）(?:·(?! )|[ \t]+·|[ \t]*・)"),
-        "`）· ` 写成全角右括号、中间点、一个空格",
-    ),
-    (
-        re.compile(r"》[ \t]*\(|(?:用途|角色|控制)[ \t]*:|[ \t]*;[ \t]*(?:角色|控制|不得控制)"),
-        "括注写成 `（用途：…；控制：…；不得控制：…）`，括号、冒号、分号都用全角",
-    ),
-    (
-        re.compile(r"[ \t]*;[ \t]*(?:REF|PLAN)-"),
-        "多个槽位之间用全角分号「；」连接",
-    ),
-)
-
-
-def _slot_punctuation_hint(value: str) -> str:
-    """`；<what to change>` for the first halfwidth variant in ``value``, else ""."""
-    for pattern, hint in _SLOT_PUNCTUATION_HINTS:
-        if pattern.search(value):
-            return "；" + hint
-    return ""
-
-
 def _slot_matches(value: str) -> list[tuple[int, int, str, tuple[Any, ...]]]:
     """Every `REF-...` and `PLAN-...` slot in `value`, in written order.
 
@@ -827,6 +833,7 @@ def _references(
     """Validate one 输入参考图/参考 declaration; return the slot kinds it uses."""
     if _is_none(value):
         return frozenset()
+    value = canonical_slot_punctuation(value)
     if AUDIO_IN_IMAGE_FIELD_RE.search(value):
         errors.append(
             f"{owner}: 输入参考图只收图片；角色音色参考写在《视频提示词.md》"
@@ -867,15 +874,9 @@ def _references(
                 "（REF-[A-Z0-9][A-Z0-9-]{0,79}）"
             )
         elif _contains_plan_token(value) and not _contains_ref_token(value):
-            errors.append(
-                f"{owner}: 输入参考图必须使用完整 PLAN 语法"
-                + _slot_punctuation_hint(reference_value)
-            )
+            errors.append(f"{owner}: 输入参考图必须使用完整 PLAN 语法")
         else:
-            errors.append(
-                f"{owner}: 输入参考图必须使用完整 REF 语法"
-                + _slot_punctuation_hint(reference_value)
-            )
+            errors.append(f"{owner}: 输入参考图必须使用完整 REF 语法")
         return kinds
     groups = [item[3] for item in matches]
     slot_kinds = [item[2] for item in matches]
@@ -1130,7 +1131,7 @@ def _audio_references(
     """Validate one MOTION's 参考音频 line against the character it names."""
     if _is_none(value):
         return
-    plain = value.strip()
+    plain = canonical_slot_punctuation(value.strip())
     matches = list(AUDIO_REF_RE.finditer(plain))
     cursor = 0
     for index, match in enumerate(matches):
@@ -1145,10 +1146,7 @@ def _audio_references(
                 "（REF-[A-Z0-9][A-Z0-9-]{0,79}）"
             )
         else:
-            errors.append(
-                f"{owner}: 参考音频必须写成 {AUDIO_SYNTAX}，多条用；连接"
-                + _slot_punctuation_hint(plain)
-            )
+            errors.append(f"{owner}: 参考音频必须写成 {AUDIO_SYNTAX}，多条用；连接")
         return
     slots = [match.group(1) for match in matches]
     orders = sorted(int(match.group(2)) for match in matches)
@@ -2009,7 +2007,9 @@ def _check_delivery_groups(
                 image_slots=[
                     item[3][0]
                     for item in _slot_matches(
-                        PENDING_REFERENCE_SUFFIX_RE.sub("", group_input.strip())
+                        canonical_slot_punctuation(
+                            PENDING_REFERENCE_SUFFIX_RE.sub("", group_input.strip())
+                        )
                     )
                 ],
                 voices=voices,
@@ -2419,7 +2419,9 @@ def validate_documents_with_warnings(
                 image_slots=[
                     item[3][0]
                     for item in _slot_matches(
-                        PENDING_REFERENCE_SUFFIX_RE.sub("", motion_input.strip())
+                        canonical_slot_punctuation(
+                            PENDING_REFERENCE_SUFFIX_RE.sub("", motion_input.strip())
+                        )
                     )
                 ],
                 voices=voices,

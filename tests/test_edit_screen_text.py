@@ -1304,9 +1304,12 @@ class ScreenTextFallbackAndAssTests(unittest.TestCase):
             self.assertTrue(any(intact in piece.split(" ") for piece in pieces), (intact, pieces))
         self.assertTrue(any("security footage" in c.keys for c in long_cues), long_cues)
 
-        # Even an over-length single token is never chopped mid-word.
+        # A single token longer than the line cannot fit anywhere, so it is cut
+        # into pieces that do; no burned line may run past the limit.
         giant = "SupercalifragilisticexpialidociousIdentifierToken"
-        self.assertEqual(edit._split_display(giant), [giant])
+        pieces = edit._split_display(giant)
+        self.assertEqual("".join(pieces), giant)
+        self.assertTrue(all(len(piece) <= edit.SUBTITLE_MAX_LATIN for piece in pieces), pieces)
 
     def test_landscape_ass_margin_overlapping_keywords_and_english_system_speaker(self):
         # Landscape (16:9) margin_v is ~8-10%, portrait (9:16) stays 24%.

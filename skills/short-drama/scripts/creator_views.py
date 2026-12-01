@@ -714,6 +714,15 @@ def usable_groups(
         if ids.count(group["id"]) > 1:
             problems.append(f"{VIDEO_PROMPTS}：{group['id']} 标题重复，按逐镜显示")
             continue
+        # The partial check above allows 待补参考图 while documents are still
+        # being written, but a group still waiting for pictures is not a body
+        # anyone can submit, so its members stay as separate cards.
+        group_fields = check._fields(
+            check._sections(clean_text, "GROUP").get(group["id"], ""), owner=group["id"], errors=[]
+        )
+        if check._has_pending_references(group_fields.get("输入参考图", "")):
+            problems.append(f"{VIDEO_PROMPTS}：{group['id']} 仍有待补参考图，按逐镜显示")
+            continue
         names = {group["id"], *group["members"], *(shot_of.get(m, "") for m in group["members"])} - {""}
         about = [finding for finding, about_ids in zip(findings, subjects) if about_ids & names]
         if about or not group["members"]:
@@ -739,16 +748,22 @@ MOVE_RE = re.compile(r"^(推近|拉远|左移|右移|上移|下移)\s*([0-9]+)\s
 MOVE_RATE_RE = re.compile(r"^(推近|拉远|左移|右移|上移|下移)\s*([0-9]+(?:\.[0-9]+)?)\s*[%％]\s*[/／]\s*秒$")
 BED_RE = re.compile(r"^\s*(?:(-?[0-9]+(?:\.[0-9]+)?)\s+)?(.+?)\s*$")
 VOICE_RE = re.compile(r"^\s*(-?[0-9]+(?:\.[0-9]+)?)\s+(.+?)\s*$")
-# Seconds as the edit tool writes them: digits with at most one decimal part.
-# `[0-9.]+` let `0.5.1` through to float() and the whole cut list fell back to
-# raw text with a Python error; a malformed time now simply does not match.
-_SECONDS = r"([0-9]+(?:\.[0-9]+)?)"
-WINDOW_RE = re.compile(rf"^\s*{_SECONDS}\s*[-–~]\s*{_SECONDS}\s*$")
-CUE_RE = re.compile(rf"^\s*{_SECONDS}\s*[-–~]\s*{_SECONDS}\s+(.+?)\s*$")
+# BEGIN SHARED: time_range
+# A time range in 剪辑单.md: any dash an input method produces (`-–—－−~～`)
+# separates the two seconds, and each side is one plain decimal -- `2`, `0.5`
+# or `.5` -- so `1..5` is refused instead of crashing float().
+RANGE_DASH = r"[-–—－−~～]"
+SECONDS = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+# END SHARED: time_range
+# The edit tool's own time-range grammar (same shared region), so a time the
+# edit tool accepts is shown and one it refuses (`0.5.1`, `1..5`) is not read.
+_SECONDS = rf"({SECONDS})"
+WINDOW_RE = re.compile(rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s*$")
+CUE_RE = re.compile(rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s+(.+?)\s*$")
 KEYWORDS_RE = re.compile(r"[（(]重点[：:]\s*(.+?)\s*[）)]\s*$")
 SCREEN_TEXT_STYLES = ("卡片", "系统面板", "任务面板", "角标", "字卡")
 SCREEN_TEXT_RE = re.compile(
-    rf"^\s*{_SECONDS}\s*[-–~]\s*{_SECONDS}\s+(" + "|".join(SCREEN_TEXT_STYLES) + r")\s+(.+?)\s*$"
+    rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s+(" + "|".join(SCREEN_TEXT_STYLES) + r")\s+(.+?)\s*$"
 )
 COUNTDOWN_RE = re.compile(r"[（(]倒计时[：:]\s*([0-9]+(?:\.[0-9]+)?|接续)\s*[）)]\s*$")
 RARITY_RE = re.compile(r"[（(](传说|史诗|稀有)[）)]$")

@@ -130,33 +130,6 @@ class NoneValueTests(EpisodeCase):
         self.assertEqual(self.result().errors, [])
 
 
-class SlotPunctuationTests(unittest.TestCase):
-    def errors_for(self, value: str) -> list[str]:
-        errors: list[str] = []
-        check._references(value, "SHOT-X", None, errors)
-        return errors
-
-    def test_halfwidth_order_bracket_names_the_fix(self) -> None:
-        errors = self.errors_for(
-            "REF-A(顺序:1)· 输入/a.png《a》（用途：外貌；控制：脸；不得控制：衣服）"
-        )
-        self.assertTrue(any("全角括号和全角冒号" in error for error in errors), errors)
-
-    def test_missing_space_after_the_dot_names_the_fix(self) -> None:
-        errors = self.errors_for(
-            "REF-A（顺序：1）·输入/a.png《a》（用途：外貌；控制：脸；不得控制：衣服）"
-        )
-        self.assertTrue(any("一个空格" in error for error in errors), errors)
-
-    def test_the_exact_grammar_still_passes(self) -> None:
-        self.assertEqual(
-            self.errors_for(
-                "REF-A（顺序：1）· 输入/a.png《a》（用途：外貌；控制：脸；不得控制：衣服）"
-            ),
-            [],
-        )
-
-
 class HeadingTests(EpisodeCase):
     def test_an_id_glued_to_its_title_is_named_not_split(self) -> None:
         self.edit("分镜.md", "## SHOT-EP001-001 · 攥紧的茶杯", "## SHOT-EP001-001攥紧的茶杯")

@@ -299,6 +299,23 @@ def _visible_width(text: str) -> int:
     return sum(1 for character in text if not unicodedata.combining(character))
 
 
+# Only a full stop: a glued title may well end in ！ or …（第一章重生了！）.
+_SENTENCE_END = "。"
+
+
+def _runs_into_a_sentence(after_unit: str) -> bool:
+    """`第三集团军已经到了。`: the unit glued to a word that ends as a sentence.
+
+    A heading may glue its title to the unit (`第一章重生`), but text that runs
+    on from the unit without a separator and closes like a sentence is prose.
+    """
+
+    title = after_unit.rstrip()
+    if not title or title[0].isspace() or title[0] in "：:·、，,.—-–《「（(【[":
+        return False
+    return title[-1] in _SENTENCE_END
+
+
 def find_heading_lines(lines: list[str]) -> tuple[list[dict[str, Any]], int]:
     headings: list[dict[str, Any]] = []
     long_lines = 0
@@ -319,6 +336,8 @@ def find_heading_lines(lines: list[str]) -> tuple[list[dict[str, Any]], int]:
             number = chinese_to_int(match.group("zh_num"))
             unit = match.group("zh_unit")
             title = match.group("zh_title").strip()
+            if _runs_into_a_sentence(candidate[match.end("zh_unit"):]):
+                continue
         headings.append(
             {
                 "line_index": offset,

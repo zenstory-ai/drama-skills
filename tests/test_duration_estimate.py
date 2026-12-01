@@ -197,5 +197,30 @@ class UntimedTagConsistencyTests(unittest.TestCase):
         self.assertEqual(report["counts"]["untimed_tag_lines"], {"画面文字": 1})
 
 
+
+class SpeakerSourceTests(unittest.TestCase):
+    def test_guessed_speakers_are_listed_with_the_estimate(self) -> None:
+        script = (
+            "# EP001 测试\n\n## EP001-SC001 内 · 客厅 · 夜\n\n"
+            "字幕：三年后\n\n手机屏幕：未接来电（12）\n\n林晚：你回来了。\n"
+        ).encode("utf-8")
+        blocks, review = duration_estimate.parse_script_blocks(script)
+        report = duration_estimate.estimate(script, blocks, None, review)
+        self.assertIn("字幕", report["auto_discovered_speakers"]["names"])
+        self.assertIn("手机屏幕", report["auto_discovered_speakers"]["names"])
+
+    def test_a_declared_cast_is_not_reported_as_guessed(self) -> None:
+        script = (
+            "# EP001 测试\n\n人物：林晚\n\n## EP001-SC001 内 · 客厅 · 夜\n\n林晚：你回来了。\n"
+        ).encode("utf-8")
+        blocks, review = duration_estimate.parse_script_blocks(script)
+        report = duration_estimate.estimate(script, blocks, None, review)
+        self.assertNotIn("auto_discovered_speakers", report)
+
+    def test_cast_splits_only_on_list_separators(self) -> None:
+        self.assertEqual(duration_estimate._parse_cast_speakers("陈 默、Dr. Lin"), {"陈 默", "Dr. Lin"})
+        self.assertEqual(duration_estimate._parse_cast_speakers("林晚、Jack"), {"林晚", "Jack"})
+
+
 if __name__ == "__main__":
     unittest.main()
