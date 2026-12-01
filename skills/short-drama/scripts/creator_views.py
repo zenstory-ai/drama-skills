@@ -345,7 +345,7 @@ LOCK_HEAD_RE = re.compile(
     r"(LOCK-[A-Z0-9-]+)《([^》\n]+)》",
     re.MULTILINE,
 )
-OVERLAY_ONLY_RE = re.compile(r"只在后期叠加")
+OVERLAY_ONLY = "只在后期叠加"
 
 
 def _strip_emphasis(key: str) -> str:
@@ -407,7 +407,7 @@ def parse_settings(text: str) -> dict[str, Any]:
             "fields": {k: v for k, v in fields.items() if k not in ("连戏锁", "提示词名称")},
             "lock": lock,
             "locks": entry_locks,
-            "overlay": bool(OVERLAY_ONLY_RE.search(body)),
+            "overlay": OVERLAY_ONLY in body,
         })
     if not items:
         raise ValueError("没有找到 `## 人物 · 名称` 这样的设定条目")
@@ -439,6 +439,9 @@ def _number(identifier: str) -> str:
 
 
 def _slots(value: str) -> list[dict[str, Any]]:
+    # The checker's own slot punctuation reading, so a declaration it accepts
+    # in halfwidth form is shown as bound, not as "no reference written".
+    value = check.canonical_slot_punctuation(value)
     slots: list[dict[str, Any]] = []
     for match in check.REF_RE.finditer(value):
         slots.append({
@@ -496,6 +499,10 @@ def parse_storyboard(text: str) -> dict[str, Any]:
             "end": fields.get("终点", ""),
             "sound": fields.get("声音", ""),
             "screenText": fields.get("画面文字", ""),
+            # `无` / `无（…）` read by the checker's none rule, not by a 「starts
+            # with 无」 test that would also drop 「无人机掠过楼顶」.
+            "hasScreenText": bool(fields.get("画面文字", "").strip())
+            and not check._is_none(fields.get("画面文字", "")),
             "imgs": [
                 {"id": ident, "name": name, "ctl": control}
                 for ident, name, control in check.IMG_RE.findall(fields.get("图片提示词项", ""))
@@ -551,7 +558,10 @@ def start_frame(shot: dict[str, Any]) -> Optional[str]:
 
 # ------------------------------------------------------------------ prompts
 
-IMG_HEADING_RE = re.compile(r"^##[ \t\u3000]+(IMG-[A-Z0-9-]+) · ([^\r\n]+)\r?$", re.MULTILINE)
+IMG_HEADING_RE = re.compile(
+    r"^##[ \t\u3000]+(IMG-[A-Z0-9-]+)" + check.TITLE_SEPARATOR + r"([^\n]+?)[ \t\u3000]*$",
+    re.MULTILINE,
+)
 
 
 def parse_image_prompts(text: str) -> list[dict[str, Any]]:
@@ -667,13 +677,16 @@ def usable_groups(
         motion_id: check._plain(check._fields(body, owner=motion_id, errors=[]).get("分镜", ""))
         for motion_id, body in motions.items()
     }
-    # Findings about the documents as a whole (unpaired shots, repeated
-    # headings) name no entry, yet they can be about any group's members.
+    # Every checker finding opens with its owner -- an entry id or a document
+    # name -- and names the other entries it touches by id. A finding owned by
+    # the storyboard or the video prompts as a whole that names no entry
+    # (unpaired shots, repeated headings) can be about any group's members.
+    subjects = [check.finding_subjects(finding) for finding in findings]
     whole = [
         finding
-        for finding in findings
-        if finding.startswith(("分镜.md", "视频提示词.md"))
-        and not re.search(r"\b(?:SHOT|MOTION|GROUP)-[A-Z0-9-]+", finding)
+        for finding, about_ids in zip(findings, subjects)
+        if check.finding_owner(finding) in check.WHOLE_DOCUMENT_OWNERS
+        and about_ids == {check.finding_owner(finding)}
     ]
     board = documents.get(STORYBOARD)
     shots = (
@@ -681,7 +694,7 @@ def usable_groups(
         if board
         else None
     )
-    ids = re.findall(r"^##[ \t\u3000]+(GROUP-[A-Z0-9-]+)\b", clean_text, re.MULTILINE)
+    ids = check._titled_headings(clean_text, "GROUP")[0]
     usable = []
     for group in parse_video_groups(clean_text):
         if whole:
@@ -708,12 +721,17 @@ def usable_groups(
         if ids.count(group["id"]) > 1:
             problems.append(f"{VIDEO_PROMPTS}：{group['id']} 标题重复，按逐镜显示")
             continue
+        # The partial check above allows 待补参考图 while documents are still
+        # being written, but a group still waiting for pictures is not a body
+        # anyone can submit, so its members stay as separate cards.
+        group_fields = check._fields(
+            check._sections(clean_text, "GROUP").get(group["id"], ""), owner=group["id"], errors=[]
+        )
+        if check._has_pending_references(group_fields.get("输入参考图", "")):
+            problems.append(f"{VIDEO_PROMPTS}：{group['id']} 仍有待补参考图，按逐镜显示")
+            continue
         names = {group["id"], *group["members"], *(shot_of.get(m, "") for m in group["members"])} - {""}
-        about = [
-            finding
-            for finding in findings
-            if any(re.search(rf"(?<![A-Z0-9-]){re.escape(name)}(?![A-Z0-9-])", finding) for name in names)
-        ]
+        about = [finding for finding, about_ids in zip(findings, subjects) if about_ids & names]
         if about or not group["members"]:
             detail = about[0] if about else "没有成员"
             problems.append(f"{VIDEO_PROMPTS}：{group['id']} 未并入复制队列（{detail}），按逐镜显示")
@@ -737,12 +755,35 @@ MOVE_RE = re.compile(r"^(推近|拉远|左移|右移|上移|下移)\s*([0-9]+)\s
 MOVE_RATE_RE = re.compile(r"^(推近|拉远|左移|右移|上移|下移)\s*([0-9]+(?:\.[0-9]+)?)\s*[%％]\s*[/／]\s*秒$")
 BED_RE = re.compile(r"^\s*(?:(-?[0-9]+(?:\.[0-9]+)?)\s+)?(.+?)\s*$")
 VOICE_RE = re.compile(r"^\s*(-?[0-9]+(?:\.[0-9]+)?)\s+(.+?)\s*$")
-WINDOW_RE = re.compile(r"^\s*([0-9.]+)\s*[-–~]\s*([0-9.]+)\s*$")
-CUE_RE = re.compile(r"^\s*([0-9.]+)\s*[-–~]\s*([0-9.]+)\s+(.+?)\s*$")
+# BEGIN SHARED: time_range
+# A time range in 剪辑单.md: any dash an input method produces (`-–—－−~～`)
+# separates the two seconds, and each side is one plain decimal -- `2`, `0.5`
+# or `.5` -- so `1..5` is refused instead of crashing float().
+RANGE_DASH = r"[-–—－−~～]"
+SECONDS = r"(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+_INLINE_CUE_RE = re.compile(rf"^\s*({SECONDS})\s*{RANGE_DASH}\s*({SECONDS})\s+(.+?)\s*$")
+
+
+def inline_subtitle_timing(value: str) -> tuple[float, float, str] | None:
+    """`0.20-1.40 台词` on an unnumbered `字幕：` line -> (start, end, text).
+
+    Both ends must be written as decimals: a line of dialogue that opens with a
+    range -- `3-5 天内交货`, `3.5-5 折` -- is dialogue, not timing.
+    """
+    found = _INLINE_CUE_RE.match(value)
+    if found is None or "." not in found.group(1) or "." not in found.group(2):
+        return None
+    return float(found.group(1)), float(found.group(2)), found.group(3)
+# END SHARED: time_range
+# The edit tool's own time-range grammar (same shared region), so a time the
+# edit tool accepts is shown and one it refuses (`0.5.1`, `1..5`) is not read.
+_SECONDS = rf"({SECONDS})"
+WINDOW_RE = re.compile(rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s*$")
+CUE_RE = re.compile(rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s+(.+?)\s*$")
 KEYWORDS_RE = re.compile(r"[（(]重点[：:]\s*(.+?)\s*[）)]\s*$")
 SCREEN_TEXT_STYLES = ("卡片", "系统面板", "任务面板", "角标", "字卡")
 SCREEN_TEXT_RE = re.compile(
-    r"^\s*([0-9.]+)\s*[-–~]\s*([0-9.]+)\s+(" + "|".join(SCREEN_TEXT_STYLES) + r")\s+(.+?)\s*$"
+    rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s+(" + "|".join(SCREEN_TEXT_STYLES) + r")\s+(.+?)\s*$"
 )
 COUNTDOWN_RE = re.compile(r"[（(]倒计时[：:]\s*([0-9]+(?:\.[0-9]+)?|接续)\s*[）)]\s*$")
 RARITY_RE = re.compile(r"[（(](传说|史诗|稀有)[）)]$")
@@ -758,7 +799,128 @@ NUMBERED_RE = {
 }
 
 
+# BEGIN SHARED: delivery_spec
+# The 交付规格 lines of 剪辑单.md, read the same way by the edit tool (which
+# renders from them and refuses what it cannot read) and the dashboard (which
+# shows them and leaves an unreadable value blank). Each reader raises
+# ValueError with the creator-facing reason; the caller decides what to do.
+GRAIN_LIMIT = 20.0
+LOUDNESS_RANGE_LUFS = (-70.0, -5.0)
+TRUE_PEAK_RANGE_DBTP = (-9.0, 0.0)
+_MINUS_SIGNS = str.maketrans({"−": "-", "－": "-", "﹣": "-", "＋": "+"})
+_SPEC_SECONDS = re.compile(r"(?:约|大约)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒|sec)?", re.I)
+_SPEC_MINUTES = re.compile(
+    r"(?:约|大约)?\s*([0-9]+)\s*(?:分钟?|min)\s*(?:([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒)?)?", re.I
+)
+_SPEC_CLOCK = re.compile(r"([0-9]+)[:：]([0-5][0-9](?:\.[0-9]+)?)")
+_SPEC_NUMBER = r"[+-]?[0-9]+(?:\.[0-9]+)?"
+
+
+def strip_parentheticals(value: str) -> str:
+    """The text outside （…） / (…) notes, nested brackets included."""
+    out: list[str] = []
+    depth = 0
+    for ch in value:
+        if ch in {"（", "("}:
+            depth += 1
+        elif ch in {"）", ")"} and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
+def spec_value(value: str) -> str:
+    """A delivery value with its notes removed and every minus sign made ASCII."""
+    return strip_parentheticals(value).translate(_MINUS_SIGNS).strip()
+
+
+def parse_spec_seconds(value: str) -> float:
+    """`90`, `90 秒`, `约 90s`, `1分30秒`, `1:30` -> seconds; anything else is refused."""
+    text = spec_value(value)
+    found = _SPEC_SECONDS.fullmatch(text)
+    if found:
+        return float(found.group(1))
+    found = _SPEC_MINUTES.fullmatch(text)
+    if found:
+        return int(found.group(1)) * 60 + float(found.group(2) or 0)
+    found = _SPEC_CLOCK.fullmatch(text)
+    if found:
+        return int(found.group(1)) * 60 + float(found.group(2))
+    raise ValueError(
+        f"看不懂成片目标时长「{value.strip()}」；写成秒数（如 90 秒）、分秒（如 1分30秒）或 1:30"
+    )
+
+
+def read_delivery_field(name: str, value: str) -> dict[str, Any]:
+    """What one 交付规格 field sets: keys among target / lufs / true_peak / burn /
+    grain / shot_match / frame / fps. An unrelated field sets nothing."""
+    if name == "成片目标时长":
+        return {"target": parse_spec_seconds(value)}
+    if name == "交付响度":
+        value = value.translate(_MINUS_SIGNS)
+        found: dict[str, Any] = {}
+        peak = re.search(rf"({_SPEC_NUMBER})\s*dBTP\b", value, re.I)
+        if peak:
+            parsed_peak = float(peak.group(1))
+            low, high = TRUE_PEAK_RANGE_DBTP
+            if not low <= parsed_peak <= high:
+                raise ValueError(
+                    f"交付响度的真峰 {parsed_peak:g} dBTP 超出允许范围（{low:g} 到 {high:g} dBTP）"
+                )
+            found["true_peak"] = parsed_peak
+        lufs = re.search(rf"({_SPEC_NUMBER})\s*LUFS\b", value, re.I)
+        if lufs:
+            loudness = float(lufs.group(1))
+        else:
+            outside = re.sub(
+                rf"{_SPEC_NUMBER}\s*dBTP\b", " ", strip_parentheticals(value), flags=re.I
+            )
+            bare = re.search(_SPEC_NUMBER, outside)
+            if bare is None:
+                raise ValueError(f"看不懂交付响度「{value.strip()}」；写成如 -16 LUFS")
+            loudness = float(bare.group(0))
+        low, high = LOUDNESS_RANGE_LUFS
+        if not low <= loudness <= high:
+            raise ValueError(
+                f"交付响度 {loudness:g} LUFS 超出 {low:g} 到 {high:g} LUFS；检查负号是否写对"
+            )
+        found["lufs"] = loudness
+        return found
+    if name == "字幕":
+        return {"burn": value.strip() != "无" and "不烧" not in value}
+    if name == "颗粒":
+        if value.strip() in {"无", "不加"}:
+            return {"grain": None}
+        amount_text = re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", spec_value(value))
+        if amount_text is None:
+            raise ValueError(f"看不懂颗粒「{value.strip()}」；写 0–{GRAIN_LIMIT:g} 的数字或「无」")
+        amount = float(amount_text.group(0))
+        if not 0.0 <= amount <= GRAIN_LIMIT:
+            raise ValueError(
+                f"颗粒 {amount} 超出 0–{GRAIN_LIMIT:g}；这一档以上不再像胶片，像信号故障"
+            )
+        return {"grain": amount or None}
+    if name == "接镜匹配":
+        return {"shot_match": value.strip() not in {"无", "关"}}
+    if name == "画幅与帧率":
+        result: dict[str, Any] = {}
+        size = re.search(r"([0-9]{2,5})\s*[×x*]\s*([0-9]{2,5})", value)
+        if size:
+            result["frame"] = (int(size.group(1)), int(size.group(2)))
+        rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*(?:fps|帧)", value, re.I)
+        if rate:
+            result["fps"] = float(rate.group(1))
+        if not result:
+            raise ValueError(f"看不懂画幅与帧率「{value.strip()}」；写成如 1080×1920 · 24fps")
+        return result
+    return {}
+# END SHARED: delivery_spec
+
+
 def _delivery(lines: list[str]) -> dict[str, Any]:
+    """The 交付规格 as the edit tool reads it (same shared reader); a value the
+    edit tool would refuse is left blank here instead of guessed."""
     delivery: dict[str, Any] = {
         "target": None,
         "lufs": None,
@@ -766,38 +928,21 @@ def _delivery(lines: list[str]) -> dict[str, Any]:
         "frame": None,
         "fps": None,
         "grain": None,
-        "shot_match": False,
+        # The edit tool matches shots within a scene unless 「接镜匹配：无」.
+        "shot_match": True,
     }
+    keys = {"target", "lufs", "burn", "frame", "fps", "grain", "shot_match"}
     for raw in lines:
         match = CUT_FIELD_RE.match(raw)
         if not match:
             continue
-        name, value = _strip_emphasis(match.group(1)), match.group(2).strip()
-        if name == "成片目标时长":
-            found = re.search(r"[0-9]+(?:\.[0-9]+)?", value)
-            delivery["target"] = float(found.group(0)) if found else None
-        elif name == "交付响度":
-            found = re.search(r"-?[0-9]+(?:\.[0-9]+)?", value)
-            delivery["lufs"] = float(found.group(0)) if found else None
-        elif name == "字幕":
-            delivery["burn"] = value != "无" and "不烧" not in value
-        elif name == "颗粒":
-            if value in {"无", "不加"}:
-                delivery["grain"] = None
-            else:
-                found = re.search(r"[0-9]+(?:\.[0-9]+)?", value)
-                if found:
-                    amount = float(found.group(0))
-                    delivery["grain"] = amount if amount > 0 else None
-        elif name == "接镜匹配":
-            delivery["shot_match"] = value not in {"无", "关"}
-        elif name == "画幅与帧率":
-            size = re.search(r"([0-9]{2,5})\s*[×x*]\s*([0-9]{2,5})", value)
-            if size:
-                delivery["frame"] = [int(size.group(1)), int(size.group(2))]
-            rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*fps", value, re.I)
-            if rate:
-                delivery["fps"] = float(rate.group(1))
+        try:
+            found = read_delivery_field(_strip_emphasis(match.group(1)), match.group(2).strip())
+        except ValueError:
+            continue
+        for key, value in found.items():
+            if key in keys:
+                delivery[key] = list(value) if key == "frame" else value
     return delivery
 
 
@@ -842,6 +987,10 @@ def _subtitles(fields: dict[str, str]) -> list[dict[str, Any]]:
         return cues
     if not entries or entries[0].strip() == "无":
         return []
+    inline = inline_subtitle_timing(entries[0])
+    if inline is not None:
+        text, words = keywords(inline[2])
+        return [{"s": inline[0], "e": inline[1], "text": text, "keys": words}]
     text, words = keywords(entries[0])
     window = WINDOW_RE.match(fields.get("字幕时间", ""))
     return [{
@@ -967,10 +1116,9 @@ def _move(fields: dict[str, str], still: bool) -> Optional[dict[str, Any]]:
 
 
 def _seconds(value: Optional[str]) -> Optional[float]:
-    try:
-        return float((value or "").strip())
-    except ValueError:
-        return None
+    """Cut-list seconds in the edit tool's grammar; anything else is unread."""
+    text = (value or "").strip()
+    return float(text) if re.fullmatch(SECONDS, text) else None
 
 
 def _picture(fields: dict[str, str]) -> Any:
@@ -1098,13 +1246,16 @@ SEVERITIES = {
     "blocker": "must", "必须改": "must", "major": "should", "建议改": "should",
     "minor": "could", "可以更好": "could",
 }
+# The review skill writes one of these values in `- 结论：`. Label, tone and
+# the next-step kind are read from the value, never from free text: a
+# sentence like 「不可以继续」 contains 「可以继续」.
 VERDICTS = {
-    "PASS": ("可以继续", "ok"),
-    "REVISE": ("需要修改", "bad"),
-    "APPROVE": ("可以继续", "ok"),
-    "APPROVE_WITH_NOTES": ("可以继续，有建议", "ok"),
-    "PROVISIONAL": ("待补材料复核", "warn"),
-    "REJECT": ("需要重做", "bad"),
+    "PASS": ("可以继续", "ok", "continue"),
+    "REVISE": ("需要修改", "bad", "revise"),
+    "APPROVE": ("可以继续", "ok", "continue"),
+    "APPROVE_WITH_NOTES": ("可以继续，有建议", "ok", "continue"),
+    "PROVISIONAL": ("待补材料复核", "warn", "recheck"),
+    "REJECT": ("需要重做", "bad", "redo"),
 }
 TARGET_RE = re.compile(r"SHOT-[A-Z0-9-]+|CUT-[A-Z0-9-]+|(?:[A-Za-z0-9]+-)+SC[0-9]+")
 
@@ -1143,23 +1294,15 @@ def parse_review(text: str) -> dict[str, Any]:
             if cleaned:
                 deleted_hooks.append(cleaned)
     verdict = head.get("结论", "").strip()
-    upper = verdict.upper()
-    mapped = VERDICTS.get(upper)
-    verdict_label = mapped[0] if mapped else verdict
-    if mapped:
-        verdict_tone = mapped[1]
-    elif not verdict:
-        verdict_tone = "warn"
-    elif "可以继续" in verdict:
-        verdict_tone = "ok"
-    elif "待补" in verdict:
-        verdict_tone = "warn"
-    else:
-        verdict_tone = "bad"
+    mapped = VERDICTS.get(verdict.upper())
+    # A value outside the list is shown as written and asks for a look: the
+    # dashboard does not guess whether a sentence means pass or fail.
+    verdict_label, verdict_tone, verdict_kind = mapped if mapped else (verdict, "warn", "")
     return {
         "scope": head.get("范围", "").strip(),
         "verdict": verdict_label,
         "verdictTone": verdict_tone,
+        "verdictKind": verdict_kind,
         "independent": "独立" in head.get("复核方式", ""),
         "findings": findings,
         "deleted_hooks": deleted_hooks,

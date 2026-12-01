@@ -82,10 +82,23 @@ EPISODE_MAP_TEXT_KEYS = (
 EPISODE_MAP_LIST_KEYS = ("setup_payoff", "locations", "characters")
 EPISODE_MAP_PLACEHOLDERS = frozenset({"__FILL__"})
 SOURCE_SPAN_KEYS = ("source_chapters", "chapter_range", "source_chapter_span", "source_span")
+# A chapter number in Arabic or Chinese numerals, with its optional markers:
+# `第三章`, `ch-001`, `Ch 7`, or a bare `12` in a plain list such as `3, 4, 5`.
+_CHAPTER_NUM = r"(\d+|[零〇一二两三四五六七八九十百千]+)"
 _CHAPTER_RANGE_TOKEN_RE = re.compile(
-    r"(?:^|[\s,，、;；])(?:ch-?|第)?(\d+)章?\s*(?:\.\.|[-–—~至到])\s*(?:ch-?|第)?(\d+)章?(?=$|[\s,，、;；])",
+    r"(?:ch[-\s]?|第)?\s*" + _CHAPTER_NUM + r"\s*章?\s*(?:\.\.|[-–—~～至到]|\bto\b)\s*"
+    r"(?:ch[-\s]?|第)?\s*" + _CHAPTER_NUM + r"\s*章?",
     re.IGNORECASE,
 )
+# `第三章`, `ch-7`, or a number written straight before 章 (`1章、999章`). A
+# number with no chapter marker next to it -- 「2024年版」 -- is not a chapter.
+_MARKED_CHAPTER_RE = re.compile(
+    r"第\s*" + _CHAPTER_NUM + r"\s*章|\bch[-\s]?(\d+)"
+    r"|(?<![第\d零〇一二两三四五六七八九十百千])" + _CHAPTER_NUM + r"\s*章",
+    re.IGNORECASE,
+)
+# A value made only of numbers and list or range punctuation is a plain list.
+_PLAIN_CHAPTER_LIST_RE = re.compile(r"[\d\s,，、;；.\-–—~～至到]+")
 _MAX_CHAPTER_RANGE_EXPANSION = 1000
 
 
@@ -864,6 +877,11 @@ def merge_batch(
     }
 
 
+def _chapter_int(text: str) -> int | None:
+    """A chapter number in Arabic or Chinese numerals (三, 一百零五, 一〇五); 0 is none."""
+    return chinese_to_int(text) or None
+
+
 def _extract_chapter_refs(value: Any) -> tuple[bool, list[int]]:
     """Return ``(is_empty, chapter_numbers)`` for an optional source chapter span value."""
     if value is None:
@@ -877,18 +895,25 @@ def _extract_chapter_refs(value: Any) -> tuple[bool, list[int]]:
             return True, []
         refs: list[int] = []
         covered_spans: list[tuple[int, int]] = []
+        plain = _PLAIN_CHAPTER_LIST_RE.fullmatch(stripped) is not None
         for match in _CHAPTER_RANGE_TOKEN_RE.finditer(stripped):
-            start_num, end_num = int(match.group(1)), int(match.group(2))
+            start_num, end_num = _chapter_int(match.group(1)), _chapter_int(match.group(2))
+            marked = plain or bool(re.search(r"第|章|ch", match.group(0), re.IGNORECASE))
+            if start_num is None or end_num is None or not marked:
+                continue
             covered_spans.append(match.span())
             if start_num <= end_num and end_num - start_num <= _MAX_CHAPTER_RANGE_EXPANSION:
                 refs.extend(range(start_num, end_num + 1))
             else:
                 refs.extend([start_num, end_num])
-        for match in re.finditer(r"\d+", stripped):
+        singles = re.finditer(r"\d+", stripped) if plain else _MARKED_CHAPTER_RE.finditer(stripped)
+        for match in singles:
             pos = match.start()
             if any(span_start <= pos < span_end for span_start, span_end in covered_spans):
                 continue
-            refs.append(int(match.group(0)))
+            number = _chapter_int(next(group for group in match.groups() or (match.group(0),) if group))
+            if number is not None:
+                refs.append(number)
         return False, refs
     if isinstance(value, list):
         if not value:

@@ -128,19 +128,194 @@ CREATOR_SOURCE_ENTRIES: dict[str, tuple[str | tuple[str, ...], str, str]] = {
     "分镜.md": ("SHOT-", "首帧提示词", "输入参考图"),
 }
 
+# BEGIN SHARED: ref_slots
+# A creator types slot punctuation in either width and with loose spacing:
+# `REF-A(顺序:1)·a.png 《名》(用途:外貌; 控制:脸; 不得控制:衣服)`. Every reader of
+# 输入参考图 / 参考 / 参考音频 rewrites the fixed punctuation to its canonical
+# form first, so the cross-document checker and the production stage accept
+# exactly the same declarations. Paths, names and scope text are left as written.
+_SLOT_HEAD_PUNCTUATION_RE = re.compile(
+    r"((?:REF|PLAN)-[A-Za-z0-9][A-Za-z0-9-]*)[ \t]*[（(][ \t]*顺序[ \t]*[：:][ \t]*"
+    r"([1-9][0-9]*)[ \t]*[）)][ \t]*[·・][ \t]*",
+    re.IGNORECASE,
+)
+# A scope key is recognised only where a field starts: at the opening of the
+# bracket or right after a top-level ；/; separator. A key word inside a value
+# -- `控制：角色：林晚的脸型` -- and anything inside a value's own brackets --
+# `控制：脸型(不含妆容; 发型)` -- is value text and is never rewritten.
+_SLOT_SCOPE_KEY_RE = re.compile(r"[ \t]*(用途|角色|不得控制|控制)[ \t]*[：:][ \t]*")
+_SLOT_NAME_GAP_RE = re.compile(r"[ \t]+《")
+_SLOT_JOIN_RE = re.compile(r"[ \t]*[；;][ \t]*(?=(?:REF|PLAN)-[A-Za-z0-9])", re.IGNORECASE)
+_OPENERS = {"（": "）", "(": ")"}
+# One scope value: plain text, or a bracketed note of either width inside it.
+# The scope's own closing bracket is the one that balances its opening one.
+SCOPE_VALUE = r"(?:[^；（）()\n]|（[^（）()\n]*）|\([^（）()\n]*\))+"
+
+
+def _closing_bracket(text: str, start: int) -> int | None:
+    """Index of the bracket that balances the one at ``start``, on the same line."""
+    depth = 0
+    for index in range(start, len(text)):
+        ch = text[index]
+        if ch == "\n":
+            return None
+        if ch in _OPENERS:
+            depth += 1
+        elif ch in {"）", ")"}:
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _canonical_scope(inner: str) -> str | None:
+    """`用途:外貌; 控制:脸型(不含妆容)` -> `用途：外貌；控制：脸型(不含妆容)`, or None."""
+    chunks: list[str] = []
+    depth = 0
+    begin = 0
+    for index, ch in enumerate(inner):
+        if ch in _OPENERS:
+            depth += 1
+        elif ch in {"）", ")"}:
+            depth -= 1
+        elif ch in {"；", ";"} and depth == 0:
+            chunks.append(inner[begin:index])
+            begin = index + 1
+    chunks.append(inner[begin:])
+    fields: list[list[str]] = []
+    for chunk in chunks:
+        key = _SLOT_SCOPE_KEY_RE.match(chunk)
+        if key is not None:
+            fields.append([key.group(1), chunk[key.end():]])
+        elif fields:
+            fields[-1][1] += ";" + chunk
+        else:
+            return None
+    return "；".join(name + "：" + text.strip(" \t") for name, text in fields)
+
+
+def canonical_slot_punctuation(value: str) -> str:
+    """`REF-A(顺序:1)・ a.png 《名》(控制:脸; 不得控制:衣服)` -> the fullwidth form."""
+
+    def head(match: re.Match[str]) -> str:
+        return f"{match.group(1)}（顺序：{match.group(2)}）· "
+
+    value = _SLOT_NAME_GAP_RE.sub("《", _SLOT_HEAD_PUNCTUATION_RE.sub(head, value))
+    out: list[str] = []
+    cursor = 0
+    while True:
+        name_end = value.find("》", cursor)
+        if name_end == -1:
+            out.append(value[cursor:])
+            break
+        opening = name_end + 1
+        while opening < len(value) and value[opening] in " \t":
+            opening += 1
+        closing = (
+            _closing_bracket(value, opening)
+            if opening < len(value) and value[opening] in _OPENERS
+            else None
+        )
+        scope = None if closing is None else _canonical_scope(value[opening + 1 : closing])
+        if closing is None or scope is None:
+            out.append(value[cursor : name_end + 1])
+            cursor = name_end + 1
+            continue
+        out.append(value[cursor : name_end + 1] + "（" + scope + "）")
+        cursor = closing + 1
+    return _SLOT_JOIN_RE.sub("；", "".join(out))
+
+# The empty and pending forms of 输入参考图 / 参考. Every reader asks these
+# same questions, so `无(文生视频)` or `无(待补参考图：…)` cannot be text-to-video
+# for one stage and a broken declaration for the next.
+_NONE_BRACKETS = {"（": "）", "(": ")"}
+_PENDING_SUFFIX_RE = re.compile(r"[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
+_NO_EXTERNAL_RE = re.compile(r"无(?:外部参考)?(?:（[^）\n]+）|\([^)\n]+\))?(?:[；;][^\n]*)?。?")
+
+
+def _mentions_slot(value: str) -> bool:
+    folded = value.casefold()
+    return "ref-" in folded or "plan-" in folded
+
+
+def _balanced(text: str) -> bool:
+    stack: list[str] = []
+    for ch in text:
+        if ch in _NONE_BRACKETS:
+            stack.append(_NONE_BRACKETS[ch])
+        elif ch in {"）", ")"} and (not stack or stack.pop() != ch):
+            return False
+    return not stack
+
+
+def none_note(value: str) -> str | None:
+    """`无` -> "", `无（备注）` / `无(备注)` -> 备注, anything else -> None.
+
+    One bracket pair of either width wraps the whole note; brackets inside
+    the note must balance (「许棠人物图（IMG-...）」), and a note that names a
+    slot is a declaration, not an empty value.
+    """
+    plain = value.strip()
+    if plain.endswith("。"):
+        plain = plain[:-1].rstrip()
+    if _mentions_slot(plain):
+        return None
+    if plain == "无":
+        return ""
+    if len(plain) < 4 or plain[0] != "无" or _NONE_BRACKETS.get(plain[1]) != plain[-1]:
+        return None
+    note = plain[2:-1]
+    return note if note.strip() and _balanced(note) else None
+
+
+def is_text_to_video(value: str) -> bool:
+    """`无` or `无（文生视频）` in either bracket width."""
+    return none_note(value) in {"", "文生视频"}
+
+
+def has_pending_references(value: str) -> bool:
+    """`无（待补参考图…）`, or real slots followed by `；待补参考图：…`."""
+    stripped = value.strip()
+    if stripped.startswith(("无（待补参考图", "无(待补参考图")):
+        return True
+    return bool(_PENDING_SUFFIX_RE.search(stripped))
+
+
+def strip_pending_suffix(value: str) -> str:
+    """The declaration without its trailing `；待补参考图：…` gap list."""
+    return _PENDING_SUFFIX_RE.sub("", value.strip())
+
+
+def is_no_external_reference(value: str) -> bool:
+    """An image prompt's 参考 that sends no picture: `无`, `无外部参考`, a note, a remark."""
+    stripped = value.strip()
+    return (
+        not _mentions_slot(stripped)
+        and "待补参考图" not in stripped
+        and bool(_NO_EXTERNAL_RE.fullmatch(stripped))
+    )
+# END SHARED: ref_slots
+
+
 REF_SLOT_RE = re.compile(r"REF-[A-Z0-9][A-Z0-9-]{0,79}")
 # A slot head, not a bare substring: a real reference file may legitimately be
 # named `plan-sheet.png`, and that is not a creator-supplied declaration.
-PLAN_SLOT_HEAD_RE = re.compile(r"PLAN-[A-Za-z0-9][A-Za-z0-9-]{0,79}（顺序：")
+# Slot punctuation is read in either width, with any spacing around the
+# separator dot: `（顺序：1）· `, `(顺序:1)·`, `（顺序：1）・ ` are one slot head.
+_SLOT_ORDER = r"[（(]顺序[：:][ \t]*([1-9]\d*)[ \t]*[）)][ \t]*[·・][ \t]*"
+PLAN_SLOT_HEAD_RE = re.compile(r"PLAN-[A-Za-z0-9][A-Za-z0-9-]{0,79}[（(]顺序[：:]")
+# Slot ids are uppercase in every reader; the head above stays case-blind only
+# so a lowercase PLAN slot is still recognised as one and refused.
+# Scopes are read on canonical punctuation (`canonical_slot_punctuation` runs
+# first) with the checker's SCOPE_VALUE, so a value may carry its own note --
+# `控制：脸型(不含妆容)` -- and both readers accept the same declarations.
+_SLOT_SCOPE = (
+    rf"（(?:用途：({SCOPE_VALUE})；)?控制：({SCOPE_VALUE})；不得控制：({SCOPE_VALUE})）"
+)
 PLAN_SLOT_RE = re.compile(
-    r"PLAN-[A-Za-z0-9][A-Za-z0-9-]{0,79}（顺序：[1-9]\d*）· "
-    r"(?:IMG|SHOT)-[A-Za-z0-9-]+《[^》\n]+》（[^）\n]*）"
+    r"PLAN-[A-Z0-9][A-Z0-9-]{0,79}" + _SLOT_ORDER
+    + r"(?:IMG|SHOT)-[A-Z0-9-]+《[^》\n]+》" + _SLOT_SCOPE
 )
-T2V_EMPTY_INPUT_REFERENCE_RE = re.compile(r"无(?:（文生视频）)?。?")
-EMPTY_INPUT_REFERENCE_RE = re.compile(
-    r"无(?:[（(](?:[^（）()\n]|[（(](?:[^（）()\n]|[（(](?:[^（）()\n]|[（(][^（）()\n]*[）)])*[）)])*[）)])+[）)])?。?"
-)
-TRAILING_PENDING_REFERENCE_RE = re.compile(r"[；;][ \t]*待补参考图[：:][^；;。\n]+。?$")
 SOURCE_ENTRY_RE = re.compile(r"[A-Z][A-Z0-9-]{1,99}")
 REFERENCE_SUFFIX_RE = r"(?:png|jpe?g|webp)"
 # 用途 is the creator-facing question "what does this picture decide here"; the
@@ -148,9 +323,8 @@ REFERENCE_SUFFIX_RE = r"(?:png|jpe?g|webp)"
 # declaration written before that field existed still prepares, and so the
 # creator-side diagnostic stays with creator_markdown_check.py.
 REFERENCE_LINE_WITH_PURPOSE_RE = re.compile(
-    rf"(REF-[A-Z0-9][A-Z0-9-]{{0,79}})（顺序：([1-9]\d*)）· "
-    rf"([^；\n]+?\.{REFERENCE_SUFFIX_RE})《([^》\n]+)》"
-    r"（(?:用途：([^；）\n]+)；)?控制：([^；）\n]+)；不得控制：([^）\n]+)）",
+    r"((?-i:REF-[A-Z0-9][A-Z0-9-]{0,79}))" + _SLOT_ORDER
+    + rf"([^；\n]+?\.{REFERENCE_SUFFIX_RE})《([^》\n]+)》" + _SLOT_SCOPE,
     re.IGNORECASE,
 )
 BUILTIN_AUDIO_CAPABLE_PROVIDERS = frozenset({"seedance", "minimax-h3"})
@@ -169,11 +343,32 @@ BUILTIN_DEFAULT_VIDEO_ROLES = frozenset(
 # 顺序 stays the provider's own audio numbering (`@音频N`, `<Audio N>`).
 AUDIO_REFERENCE_ROLE = "reference_audio"
 AUDIO_REFERENCE_LINE_RE = re.compile(
-    r"(REF-[A-Z0-9][A-Z0-9-]{0,79})（顺序：([1-9]\d*)）· "
-    r"([^；\n]+?\.(?:wav|mp3|m4a|aac|flac|opus))《([^》\n]+)》"
-    r"（用途：[^；）\n]+；角色：([^；）\n]+)；控制：([^；）\n]+)；不得控制：([^）\n]+)）",
+    r"((?-i:REF-[A-Z0-9][A-Z0-9-]{0,79}))" + _SLOT_ORDER
+    + r"([^；\n]+?\.(?:wav|mp3|m4a|aac|flac|opus))《([^》\n]+)》"
+    + rf"（用途：{SCOPE_VALUE}；角色：({SCOPE_VALUE})；控制：({SCOPE_VALUE})；不得控制：({SCOPE_VALUE})）",
     re.IGNORECASE,
 )
+
+
+def _slot_problem(clause: str) -> str:
+    """Name the first part of a reference slot that does not read, for the error."""
+
+    text = clause.strip()
+    if not re.match(r"(?:REF|PLAN)-[A-Za-z0-9]", text):
+        return "slot must start with REF-... or PLAN-..."
+    if not re.search(r"[（(]顺序[：:][ \t]*[1-9]\d*[ \t]*[）)]", text):
+        return "missing （顺序：N）"
+    if not re.search(r"[）)][ \t]*[·・]", text):
+        return "missing · between （顺序：N） and the file"
+    if text.startswith(("REF-", "ref-")) and not re.search(
+        r"\.(?:png|jpe?g|webp|wav|mp3|m4a|aac|flac|opus)[ \t]*《", text, re.IGNORECASE
+    ):
+        return "file path must end in a supported image or audio extension before 《名称》"
+    if not re.search(r"《[^》\n]+》", text):
+        return "missing 《名称》"
+    if not re.search(r"控制[：:]", text) or not re.search(r"不得控制[：:]", text):
+        return "missing （控制：…；不得控制：…）"
+    return "slot punctuation does not match （用途：…；控制：…；不得控制：…）"
 
 
 class ConfirmationRequiredError(RuntimeError):
@@ -1008,7 +1203,7 @@ def _markdown_section(document: str, source_entry: str) -> str:
         _normalize_newlines(document), preserve_copyable=True
     )
     heading = re.compile(
-        rf"^##[ \t\u3000]+{re.escape(source_entry)}(?:[ \t\u3000]+·.*)?[ \t\u3000]*$",
+        rf"^##[ \t\u3000]+{re.escape(source_entry)}(?:[ \t\u3000]*·.*)?[ \t\u3000]*$",
         re.MULTILINE,
     )
     matches = list(heading.finditer(document))
@@ -1075,9 +1270,9 @@ def _split_slot_clauses(value: str) -> list[str]:
     paren_depth = 0
     quote_depth = 0
     for idx, ch in enumerate(trimmed):
-        if ch == "（":
+        if ch in "（(":
             paren_depth += 1
-        elif ch == "）":
+        elif ch in "）)":
             paren_depth -= 1
             if paren_depth < 0:
                 raise ValueError("source entry input-reference declaration is invalid")
@@ -1087,7 +1282,7 @@ def _split_slot_clauses(value: str) -> list[str]:
             quote_depth -= 1
             if quote_depth < 0:
                 raise ValueError("source entry input-reference declaration is invalid")
-        elif ch == "；" and paren_depth == 0 and quote_depth == 0:
+        elif ch in "；;" and paren_depth == 0 and quote_depth == 0:
             clause = trimmed[start:idx]
             if not clause:
                 raise ValueError("source entry input-reference declaration is invalid")
@@ -1155,31 +1350,8 @@ def _field_values(section: str, field_name: str) -> list[str]:
 
 
 def _is_empty_input_reference(value: str) -> bool:
-    """Match single-line `无` plus an optional balanced `（…）` / `(…)` note."""
-    if "\n" in value or "\r" in value:
-        return False
-    if EMPTY_INPUT_REFERENCE_RE.fullmatch(value) is not None:
-        return True
-    trimmed = value[:-1] if value.endswith("。") else value
-    if trimmed == "无":
-        return True
-    if not trimmed.startswith("无"):
-        return False
-    note = trimmed[1:]
-    if not note or note[0] not in {"（", "("}:
-        return False
-    pairs = {"（": "）", "(": ")"}
-    stack: list[str] = []
-    for idx, ch in enumerate(note):
-        if ch in pairs:
-            stack.append(pairs[ch])
-        elif ch in {"）", ")"}:
-            if not stack or stack[-1] != ch:
-                return False
-            stack.pop()
-            if not stack:
-                return idx == len(note) - 1 and idx > 1
-    return False
+    """`无` or `无（备注）` in either bracket width (the shared `none_note`)."""
+    return none_note(value) is not None
 
 
 def _markdown_reference_bindings_with_purpose(
@@ -1196,43 +1368,28 @@ def _markdown_reference_bindings_with_purpose(
         raise ValueError(f"source entry has no {field_name} declaration")
     if len(lines) != 1:
         raise ValueError(f"source entry has duplicate {field_name} declarations")
-    value = lines[0].strip()
+    value = canonical_slot_punctuation(lines[0].strip())
     if field_name == "输入参考图":
         if creator_supplied_ok:
-            value = TRAILING_PENDING_REFERENCE_RE.sub("", value).strip()
-            if (
-                not _contains_ref_token(value)
-                and not PLAN_SLOT_HEAD_RE.search(value)
-                and _is_empty_input_reference(value)
-            ):
+            value = strip_pending_suffix(value)
+            if none_note(value) is not None:
                 return []
         else:
-            if T2V_EMPTY_INPUT_REFERENCE_RE.fullmatch(value):
+            if is_text_to_video(value):
                 return []
-            if TRAILING_PENDING_REFERENCE_RE.search(value) or (
-                not _contains_ref_token(value)
-                and not PLAN_SLOT_HEAD_RE.search(value)
-                and _is_empty_input_reference(value)
-            ):
+            if has_pending_references(value) or none_note(value) is not None:
                 raise ValueError(
                     "source entry 输入参考图 has pending or unsubmittable references "
                     f"({value}); bind real REF-... files or write 无 / 无（文生视频） "
                     "before producing"
                 )
     if field_name == "参考":
-        if "待补参考图" in value or TRAILING_PENDING_REFERENCE_RE.search(value):
+        if "待补参考图" in value or has_pending_references(value):
             raise ValueError(
                 "source entry 参考 has pending or unsubmittable references "
                 f"({value}); bind real REF-... files or write 无 before producing"
             )
-        if (
-            not _contains_ref_token(value)
-            and not PLAN_SLOT_HEAD_RE.search(value)
-            and (
-                _is_empty_input_reference(value)
-                or re.fullmatch(r"无(?:外部参考)?(?:；[^\n]*)?。?", value)
-            )
-        ):
+        if none_note(value) is not None or is_no_external_reference(value):
             return []
     # A `PLAN-...` slot is a picture the creator attaches in their own tool, so
     # this suite has no file to send. The rendering job that draws a shot's own
@@ -1250,13 +1407,19 @@ def _markdown_reference_bindings_with_purpose(
                     "source entry declares creator-supplied references (PLAN-...); "
                     "bind the real files as REF-... before producing"
                 )
-            if PLAN_SLOT_RE.fullmatch(clause) is None:
-                raise ValueError("source entry input-reference declaration is invalid")
+            if PLAN_SLOT_RE.fullmatch(clause.strip()) is None:
+                raise ValueError(
+                    "source entry input-reference declaration is invalid: "
+                    + _slot_problem(clause)
+                )
             had_plan_slots = True
             continue
-        match = REFERENCE_LINE_WITH_PURPOSE_RE.fullmatch(clause)
+        match = REFERENCE_LINE_WITH_PURPOSE_RE.fullmatch(clause.strip())
         if match is None:
-            raise ValueError("source entry input-reference declaration is invalid")
+            raise ValueError(
+                "source entry input-reference declaration is invalid: "
+                + _slot_problem(clause)
+            )
         parsed.append(
             (
                 {
@@ -1311,7 +1474,7 @@ def _markdown_audio_bindings(section: str) -> list[dict[str, Any]]:
         return []
     if len(lines) != 1:
         raise ValueError("source entry has duplicate 参考音频 declarations")
-    value = lines[0].strip()
+    value = canonical_slot_punctuation(lines[0].strip())
     if (
         not _contains_ref_token(value)
         and not PLAN_SLOT_HEAD_RE.search(value)
@@ -1321,12 +1484,18 @@ def _markdown_audio_bindings(section: str) -> list[dict[str, Any]]:
     matches = list(AUDIO_REFERENCE_LINE_RE.finditer(value))
     cursor = 0
     for index, match in enumerate(matches):
-        if value[cursor : match.start()] != ("" if index == 0 else "；"):
+        gap = value[cursor : match.start()]
+        if (gap.strip() if index == 0 else gap.strip(" \t")) not in (
+            {""} if index == 0 else {"；", ";"}
+        ):
             matches = []
             break
         cursor = match.end()
-    if not matches or value[cursor:] not in {"", "。"}:
-        raise ValueError("source entry 参考音频 declaration is invalid")
+    if not matches or value[cursor:].strip() not in {"", "。"}:
+        raise ValueError(
+            "source entry 参考音频 declaration is invalid: "
+            + _slot_problem(value.split("；")[0].split(";")[0])
+        )
     bindings = sorted(
         (
             {

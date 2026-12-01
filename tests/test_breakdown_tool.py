@@ -137,6 +137,19 @@ class EpisodeNumberTests(unittest.TestCase):
             with self.subTest(stem=stem):
                 self.assertEqual(breakdown.episode_number(stem), expected)
 
+    def test_chinese_numerals_and_resolutions_do_not_pick_the_wrong_number(self):
+        for stem, expected in (("2026新剧_第三集", 3), ("1080P_第十二集", 12),
+                               ("第一百零五集", 105), ("重生之我在1998 03", 3)):
+            with self.subTest(stem=stem):
+                self.assertEqual(breakdown.episode_number(stem), expected)
+
+    def test_a_bare_number_is_reported_as_a_guess(self):
+        guessed = dict(episode(1, 10.0, [10.0], []), source="片段01.mp4", episode_guessed=True)
+        marked = dict(episode(2, 10.0, [10.0], []), source="第2集.mp4")
+        warnings = breakdown.profile([guessed, marked], opening=1)["warnings"]
+        self.assertTrue(any("片段01.mp4" in item and "猜" in item for item in warnings), warnings)
+        self.assertFalse(any("第2集.mp4" in item for item in warnings), warnings)
+
 
 class ProfileTests(unittest.TestCase):
     def test_opening_episodes_are_reported_apart_from_later_ones(self):

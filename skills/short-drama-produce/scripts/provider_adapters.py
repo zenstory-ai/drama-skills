@@ -156,9 +156,12 @@ def _safe_detail(value: object) -> str | None:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in collapsed):
         return None
+    # Any slash may be a path or URL, and a denylist of path roots always
+    # misses one (`/opt/app/secret.txt`); drop such details entirely.
+    if "/" in collapsed or "\\" in collapsed:
+        return None
     if re.search(
-        r"://|(?<![\w.])/(?:Users|home|private|var|tmp)/|\b[A-Za-z]:[\\/]"
-        r"|\bbearer\s+\S+|\bsk-[A-Za-z0-9_-]{8,}"
+        r"\bbearer\s+\S+|\bsk-[A-Za-z0-9_-]{8,}"
         r"|\b(?:authorization|password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]",
         collapsed,
         re.IGNORECASE,
@@ -291,25 +294,15 @@ def _prompt_already_binds_references(
 ) -> bool:
     if "retention_analysis:" in prompt:
         return True
-    if reference_tokens:
-        return all(
-            re.search(rf"{re.escape(token)}(?!\d)", prompt) is not None
-            for token in reference_tokens
-        )
-    count = len(bindings)
-    return bool(count) and (
-        all(
-            re.search(rf"<Picture {index}>(?!\d)", prompt) is not None
-            for index in range(1, count + 1)
-        )
-        or all(
-            re.search(rf"@图片{index}(?!\d)", prompt) is not None
-            for index in range(1, count + 1)
-        )
-        or all(
-            re.search(rf"图{index}(?!\d)", prompt) is not None
-            for index in range(1, count + 1)
-        )
+    # Only a provider's own positional tokens prove the prose already binds every
+    # reference. Without them (a provider that takes no tokens) the prose cannot
+    # be trusted: "三分构图1/3处" or "地图1秒" would read as a binding, so the
+    # contract is always appended.
+    if not reference_tokens or len(reference_tokens) != len(bindings):
+        return False
+    return all(
+        re.search(rf"{re.escape(token)}(?!\d)", prompt) is not None
+        for token in reference_tokens
     )
 
 

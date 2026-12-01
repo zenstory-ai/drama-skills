@@ -575,15 +575,36 @@ class CreatorFirstGoldenTests(unittest.TestCase):
             self.assertEqual(
                 [error for error in errors if "条目标题必须写成" in error], [], errors
             )
-            # A heading that does try to name something is still rejected.
+            # A heading that tries to name something without the separator is
+            # still rejected.
             path.write_text(
-                document[:first] + "\n## 人物·江晨\n" + document[first:],
+                document[:first] + "\n## 人物江晨\n" + document[first:],
                 encoding="utf-8",
             )
             errors = creator_markdown_check.validate_episode(episode, project)
             self.assertTrue(
                 [error for error in errors if "条目标题必须写成" in error], errors
             )
+
+    def test_entry_headings_read_with_or_without_spaces_around_the_dot(self) -> None:
+        """`## 人物·江晨` is the same entry as `## 人物 · 江晨`, as a scene heading is."""
+
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory)
+            episode = project / "剧集/EP001"
+            shutil.copytree(EPISODE, episode)
+            for name, kind in (
+                ("视觉设定.md", "人物"),
+                ("分镜.md", "SHOT"),
+                ("视频提示词.md", "MOTION"),
+                ("图片提示词.md", "IMG"),
+            ):
+                path = episode / name
+                text = path.read_text(encoding="utf-8")
+                path.write_text(
+                    re.sub(rf"(?m)^(## {kind}[^ \n]*) · ", r"\1·", text), encoding="utf-8"
+                )
+            self.assertEqual(creator_markdown_check.validate_episode(episode, project), [])
 
     def test_validator_catches_a_motion_duration_that_drifts_from_its_shot(self) -> None:
         """时长 is what reaches the generator; a stale copy must not pass silently.

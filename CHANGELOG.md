@@ -26,6 +26,12 @@
   - `novel_index.py` 的 `index` 与 `verify` 新增 `--ignore-preamble`：在不修改只读原著的前提下跳过超过 500 字的网文前置元数据/说明块（并在 `_index.json` 持久化 `preamble_ignored: true` 供后续 `verify` 放行，默认仍硬拦截以防误漏楔子正文）。
 - 单镜对白语速软告警与配置说明对齐（`short-drama`、`short-drama-develop`）：`creator_markdown_check.py` 在 `short-drama.json` 显式声明 `format.pacing` 发声语速时，按单镜可复制视频提示词折算发声时长，超出镜长 1.35 倍时输出 `WARNING` 软提醒（`VID-05`，不升级为硬阻断）；`short-drama/SKILL.md` 与 `creative-brief.md` 同步补齐中文提示词与混合语速配置示例及各视频模型原生时长区间说明。
 
+### Changed
+
+- 跨文档检查（`short-drama`）：`视觉设定.md` 里只有一个字符的提示词名称改为提醒，不再阻断；`时长` 写成 `1分05秒`、`0:05`、`3-5s` 这类带数字却不是秒数的写法时报出格式错误（写成 `65s`，待定写「待定」），不再取第一个数字去比对。
+- 剪辑单交付规格读不出来时直接报错（`short-drama-edit`）：目标时长认秒数、`1分30秒` 或 `1:30`，响度须在 −70 到 −5 LUFS，帧率可写 `fps` 或 `帧`，颗粒只认数字或「无」；以前会只取第一个数字或退回默认值。
+- 无编号 `字幕：` 的行内定时要求起止两端都写小数（`0.20-1.50`）；台词本身以 `3-5` 这类区间开头时按台词处理，`check` 另给提醒（`short-drama-edit`）。
+
 ### Removed
 
 - 删除旧格式示例 `examples/golden-project/`、`examples/excerpt-chain/` 与迁移工具 `tools/compact_refs.py`；它们只服务已退役的 JSON 检查器或使用早期字段名，现行五文档工作流不使用，示例请看 `examples/creator-first/`。
@@ -33,6 +39,13 @@
 ### Fixed
 
 - Seedance 2.5 方言更正参考素材上限：单次最多 30 张图、10 段视频、10 段音频（Flash 为 10 / 5 / 5），原写的 9 张图已过时。
+- 跨文档检查与创作台（`short-drama`）：分镜 `来源` 只把开头的场景 ID 当作来源，说明里提到的其他场景不再造成漏报或「合生分组不能跨场次」误报；条目标题 `·` 两侧可不留空格，ID 紧贴标题文字、字段名带括注时直接指出那一行；`无(文生视频)`、`无(待补参考图…)` 的半角括号与全角同样可读，仍有待补参考图的合生分组不进复制队列。
+- 创作台（`short-drama`）：审查结论只按 `PASS`、`REVISE` 等取值判定，表外的句子显示为待确认，不再把「不可以继续」读成通过；「台词」标记只看剪辑单字幕；剪辑单的时间、交付规格与行内定时字幕按剪辑工具的同一套写法显示（`1分30秒`、`−14 LUFS`、`30帧`），写错的值留空而不是退回原文；语言标签不再接受 `Chinese` 这类语言名称。
+- 无素材记号的生成接口不再因为正文里出现「图1」「构图1/3」而省掉参考约束（`short-drama-produce`）；供应商报错里带路径的内容一律不显示。
+- 字幕与画面文字的出处核对按 Unicode 类别忽略标点（含台词里的 `～`），`你真的要走?` 与 `你**真的**要走？` 都能对上剧本，只有 `✓` 或表情的画面文字照常比对；时间区间认 `～`、`—` 等输入法写法，`1..5` 不再导致崩溃；说话人「系统管理员」不再被当成系统音色，俄文等分词文字按词换行，泰文等不分词文字仍按字切，任何一行都不超过行宽（`short-drama-edit`）。
+- 参考声明的标点两种宽度都认，`·` 前后空格随意，控制范围的值可以带括注（`脸型(不含妆容)`），跨文档检查与投产接受同一批写法；投产写错时指出缺的是哪一段，条目标题 `·` 前不留空格也能读到（`short-drama`、`short-drama-produce`）。
+- 估时在没有 `人物：` 时把猜到的说话人列在 `auto_discovered_speakers`，`人物：` 只按列表分隔符拆分（`short-drama-write`）；对标拆解的集号认中文数字（含 `一〇五`），只从文件名数字猜出的集号会在 `warnings` 里列出（`short-drama-breakdown`）。
+- 分集大纲的原著章节引用认中文数字（含 `一〇五`）、`ch-001 to ch-005` 与 `999章`，不再把「2024年版」算成章节（`short-drama-develop`）；原著索引不再把 `第三集团军已经到了。` 这类正文切成章节（`short-drama-novel-analyze`）。
 - MiniMax H3 方言更正 H3-Max 与 H3-Max-Turbo 的能力：两者同样支持参考模式（`full-reference`），并补充默认开启的提示词扩写参数 `prompt_expansion_mode`。
 - 外文借词估时丢字段与画面文字未计价标签口径不一致（`short-drama-write`）：修复 `duration_estimate.py` 在中文剧本夹带少量外文借词且仅声明 `spoken_characters_per_second` 时整项丢弃 `speech_seconds` / `speech_share` 的问题（现照常输出已计价发声时长并标记 `speech_partial: true`，同时保留 `untimed_speech` 提醒）；修复已声明 `on_screen_text_characters_per_second` 时 `counts.untimed_tag_lines` 仍残留 `画面文字`、与 `untimed.tag_lines` 口径不一致的问题。
 - 无编号单句定时字幕解析与复合过渡景别统计（`short-drama-edit`、`short-drama`）：修复 `edit_tool.py` 原仅支持 `- 字幕时间：` 而无法解析单句行内定时 `- 字幕：<起>-<止> <台词>`（含冒号入加粗写法）的问题，收紧时间窗正则并拦截冲突混用；修复 `creator_views.py` 漏计中文复合过渡景别（如 `中景缓推至近景`、`中景推至特写`、`全景推进至手部细节`）及英文近景/特写表达导致近景占比统计偏低的问题。

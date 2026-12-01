@@ -33,7 +33,7 @@ class LanguageTagTests(unittest.TestCase):
     def test_malformed_tag_is_refused_at_init_not_at_use(self) -> None:
         # Nothing downstream re-checks this value, so a bad tag would otherwise
         # propagate into every artifact that claims to follow it.
-        for value in ("", "   ", "zh_CN", "中文", "e", "en--US"):
+        for value in ("", "   ", "zh_CN", "中文", "e", "en--US", "Chinese", "Mandarin"):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     project_tool.normalize_language_tag(value, field="language")

@@ -398,6 +398,11 @@ function viewForPath(path) {
   return view ? `#/${episode}/${view}` : `#/${episode}`;
 }
 
+/* A fence opens with up to three spaces of indent (CommonMark), the same rule
+   the checker uses; four spaces is an indented code line, not a fence. */
+const FENCE_OPEN = /^[ \t]{0,3}(`{3,}|~{3,})/;
+const fenceClose = (marker) => new RegExp(`^[ \\t]{0,3}${marker[0]}{${marker.length},}[ \\t]*$`);
+
 function reviewPassed(row, review = null) {
   if (!row?.has?.review) return false;
   if (Number(row?.review?.must) > 0) return false;
@@ -424,7 +429,7 @@ function nextFor(row) {
     };
   }
   if (row.has.review && row.reviewTone === "bad") {
-    const redo = /重做/.test(row.reviewLabel || "");
+    const redo = row.reviewKind === "redo";
     return {
       kind: "fix", rank: 0,
       text: redo ? "按审查结论重做这一集" : "按审查意见修改这一集",
@@ -446,7 +451,7 @@ function nextFor(row) {
   if (!row.has.film) return { kind: "render", rank: 3, text: "按剪辑单渲染成片", ask: `请按 ${id} 的剪辑单.md 渲染成片。`, href: `#/${id}/film` };
   if (!row.has.review) return { kind: "review", rank: 4, text: "审查这一集", ask: `请审查 ${id}。`, href: `#/${id}` };
   if (!reviewPassed(row)) {
-    const provisional = /待补/.test(row.reviewLabel || "");
+    const provisional = row.reviewKind === "recheck";
     return {
       kind: "review", rank: 4,
       text: provisional ? "补齐材料后复核审查" : "确认审查结论",
@@ -644,12 +649,11 @@ function renderMarkdown(content) {
       line = line.slice(closeAt + 3);
       if (!line.trim()) { closeQuote(); continue; }
     }
-    const fenceOpen = /^\s*(`{3,}|~{3,})/.exec(line);
+    const fenceOpen = FENCE_OPEN.exec(line);
     if (fenceOpen) {
       closeList();
       closeQuote();
-      const ch = fenceOpen[1][0];
-      fence = { closeRe: new RegExp(`^\\s*${ch}{${fenceOpen[1].length},}\\s*$`), lines: [] };
+      fence = { closeRe: fenceClose(fenceOpen[1]), lines: [] };
       continue;
     }
     if (copyable) {
@@ -1376,8 +1380,8 @@ function stripHTML(C, row, selected, keep) {
 function soundFlags(C, shot) {
   const cut = C.cuts.find((item) => item.shot === shot.id || (Array.isArray(item.group_shots) && item.group_shots.includes(shot.id)));
   const flags = [];
-  if (cut?.subs.length || /台词|对白|一句|VO|OS/.test(shot.sound)) flags.push(`<span class="flag" title="有台词">${icon("voice")}台词</span>`);
-  if ((shot.screenText && !/^无/.test(shot.screenText)) || cut?.texts.length) flags.push(`<span class="flag" title="有画面文字">${icon("text")}画面文字</span>`);
+  if (cut?.subs.length) flags.push(`<span class="flag" title="有台词">${icon("voice")}台词</span>`);
+  if (shot.hasScreenText || cut?.texts.length) flags.push(`<span class="flag" title="有画面文字">${icon("text")}画面文字</span>`);
   if (cut?.sfx.length) flags.push(`<span class="flag" title="有音效">${icon("sfx")}音效</span>`);
   return flags.join("");
 }
@@ -1786,7 +1790,7 @@ function viewReview(row, E, arg) {
     if (id.startsWith("CUT-")) return `<a class="pill id" href="#/${esc(row.id)}/film?cut=${esc(id)}">${icon("sfx")}剪辑 ${esc(sceneShort(id))}</a>`;
     return `<a class="pill id" href="#/${esc(row.id)}/script/${esc(id)}">${icon("text")}剧本 ${esc(sceneShort(id))}</a>`;
   };
-  const tone = review.verdictTone || (/可以继续/.test(review.verdict) ? "ok" : /待补/.test(review.verdict) ? "warn" : "bad");
+  const tone = review.verdictTone || "warn";
   const hooksHtml = hooks.length ? `<article class="card finding should" id="f-deleted-hooks"><span class="stripe"></span><div class="fb">
     <div class="fh"><span class="tag should">亮点保护</span><span class="t">被删的强钩子</span></div>
     <div>${hooks.map((hook) => `<p>${esc(hook)}</p>`).join("")}</div>
@@ -1896,10 +1900,9 @@ function findHeadingOffset(content, at) {
       inComment = false;
       scan = scan.slice(closeAt + 3);
     }
-    const fenceOpen = /^\s*(`{3,}|~{3,})/.exec(scan);
+    const fenceOpen = FENCE_OPEN.exec(scan);
     if (fenceOpen) {
-      const ch = fenceOpen[1][0];
-      fence = new RegExp(`^\\s*${ch}{${fenceOpen[1].length},}\\s*$`);
+      fence = fenceClose(fenceOpen[1]);
       continue;
     }
     let stripped = scan;
@@ -1993,7 +1996,7 @@ async function save() {
     edit.saving = false;
     setDirty(true);
     $("#editState").textContent = "没有保存";
-    const conflict = error.status === 409 || /changed since it was opened/.test(error.message);
+    const conflict = error.status === 409;
     $("#editNotice").innerHTML = `<div class="notice danger" id="saveError" data-conflict="${conflict ? 1 : 0}">${icon("alert")}<span>${esc(conflict ? "这份文件在别处改过了，你的修改没有保存。先复制你的修改，再载入最新版本合并。" : friendlyFailure(error.message))}</span>
       ${conflict ? `<span class="actions"><button class="btn sm" type="button" data-act="copy-draft">${icon("copy")}复制我的修改</button><button class="btn sm primary" type="button" data-act="reload-latest">载入最新版本</button></span>` : ""}</div>`;
   }

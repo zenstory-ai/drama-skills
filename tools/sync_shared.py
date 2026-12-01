@@ -22,6 +22,28 @@ SHARED_TARGETS: dict[str, tuple[str, tuple[str, ...]]] = {
         (
             "skills/short-drama-novel-analyze/scripts/novel_index.py",
             "skills/short-drama-develop/scripts/episode_intake.py",
+            "skills/short-drama-breakdown/scripts/breakdown_tool.py",
+        ),
+    ),
+    "ref_slots": (
+        "src/_shared/ref_slots.py",
+        (
+            "skills/short-drama/scripts/creator_markdown_check.py",
+            "skills/short-drama-produce/scripts/production_tool.py",
+        ),
+    ),
+    "time_range": (
+        "src/_shared/time_range.py",
+        (
+            "skills/short-drama-edit/scripts/edit_tool.py",
+            "skills/short-drama/scripts/creator_views.py",
+        ),
+    ),
+    "delivery_spec": (
+        "src/_shared/delivery_spec.py",
+        (
+            "skills/short-drama-edit/scripts/edit_tool.py",
+            "skills/short-drama/scripts/creator_views.py",
         ),
     ),
 }

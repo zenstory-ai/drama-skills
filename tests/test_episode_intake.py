@@ -1254,5 +1254,19 @@ class CheckEpisodeMapTests(unittest.TestCase):
             self.assertIn("EP001: setup_payoff contains unfilled placeholder '__FILL__'", joined)
 
 
+
+class ChapterReferenceGrammarTests(unittest.TestCase):
+    def test_chinese_numerals_ranges_and_marked_numbers(self) -> None:
+        for expr, expected in (
+            ("第三章至第五章", [3, 4, 5]),
+            ("第3章（2024年版回忆）", [3]),
+            ("ch-001 to ch-005", [1, 2, 3, 4, 5]),
+            ("第十二章", [12]),
+            ("3, 4, 5", [3, 4, 5]),
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(episode_intake._extract_chapter_refs(expr), (False, expected))
+
+
 if __name__ == "__main__":
     unittest.main()

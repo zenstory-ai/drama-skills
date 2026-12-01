@@ -3088,7 +3088,8 @@ class CreatorViewsTests(unittest.TestCase):
         ep = views.read_episode("EP001", texts, None)
         cutlist = ep["cutlist"]
         self.assertIsNone(cutlist["grain"])
-        self.assertFalse(cutlist["shot_match"])
+        # Not declared: the edit tool's default, automatic matching, is shown.
+        self.assertTrue(cutlist["shot_match"])
         cut = cutlist["cuts"][0]
         self.assertEqual(cut["motion"], "GROUP-EP001-01")
         self.assertEqual(cut["shot"], "SHOT-EP001-011")
@@ -3266,11 +3267,12 @@ class DashboardViewEndpointTests(unittest.TestCase):
         review_path = self.project / "审查/EP001-审查.md"
         project = self.project_id()
 
-        for verdict, expected_tone in (
-            ("REVISE", "bad"),
-            ("REJECT", "bad"),
-            ("PROVISIONAL", "warn"),
-            ("PASS", "ok"),
+        for verdict, expected_tone, expected_kind in (
+            ("REVISE", "bad", "revise"),
+            ("REJECT", "bad", "redo"),
+            ("PROVISIONAL", "warn", "recheck"),
+            ("PASS", "ok", "continue"),
+            ("不可以继续", "warn", ""),
         ):
             review_path.write_text(
                 f"# EP001 审查\n\n- 范围：全集\n- 结论：{verdict}\n",
@@ -3280,7 +3282,9 @@ class DashboardViewEndpointTests(unittest.TestCase):
             ep1 = series["episodes"][0]
             self.assertEqual(ep1["review"], {"must": 0, "should": 0, "could": 0})
             self.assertEqual(ep1["reviewTone"], expected_tone)
-            self.assertNotIn(verdict, raw)
+            self.assertEqual(ep1["reviewKind"], expected_kind)
+            if expected_kind:
+                self.assertNotIn(verdict, raw)
             self.assertEqual(series["cast"][0]["desc"], "清瘦长脸，黑色风衣。")
 
 
