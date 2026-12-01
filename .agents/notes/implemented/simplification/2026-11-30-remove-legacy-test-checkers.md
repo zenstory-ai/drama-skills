@@ -16,10 +16,10 @@ Status: implemented
 
 - 删除 `tests/legacy/` 全部九个脚本，以及只测它们的 `tests/test_motion_timing_check.py`、`tests/test_structural_validators.py`、`tests/test_screenplay_index.py`、`tests/test_golden_project.py`。`test_guards_bite.py` 去掉四个依赖旧检查器的类，其余照旧。
 - 混在旧测试文件里、实际测 `duration_estimate.py` 的用例搬到新文件 `tests/test_duration_estimate_grammar.py`：纯现行脚本的用例原样搬，同时调用旧索引器和 `duration_estimate` 的六个用例只保留 `duration_estimate` 那一半。
-- 删除 `examples/golden-project/` 与 `tools/compact_refs.py`；`test_reference_integrity.py` 只保留检查现行模板指针的 `ShippedTemplateReferenceTests`。`tests/fixtures/authoring-records/` 仍被这条检查与 `test_suite_anatomy.py` 读取，保留。
+- 删除 `examples/golden-project/`、`tools/compact_refs.py`，以及用早期字段名写成、不兼容现行检查器的 `examples/excerpt-chain/` 历史节选；`examples/` 只剩 `creator-first/`。`test_reference_integrity.py` 只保留检查现行模板指针的 `ShippedTemplateReferenceTests`。`tests/fixtures/authoring-records/` 仍被这条检查与 `test_suite_anatomy.py` 读取，保留。
 - `evaluations/让你管账号/reference-run` 保留：公开文档链接它，发布候选的主工作流实跑也用它的原著。`test_workflow_evaluation.py` 不再用旧检查器扫它，只用现行脚本核对章节索引能否重算、剧本估时是否不变、项目状态是否全部 `accepted`。
 - 删除两条语言关键字测试和诊断码目录测试；网络导入检查改为一个按语法树读取 `import`、`from ... import`、`__import__("x")`、`importlib.import_module("x")` 的 `outbound_clients()`，主脚本与创作台共用，并加一条用例证明注释、docstring 不再误报，`import json, socket` 不再漏报；`runtime_lookup` 删除。
-- CI 的测试名单与路径门控去掉 golden-project；`examples/README.md`、`evaluations/README.md` 同步。
+- CI 的测试名单与路径门控去掉 golden-project；`examples/README.md`、`evaluations/README.md` 与 `.gitignore` 注释同步。
 
 ## Alternatives considered
 

@@ -27,7 +27,7 @@
 
 ### Removed
 
-- 删除旧结构化格式的回归夹具 `examples/golden-project/` 与迁移工具 `tools/compact_refs.py`；它们只服务已退役的 JSON 检查器，现行五文档工作流不使用。
+- 删除旧格式示例 `examples/golden-project/`、`examples/excerpt-chain/` 与迁移工具 `tools/compact_refs.py`；它们只服务已退役的 JSON 检查器或使用早期字段名，现行五文档工作流不使用，示例请看 `examples/creator-first/`。
 
 ### Fixed
 
