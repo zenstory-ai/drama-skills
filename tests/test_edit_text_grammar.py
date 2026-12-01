@@ -7,6 +7,7 @@ against what `check` reports or what the parser returns.
 import importlib.util
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 
@@ -74,6 +75,35 @@ def check(cut_list: str) -> tuple[list[str], list[str], list]:
             episode, cuts, root, probe=False, unused=unused, delivery=delivery
         )
         return findings, notices, cuts
+
+
+SYMBOL_SCREENPLAY = SCREENPLAY + "\n[画面文字] ✓\n\n[画面文字] 下一站 → 终点 😀\n\n林晚：好啊～\n"
+
+
+class SymbolFidelityTests(unittest.TestCase):
+    """Symbols are content; only punctuation, spacing and the dialogue tilde are not."""
+
+    def run_with(self, line: str) -> list[str]:
+        with unittest.mock.patch(f"{__name__}.SCREENPLAY", SYMBOL_SCREENPLAY):
+            return check(HEAD + line + "\n")[0]
+
+    def test_symbol_only_and_emoji_screen_text_match_the_screenplay(self) -> None:
+        for line in (
+            "- 画面文字：0.2-2.0 系统面板 ✓",
+            "- 画面文字：0.2-2.0 系统面板 下一站→终点😀",
+        ):
+            with self.subTest(line=line):
+                self.assertFalse([item for item in self.run_with(line) if "画面文字在" in item])
+
+    def test_a_different_symbol_is_still_refused(self) -> None:
+        for line in ("- 画面文字：0.2-2.0 系统面板 ✗", "- 画面文字：0.2-2.0 系统面板 下一站←终点"):
+            with self.subTest(line=line):
+                self.assertTrue([item for item in self.run_with(line) if "画面文字在" in item])
+
+    def test_the_dialogue_tilde_does_not_decide_a_match(self) -> None:
+        for line in ("- 字幕：好啊", "- 字幕：好啊~", "- 字幕：好啊～"):
+            with self.subTest(line=line):
+                self.assertFalse([item for item in self.run_with(line) if "找不到原文" in item])
 
 
 class SubtitleFidelityTests(unittest.TestCase):

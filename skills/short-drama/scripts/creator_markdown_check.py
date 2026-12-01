@@ -34,14 +34,59 @@ _SLOT_HEAD_PUNCTUATION_RE = re.compile(
     r"([1-9][0-9]*)[ \t]*[）)][ \t]*[·・][ \t]*",
     re.IGNORECASE,
 )
-_SLOT_SCOPE_PUNCTUATION_RE = re.compile(r"[ \t]*《([^》\n]*)》[ \t]*[（(]([^（）()\n]*)[）)]")
 # A scope key is recognised only where a field starts: at the opening of the
-# bracket or right after a ；/; separator. A key word inside a value --
-# `控制：角色：林晚的脸型` -- is value text and is never rewritten.
-_SLOT_SCOPE_KEYS = r"(用途|角色|不得控制|控制)[ \t]*[：:][ \t]*"
-_SLOT_SCOPE_FIRST_KEY_RE = re.compile(_SLOT_SCOPE_KEYS)
-_SLOT_SCOPE_NEXT_KEY_RE = re.compile(r"[ \t]*[；;][ \t]*" + _SLOT_SCOPE_KEYS)
+# bracket or right after a top-level ；/; separator. A key word inside a value
+# -- `控制：角色：林晚的脸型` -- and anything inside a value's own brackets --
+# `控制：脸型(不含妆容; 发型)` -- is value text and is never rewritten.
+_SLOT_SCOPE_KEY_RE = re.compile(r"[ \t]*(用途|角色|不得控制|控制)[ \t]*[：:][ \t]*")
+_SLOT_NAME_GAP_RE = re.compile(r"[ \t]+《")
 _SLOT_JOIN_RE = re.compile(r"[ \t]*[；;][ \t]*(?=(?:REF|PLAN)-[A-Za-z0-9])", re.IGNORECASE)
+_OPENERS = {"（": "）", "(": ")"}
+# One scope value: plain text, or a bracketed note of either width inside it.
+# The scope's own closing bracket is the one that balances its opening one.
+SCOPE_VALUE = r"(?:[^；（）()\n]|（[^（）()\n]*）|\([^（）()\n]*\))+"
+
+
+def _closing_bracket(text: str, start: int) -> int | None:
+    """Index of the bracket that balances the one at ``start``, on the same line."""
+    depth = 0
+    for index in range(start, len(text)):
+        ch = text[index]
+        if ch == "\n":
+            return None
+        if ch in _OPENERS:
+            depth += 1
+        elif ch in {"）", ")"}:
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def _canonical_scope(inner: str) -> str | None:
+    """`用途:外貌; 控制:脸型(不含妆容)` -> `用途：外貌；控制：脸型(不含妆容)`, or None."""
+    chunks: list[str] = []
+    depth = 0
+    begin = 0
+    for index, ch in enumerate(inner):
+        if ch in _OPENERS:
+            depth += 1
+        elif ch in {"）", ")"}:
+            depth -= 1
+        elif ch in {"；", ";"} and depth == 0:
+            chunks.append(inner[begin:index])
+            begin = index + 1
+    chunks.append(inner[begin:])
+    fields: list[list[str]] = []
+    for chunk in chunks:
+        key = _SLOT_SCOPE_KEY_RE.match(chunk)
+        if key is not None:
+            fields.append([key.group(1), chunk[key.end():]])
+        elif fields:
+            fields[-1][1] += ";" + chunk
+        else:
+            return None
+    return "；".join(name + "：" + text.strip(" \t") for name, text in fields)
 
 
 def canonical_slot_punctuation(value: str) -> str:
@@ -50,22 +95,30 @@ def canonical_slot_punctuation(value: str) -> str:
     def head(match: re.Match[str]) -> str:
         return f"{match.group(1)}（顺序：{match.group(2)}）· "
 
-    def scope(match: re.Match[str]) -> str:
-        inner = match.group(2).strip(" \t")
-        key = _SLOT_SCOPE_FIRST_KEY_RE.match(inner)
-        if key is None:
-            return match.group(0)
-        parts = []
-        while key is not None:
-            following = _SLOT_SCOPE_NEXT_KEY_RE.search(inner, key.end())
-            end = following.start() if following is not None else len(inner)
-            parts.append(key.group(1) + "：" + inner[key.end():end].strip(" \t"))
-            key = following
-        return f"《{match.group(1)}》（{'；'.join(parts)}）"
-
-    value = _SLOT_HEAD_PUNCTUATION_RE.sub(head, value)
-    value = _SLOT_SCOPE_PUNCTUATION_RE.sub(scope, value)
-    return _SLOT_JOIN_RE.sub("；", value)
+    value = _SLOT_NAME_GAP_RE.sub("《", _SLOT_HEAD_PUNCTUATION_RE.sub(head, value))
+    out: list[str] = []
+    cursor = 0
+    while True:
+        name_end = value.find("》", cursor)
+        if name_end == -1:
+            out.append(value[cursor:])
+            break
+        opening = name_end + 1
+        while opening < len(value) and value[opening] in " \t":
+            opening += 1
+        closing = (
+            _closing_bracket(value, opening)
+            if opening < len(value) and value[opening] in _OPENERS
+            else None
+        )
+        scope = None if closing is None else _canonical_scope(value[opening + 1 : closing])
+        if closing is None or scope is None:
+            out.append(value[cursor : name_end + 1])
+            cursor = name_end + 1
+            continue
+        out.append(value[cursor : name_end + 1] + "（" + scope + "）")
+        cursor = closing + 1
+    return _SLOT_JOIN_RE.sub("；", "".join(out))
 
 # The empty and pending forms of 输入参考图 / 参考. Every reader asks these
 # same questions, so `无(文生视频)` or `无(待补参考图：…)` cannot be text-to-video
@@ -212,10 +265,13 @@ PLAN_SLOT_ID_PATTERN = r"PLAN-[A-Z0-9][A-Z0-9-]{0,79}"
 # 用途 is optional in the pattern on purpose: a declaration written before this
 # field existed still parses, so the creator gets "REF 缺少用途" instead of the
 # generic syntax error that gives no hint about what to add.
+# The scope after 《名称》, on canonical punctuation: each value may carry its
+# own bracketed note (`控制：脸型(不含妆容)`), the same SCOPE_VALUE the
+# production stage reads.
+_SCOPE = rf"（(?:用途：({SCOPE_VALUE})；)?控制：({SCOPE_VALUE})；不得控制：({SCOPE_VALUE})）"
 REF_RE = re.compile(
     r"(" + REF_SLOT_ID_PATTERN + r")（顺序：([1-9]\d*)）· "
-    r"([^；\n]+?\.(?i:png|jpe?g|webp))《([^》\n]+)》"
-    r"（(?:用途：([^；）\n]+)；)?控制：([^；）]+)；不得控制：([^）]+)）"
+    r"([^；\n]+?\.(?i:png|jpe?g|webp))《([^》\n]+)》" + _SCOPE
 )
 # The same slot grammar, but the locator is a document entry instead of a file.
 # A creator who generates in an external tool never has the file inside the
@@ -225,8 +281,7 @@ REF_RE = re.compile(
 # 「已有图片」 and from 「待补」.
 PLAN_RE = re.compile(
     r"(" + PLAN_SLOT_ID_PATTERN + r")（顺序：([1-9]\d*)）· "
-    r"((?:IMG|SHOT)-[A-Z0-9-]+)《([^》\n]+)》"
-    r"（(?:用途：([^；）\n]+)；)?控制：([^；）]+)；不得控制：([^）]+)）"
+    r"((?:IMG|SHOT)-[A-Z0-9-]+)《([^》\n]+)》" + _SCOPE
 )
 MALFORMED_SLOT_ID_RE = re.compile(
     r"(?:(?i:ref|plan)-[A-Za-z0-9-]*[a-z][A-Za-z0-9-]*|(?:REF|PLAN)-[A-Z0-9-]{81,})（顺序："
@@ -456,7 +511,7 @@ AUDIO_SUFFIXES = ("wav", "mp3", "m4a", "aac", "flac", "opus")
 AUDIO_REF_RE = re.compile(
     r"(" + REF_SLOT_ID_PATTERN + r")（顺序：([1-9]\d*)）· "
     r"([^；\n]+?\.(?i:" + "|".join(AUDIO_SUFFIXES) + r"))《([^》\n]+)》"
-    r"（用途：([^；）\n]+)；角色：([^；）\n]+)；控制：([^；）]+)；不得控制：([^）]+)）"
+    rf"（用途：({SCOPE_VALUE})；角色：({SCOPE_VALUE})；控制：({SCOPE_VALUE})；不得控制：({SCOPE_VALUE})）"
 )
 AUDIO_PURPOSE = "音色"
 AUDIO_SYNTAX = (

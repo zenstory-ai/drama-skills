@@ -106,6 +106,69 @@ class ReferenceDeclarationTests(unittest.TestCase):
         self.assertEqual(binding["may_control"], ["角色：林晚的脸型"])
 
 
+class NestedScopeNoteTests(unittest.TestCase):
+    """A scope value may carry its own note, in either bracket width, for every slot kind."""
+
+    IMAGE = (
+        ("halfwidth note in 控制", "REF-A(顺序:1)· 输入/a.png《a》(用途:外貌; 控制:脸型(不含妆容); 不得控制:衣服)", True),
+        ("fullwidth note in 不得控制", "REF-A（顺序：1）· 输入/a.png《a》（用途：外貌；控制：脸型(不含妆容)；不得控制：衣服（含外套））", True),
+        ("separator inside a note", "REF-A（顺序：1）· 输入/a.png《a》（用途：外貌；控制：脸型(不含妆容; 发型)；不得控制：衣服）", True),
+        ("unbalanced note", "REF-A（顺序：1）· 输入/a.png《a》（用途：外貌；控制：脸型(不含妆容；不得控制：衣服）", False),
+        ("note nested twice", "REF-A（顺序：1）· 输入/a.png《a》（用途：外貌；控制：脸型(不含(妆容))；不得控制：衣服）", False),
+    )
+    PLAN = (
+        ("plan with notes", "PLAN-B(顺序:1)· IMG-X《x》(用途:外貌; 控制:脸型(不含妆容); 不得控制:衣服（含外套）)", True),
+        ("plan without scope fields", "PLAN-B（顺序：1）· IMG-X《x》（随便）", False),
+    )
+    AUDIO = (
+        ("audio with notes", "REF-V(顺序:1)· 声音/a.wav《声》(用途:音色; 角色:林晚; 控制:音色(不含口音); 不得控制:台词（逐字）)", True),
+        ("audio unbalanced", "REF-V（顺序：1）· 声音/a.wav《声》（用途：音色；角色：林晚；控制：音色(不含口音；不得控制：台词）", False),
+    )
+
+    def test_image_slots_agree_and_keep_the_note(self) -> None:
+        for label, value, accepted in self.IMAGE:
+            with self.subTest(case=label):
+                self.assertEqual((checker_accepts(value), production_accepts(value)), (accepted, accepted))
+                if accepted:
+                    binding = production._markdown_reference_bindings(
+                        f"## SHOT-X · x\n- 输入参考图：{value}\n", field_name="输入参考图"
+                    )[0]
+                    self.assertTrue(binding["may_control"][0].startswith("脸型(不含妆容"), binding)
+                    self.assertEqual(len(views._slots(value)), 1)
+
+    def test_plan_slots_agree(self) -> None:
+        for label, value, accepted in self.PLAN:
+            with self.subTest(case=label):
+                errors: list[str] = []
+                check._references(value, "SHOT-X", None, errors)
+                try:
+                    production._markdown_reference_bindings_with_purpose(
+                        f"## SHOT-X · x\n- 输入参考图：{value}\n",
+                        field_name="输入参考图",
+                        creator_supplied_ok=True,
+                    )
+                    produced = True
+                except ValueError:
+                    produced = False
+                self.assertEqual((not errors, produced), (accepted, accepted), errors)
+                self.assertEqual(len(views._slots(value)) == 1, accepted)
+
+    def test_audio_slots_agree_and_keep_the_note(self) -> None:
+        for label, value, accepted in self.AUDIO:
+            with self.subTest(case=label):
+                checked = check.AUDIO_REF_RE.fullmatch(check.canonical_slot_punctuation(value))
+                try:
+                    bindings = production._markdown_audio_bindings(
+                        f"## MOTION-X · x\n- 参考音频：{value}\n"
+                    )
+                except ValueError:
+                    bindings = None
+                self.assertEqual((checked is not None, bindings is not None), (accepted, accepted))
+                if accepted:
+                    self.assertEqual(checked.group(7), "音色(不含口音)")
+                    self.assertIn("音色(不含口音)", str(bindings))
+
+
 class EmptyAndPendingReferenceTests(unittest.TestCase):
     def test_text_to_video_reads_in_either_bracket_width(self) -> None:
         for value in ("无（文生视频）", "无(文生视频)", "无"):

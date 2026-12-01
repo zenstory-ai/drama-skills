@@ -2400,18 +2400,21 @@ def _overlap_findings(
 
 
 def _normalize(text: str) -> str:
-    """Compare dialogue and screen text ignoring punctuation, symbols and spacing.
+    """Compare dialogue and screen text ignoring punctuation and spacing.
 
-    NFKC folds full- and half-width forms together; every punctuation, symbol
-    and separator character is then dropped by its Unicode category, so `?`
-    and `？`, `「」`, `～` and Markdown emphasis such as `**` never decide a match.
+    NFKC folds full- and half-width forms together; punctuation and separators
+    are then dropped by their Unicode category, so `?` and `？`, `「」` and
+    Markdown emphasis such as `**` never decide a match. `～` folds to `~`, a
+    math symbol that Chinese dialogue uses as punctuation, so it is dropped
+    too. Every other symbol is content: screen text that is only `✓`, `→` or
+    an emoji must still match the screenplay's own `✓`.
     """
 
     folded = unicodedata.normalize("NFKC", text)
     return "".join(
         char
         for char in folded
-        if not char.isspace() and unicodedata.category(char)[0] not in "PZS"
+        if not char.isspace() and char != "~" and unicodedata.category(char)[0] not in "PZ"
     )
 
 
