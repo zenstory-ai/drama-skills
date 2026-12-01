@@ -236,6 +236,28 @@ def spoken_line(
     return None
 
 
+# `[VO]` / `[OS]` belong at the head of the line. Written after the speaker
+# (`系统音（冰冷机械音）[VO]：…`, `林晚[OS]：…`) the line matches no dialogue
+# grammar and would silently read as action.
+MISPLACED_VOICE_TAG_RE = re.compile(
+    rf"^{NOT_SPEAKER_PREFIX}(?P<speaker>{SPEAKER_LABEL}){OPTIONAL_CUE}"
+    rf"{DIALOGUE_WS}*\[(?P<tag>VO|OS)\]{OPTIONAL_CUE_UNNAMED}{DIALOGUE_WS}*[：:]"
+)
+
+
+def misplaced_voice_tag(paragraph: str) -> Optional[str]:
+    """The `VO` / `OS` tag written after the speaker's name, or None.
+
+    Checks the paragraph's first line; a correct line-leading tag never matches.
+    """
+    text = DIALOGUE_COMMENT_RE.sub("", paragraph).strip()
+    first = text.splitlines()[0].strip() if text else ""
+    if not first or ANY_TAG_RE.match(first):
+        return None
+    found = MISPLACED_VOICE_TAG_RE.match(first)
+    return found.group("tag") if found is not None else None
+
+
 # A fenced example in 剧本.md is not screenplay. The opener follows CommonMark:
 # up to three spaces of indent, three or more backticks or tildes, and a
 # backtick fence whose info string contains a backtick is not a fence.

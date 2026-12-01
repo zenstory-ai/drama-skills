@@ -26,7 +26,7 @@ const runs = (text: string, keys: string[]): { text: string; key: boolean }[] =>
 };
 
 /**
- * The subtitle layer: Noto Sans SC 900, white or voice-coloured fill over a
+ * The subtitle layer: Noto Sans SC 900, white fill (whoever speaks) over a
  * dark rim drawn beneath it, baseline about a quarter up the frame so the
  * platform's own UI never covers it. Sizes are fractions of frame height.
  */
@@ -65,7 +65,7 @@ export const Subtitles: React.FC<{ cues: Cue[] }> = ({ cues }) => {
           fontFamily: SANS,
           fontWeight: 900,
           fontSize: size,
-          color: SUBTITLE.fill[cue.kind],
+          color: SUBTITLE.fill,
           letterSpacing: size * 0.04,
           textAlign: "center",
           lineHeight: 1.2,
@@ -82,7 +82,6 @@ export const Subtitles: React.FC<{ cues: Cue[] }> = ({ cues }) => {
             <span
               key={index}
               style={{
-                color: SUBTITLE.keyword,
                 display: "inline-block",
                 // A 120 ms pop as the word lands.
                 transform: `scale(${1.08 + 0.15 * Math.max(0, 1 - age / 0.12)})`,
