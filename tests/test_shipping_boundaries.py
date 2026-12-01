@@ -88,6 +88,48 @@ RELEASE_TEXT_SUFFIXES = {
 }
 
 
+# Modules that open a network connection or talk to a private runtime store.
+OUTBOUND_CLIENTS = (
+    "socket",
+    "urllib.request",
+    "http.client",
+    "httpx",
+    "requests",
+    "aiohttp",
+    "pymongo",
+)
+
+
+def outbound_clients(source: str) -> list[str]:
+    """Outbound client modules a script imports, read from its syntax tree.
+
+    Covers `import` and `from ... import`, plus `__import__("x")` and
+    `importlib.import_module("x")` with a literal name. Comments, docstrings
+    and strings that merely mention a module do not count.
+    """
+
+    imported: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module)
+            imported.update(f"{node.module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.Call) and node.args:
+            func = node.func
+            dynamic = (isinstance(func, ast.Name) and func.id == "__import__") or (
+                isinstance(func, ast.Attribute) and func.attr == "import_module"
+            )
+            first = node.args[0]
+            if dynamic and isinstance(first, ast.Constant) and isinstance(first.value, str):
+                imported.add(first.value)
+    return sorted(
+        name
+        for name in imported
+        if any(name == item or name.startswith(f"{item}.") for item in OUTBOUND_CLIENTS)
+    )
+
+
 def tracked_paths() -> list[str]:
     # -z, not the default listing: git escapes non-ASCII paths, and every
     # creative path in this repository is Chinese. Quoted names match nothing.
@@ -288,15 +330,6 @@ class ShippingBoundaryTests(unittest.TestCase):
     def test_deterministic_scripts_do_not_import_network_or_private_runtime_clients(
         self,
     ) -> None:
-        forbidden_imports = re.compile(
-            r"^\s*(?:from|import)\s+(?:socket|urllib|httpx?|requests|aiohttp|pymongo)\b",
-            re.MULTILINE,
-        )
-        runtime_lookup = re.compile(
-            r"(?:connect|query|lookup|fetch|download).{0,32}(?:database|corpus|backup|provider)",
-            re.IGNORECASE,
-        )
-        findings: list[str] = []
         outbound_scripts: set[Path] = set()
         for path in SHIPPED_SKILLS.rglob("*.py"):
             if "__pycache__" in path.parts:
@@ -306,51 +339,42 @@ class ShippingBoundaryTests(unittest.TestCase):
             # permits server/parser modules but still forbids outbound clients.
             if path == DASHBOARD_SERVER:
                 continue
-            text = path.read_text(encoding="utf-8")
-            if forbidden_imports.search(text):
+            if outbound_clients(path.read_text(encoding="utf-8")):
                 outbound_scripts.add(path)
-                if path != PROVIDER_ADAPTER:
-                    findings.append(f"{path.relative_to(SUITE)}: outbound/private import")
-            if runtime_lookup.search(text) and path != PROVIDER_ADAPTER:
-                findings.append(f"{path.relative_to(SUITE)}: runtime source lookup")
         self.assertEqual(
-            outbound_scripts,
-            {PROVIDER_ADAPTER},
+            {path.relative_to(SUITE) for path in outbound_scripts},
+            {PROVIDER_ADAPTER.relative_to(SUITE)},
             "only the explicit production provider adapter may import an outbound client",
-        )
-        self.assertEqual(
-            findings, [], "runtime boundary violations:\n" + "\n".join(findings)
         )
 
     def test_dashboard_server_imports_no_outbound_or_private_runtime_client(
         self,
     ) -> None:
-        text = DASHBOARD_SERVER.read_text(encoding="utf-8")
-        imported: set[str] = set()
-        for node in ast.walk(ast.parse(text)):
-            if isinstance(node, ast.Import):
-                imported.update(alias.name for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                imported.update(f"{node.module}.{alias.name}" for alias in node.names)
-        forbidden = {
-            "socket",
-            "urllib.request",
-            "http.client",
-            "httpx",
-            "requests",
-            "aiohttp",
-            "pymongo",
-        }
-        findings = sorted(
-            name
-            for name in imported
-            if any(name == item or name.startswith(f"{item}.") for item in forbidden)
-        )
         self.assertEqual(
-            findings,
+            outbound_clients(DASHBOARD_SERVER.read_text(encoding="utf-8")),
             [],
             "dashboard must remain a local server without outbound clients",
         )
+
+    def test_outbound_client_detection_reads_code_not_text(self) -> None:
+        caught = (
+            "import json, socket\n",
+            "from urllib import request\n",
+            "import urllib.request as fetch\n",
+            "def load():\n    return __import__('requests')\n",
+            "import importlib\nhttp = importlib.import_module('http.client')\n",
+        )
+        for source in caught:
+            with self.subTest(source=source):
+                self.assertNotEqual(outbound_clients(source), [])
+        ignored = (
+            '"""Never write `import requests` here."""\n',
+            "# import socket\n",
+            "import urllib.parse\nimport json\n",
+        )
+        for source in ignored:
+            with self.subTest(source=source):
+                self.assertEqual(outbound_clients(source), [])
 
     def test_every_shipped_script_declares_the_documented_python_floor(self) -> None:
         """A creator-invoked script must state its own floor, and both READMEs

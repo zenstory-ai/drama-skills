@@ -25,6 +25,10 @@
   - `novel_index.py` 的 `index` 与 `verify` 新增 `--ignore-preamble`：在不修改只读原著的前提下跳过超过 500 字的网文前置元数据/说明块（并在 `_index.json` 持久化 `preamble_ignored: true` 供后续 `verify` 放行，默认仍硬拦截以防误漏楔子正文）。
 - 单镜对白语速软告警与配置说明对齐（`short-drama`、`short-drama-develop`）：`creator_markdown_check.py` 在 `short-drama.json` 显式声明 `format.pacing` 发声语速时，按单镜可复制视频提示词折算发声时长，超出镜长 1.35 倍时输出 `WARNING` 软提醒（`VID-05`，不升级为硬阻断）；`short-drama/SKILL.md` 与 `creative-brief.md` 同步补齐中文提示词与混合语速配置示例及各视频模型原生时长区间说明。
 
+### Removed
+
+- 删除旧格式示例 `examples/golden-project/`、`examples/excerpt-chain/` 与迁移工具 `tools/compact_refs.py`；它们只服务已退役的 JSON 检查器或使用早期字段名，现行五文档工作流不使用，示例请看 `examples/creator-first/`。
+
 ### Fixed
 
 - MiniMax H3 方言更正 H3-Max 与 H3-Max-Turbo 的能力：两者同样支持参考模式（`full-reference`），并补充默认开启的提示词扩写参数 `prompt_expansion_mode`。

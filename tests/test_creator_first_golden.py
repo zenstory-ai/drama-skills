@@ -1150,7 +1150,7 @@ class CreatorFirstGoldenTests(unittest.TestCase):
         )
         offenders = []
         for path in sorted(ROOT.rglob("*.md")):
-            if ".git" in path.parts or "excerpt-chain" in path.parts:
+            if ".git" in path.parts:
                 continue
             for match in slot.finditer(path.read_text(encoding="utf-8")):
                 scope = match.group("scope")

@@ -22,7 +22,6 @@ from typing import Any
 
 SUITE = Path(__file__).resolve().parents[1]
 SKILLS = SUITE / "skills"
-LEGACY = SUITE / "tests/legacy"
 
 
 def _module(name: str, relative: str, root: Path = SKILLS) -> Any:
@@ -33,46 +32,16 @@ def _module(name: str, relative: str, root: Path = SKILLS) -> Any:
     return module
 
 
-asset_check = _module("g_asset_check", "short-drama-assets/scripts/asset_check.py", LEGACY)
 provider_adapters = _module(
     "g_provider_adapters", "short-drama-produce/scripts/provider_adapters.py"
 )
 episode_intake = _module(
     "g_episode_intake", "short-drama-develop/scripts/episode_intake.py"
 )
-review_check = _module("g_review_check", "short-drama-review/scripts/review_check.py", LEGACY)
 novel_index = _module("g_novel_index", "short-drama-novel-analyze/scripts/novel_index.py")
-screenplay_index = _module(
-    "g_screenplay_index", "short-drama-write/scripts/screenplay_index.py", LEGACY
-)
 duration_estimate = _module(
     "g_duration_estimate", "short-drama-write/scripts/duration_estimate.py"
 )
-storyboard_check = _module("g_storyboard_check", "short-drama-storyboard/scripts/storyboard_check.py", LEGACY)
-
-
-class RequiredFieldTests(unittest.TestCase):
-    """`require_text` and `require_list` could accept anything of the right type.
-
-    Both reduce to "any string" / "any list" with the suite green, because the
-    only fixture ever handed to `asset_check` is a known-good one. A blank
-    `display_name` or an empty `identity_anchors` propagates into every image
-    prompt and every shot built from that asset.
-    """
-
-    def test_a_blank_required_string_is_refused(self) -> None:
-        for value in ("", "   ", "\n"):
-            with self.subTest(value=repr(value)):
-                with self.assertRaises(asset_check.ValidationError):
-                    asset_check.require_text({"display_name": value}, "display_name", "c[0]")
-
-    def test_an_empty_required_list_is_refused(self) -> None:
-        with self.assertRaises(asset_check.ValidationError):
-            asset_check.require_list({"identity_anchors": []}, "identity_anchors", "c[0]")
-
-    def test_a_missing_required_list_is_refused(self) -> None:
-        with self.assertRaises(asset_check.ValidationError):
-            asset_check.require_list({}, "identity_anchors", "c[0]")
 
 
 class CredentialScrubbingTests(unittest.TestCase):
@@ -106,14 +75,6 @@ class EpisodeIdentityTests(unittest.TestCase):
             episode_intake._validated_records(
                 [{"episode_id": "EP999", "x": 1}], {"EP001", "EP002"}, "episode map"
             )
-
-
-class ReviewFieldTests(unittest.TestCase):
-    """`text()` is the only thing standing between a review and empty fields."""
-
-    def test_a_blank_required_review_field_is_refused(self) -> None:
-        with self.assertRaises(review_check.ValidationError):
-            review_check.text({"scope": "   "}, "scope", "finding[0]")
 
 
 class ChapterNumberingTests(unittest.TestCase):
@@ -162,82 +123,12 @@ class ChapterNumberingTests(unittest.TestCase):
         )
 
 
-class BlockIdentityTests(unittest.TestCase):
-    """Block IDs must survive a whitespace-only edit.
-
-    The suite covers IDs surviving an *insertion*. Nothing covered normalization
-    itself, and with it removed every block in the file gets a new ID: every
-    shot's `source_refs`, every keyframe boundary, every motion spec and the
-    voice sheet all point at retired IDs at once.
-    """
-
-    SCREENPLAY = (
-        "# EP001\n\n## EP001-SC001 内 · 客厅 · 夜\n\n"
-        "陈予安推开门。\n\n陈予安：我回来了。\n"
-    )
-
-    def build(self, root: Path, text: str, previous: Path | None) -> list[dict[str, Any]]:
-        source = root / "screenplay.md"
-        source.write_text(text, encoding="utf-8")
-        index_path = root / "index.jsonl"
-        screenplay_index.build_index(
-            source,
-            index_path,
-            source_ref="剧集/EP001/screenplay.md",
-            speakers=["陈予安"],
-            previous_index_path=previous,
-            previous_source_path=root / "previous.md" if previous else None,
-            no_previous=previous is None,
-        )
-        return [
-            json.loads(line)
-            for line in index_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-
-    def test_trailing_whitespace_does_not_renumber_every_block(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            first = self.build(root, self.SCREENPLAY, None)
-            before = [r["block_id"] for r in first if r.get("record_type") == "block"]
-
-            (root / "previous.md").write_text(self.SCREENPLAY, encoding="utf-8")
-            (root / "index.jsonl").rename(root / "previous.jsonl")
-            spaced = self.SCREENPLAY.replace("陈予安推开门。", "陈予安推开门。   ")
-            second = self.build(root, spaced, root / "previous.jsonl")
-            after = [r["block_id"] for r in second if r.get("record_type") == "block"]
-
-        self.assertEqual(before, after, "a whitespace-only edit renumbered blocks")
-
-
 class SpokenCharacterTests(unittest.TestCase):
     """A parenthesised direction is a note to the performer, not spoken time."""
 
     def test_a_parenthesised_direction_is_not_counted(self) -> None:
         self.assertEqual(duration_estimate._spoken_characters("（压着嗓子）你走"), 2)
         self.assertEqual(duration_estimate._spoken_characters("(quietly) 你走"), 2)
-
-
-class UnresolvableShotTests(unittest.TestCase):
-    """`SHT16_SHOT_UNRESOLVABLE` had no test; its five siblings each had one."""
-
-    def test_a_duration_record_naming_a_missing_shot_is_caught(self) -> None:
-        coverage = {
-            "episode_id": "EP001",
-            "dispositions": [],
-            "episode_duration": {
-                "shot_seconds_total": 0.0,
-                "counted_shot_ids": ["SHOT-NOT-IN-THE-FILE"],
-                "unresolved_durations": [],
-                "target_seconds": None,
-                "delta_seconds": None,
-                "disposition": "no_target_declared",
-            },
-        }
-        findings = storyboard_check.check_episode_duration(coverage, [], None)
-        self.assertIn(
-            "SHT16_SHOT_UNRESOLVABLE", {finding["code"] for finding in findings}
-        )
 
 
 if __name__ == "__main__":

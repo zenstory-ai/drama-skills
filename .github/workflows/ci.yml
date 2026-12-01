@@ -76,12 +76,12 @@ jobs:
             windows=true
             remotion=true
           else
-            # Non-remotion code, executable fixtures (examples/creator-first, examples/golden-project), and JSON/JSONL contracts.
-            if printf '%s\n' "$files" | grep -Eq '(\.(py|js|mjs|css|html)$|^(src|tools)/|^examples/(creator-first|golden-project)/|^(skills|tests|evaluations|examples)/.*\.(json|jsonl)$)' && \
+            # Non-remotion code, executable fixtures (examples/creator-first), and JSON/JSONL contracts.
+            if printf '%s\n' "$files" | grep -Eq '(\.(py|js|mjs|css|html)$|^(src|tools)/|^examples/creator-first/|^(skills|tests|evaluations|examples)/.*\.(json|jsonl)$)' && \
                printf '%s\n' "$files" | grep -Evq '^(tests/remotion-typecheck/|skills/short-drama-edit/assets/remotion/.*\.(ts|tsx|json)$)'; then
               code=true
             fi
-            if printf '%s\n' "$files" | grep -Eq '(^\.gitattributes$|\.(py|js|css|html)$|^(src|tools)/|^examples/(creator-first|golden-project)/|^(skills|tests|evaluations|examples)/.*\.(json|jsonl)$)' && \
+            if printf '%s\n' "$files" | grep -Eq '(^\.gitattributes$|\.(py|js|css|html)$|^(src|tools)/|^examples/creator-first/|^(skills|tests|evaluations|examples)/.*\.(json|jsonl)$)' && \
                printf '%s\n' "$files" | grep -Evq '^(tests/test_dashboard_browser\.py$|tests/remotion-typecheck/|skills/short-drama-edit/assets/remotion/)'; then
               windows=true
             fi
@@ -108,7 +108,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # Fast path for docs-only PRs: verifies installation links, shipping
-  # boundaries, suite anatomy, reference integrity, golden fixtures, and CLI
+  # boundaries, suite anatomy, reference integrity, creator-first fixtures, and CLI
   # contracts without spinning up Playwright, Windows, or ffmpeg.
   docs-checks:
     name: Docs and contract checks
@@ -136,7 +136,6 @@ jobs:
           tests.test_private_release_gate
           tests.test_cross_parser_parity
           tests.test_creator_first_golden
-          tests.test_golden_project
           tests.test_workflow_evaluation
           -v
 
@@ -239,7 +238,6 @@ jobs:
           tests.test_installation_resolution
           tests.test_standalone_skill_tooling
           tests.test_episode_intake
-          tests.test_golden_project
           tests.test_simple_lifecycle
           tests.test_dashboard_server
           tests.test_confirmed_production
