@@ -13,6 +13,10 @@
 
 ## [Unreleased]
 
+## [0.14.1] - 2026-12-08
+
+本版新增 HappyWan（含优速版）视频提示词方言，一整场戏可一次合成最长 45 秒的多镜段落；开发与剧本阶段改为先按篇幅定取材范围，原著装不下时交创作者决定加集、拉长单集或只改编前段。
+
 ### Added
 
 - `short-drama-video-prompts` 新增 HappyWan（含优速版）视频提示词方言：45 秒整场多镜合生、`图N` 编号、首尾帧与参考素材互斥。
@@ -2184,7 +2188,8 @@ image-prompts / storyboard / video-prompts / review。
 fresh-agent 双臂盲测、独立 reviewer verdict 与 protected-release gate 三项未完成，
 由维护者知情后放行；相应记录以 `hold` 而非 `promotion` 留在仓库外的受控工作区。
 
-[Unreleased]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.1...HEAD
+[0.14.1]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/zenstory-ai/drama-skills/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/zenstory-ai/drama-skills/compare/v0.12.1...v0.13.0
 [0.12.1]: https://github.com/zenstory-ai/drama-skills/compare/v0.12.0...v0.12.1
