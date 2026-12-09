@@ -33,14 +33,6 @@
   <a href="https://t.me/+CZmsmvWIhb4zZTNl"><img alt="Telegram group" src="https://img.shields.io/badge/Telegram%20Group-26A5E4?style=for-the-badge&logo=telegram&logoColor=white"></a>
 </p>
 
-https://github.com/user-attachments/assets/640db65d-bd57-4924-83de-9c5852c1db26
-
-The 68-second vertical sample above is the opening of *Let You Run the Account* EP001: adapted from a 20-chapter novel into 20 shots, generated shot by shot and cut into a finished episode with subtitles, system panels, and sound effects added in the edit. Video generation cost about ¥40.
-
-### More samples: a fight, an ensemble scene, a 2D ink-wash comic
-
-https://github.com/user-attachments/assets/f67e2e04-52e7-42a9-a4a0-e2864ff0f51e
-
 ## What it is
 
 Drama Skills covers the AI short-drama and motion-comic pipeline from idea or source novel to finished cut: **source analysis → episode script → visual design → image prompts and storyboard → video prompts → confirmed production → editing → review**. It installs as 12 skills into the coding agent you already use (Claude Code, Codex, Antigravity, or any runtime supporting the Agent Skill spec) and writes with that agent's model.
