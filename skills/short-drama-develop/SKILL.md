@@ -49,7 +49,7 @@ license: MIT
 
 ### 3. 按需编制分集大纲 (`episode-map.jsonl`)
 
-`episode-map.jsonl` 定位为**多集连载长剧的按需轻量分集状态账**。需要排多集连载时，读 [分集架构与节奏设计](references/episode-architecture.md) 并复制 [episode-map.jsonl](assets/episode-map.jsonl)（12 个精简扁平核心键：`episode_id`、`title`、`goal`、`hook`、`conflict`、`turn`、`climax`、`ending_hook`、`handoff_state`、`setup_payoff`、`locations`、`characters`），只记本集核心推进与单向交接，不重复抄写上一集状态。
+`episode-map.jsonl` 定位为**多集连载长剧的按需轻量分集状态账**。需要排多集连载时，读 [分集架构与节奏设计](references/episode-architecture.md) 并复制 [episode-map.jsonl](assets/episode-map.jsonl)（12 个精简扁平核心键：`episode_id`、`title`、`goal`、`hook`、`conflict`、`turn`、`climax`、`ending_hook`、`handoff_state`、`setup_payoff`、`locations`、`characters`），只记本集核心推进与单向交接，不重复抄写上一集状态。改编项目另加 `source_chapters`（如 `"1-5"`）写明本集取自原著哪几章，供 `check-map --novel-index` 核对章节区间。
 
 - 常规连载集在抛出集尾悬念前宜先落定一个本集阶段结果；单元温情剧也可在情绪落点舒缓收束。
 - 按制作形态提出节奏参考起点，经创作者确认后由 `short-drama` 技能写入 `creator_authority.rhythm_profile`。写单集剧本时若发现原分集切分或节奏排布存在结构卡点，路由回 `short-drama-develop` 技能更新 `episode-map.jsonl` / `adaptation-map.jsonl`，不由下游技能直接改写。

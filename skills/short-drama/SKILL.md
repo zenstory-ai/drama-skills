@@ -56,7 +56,7 @@ license: MIT
 
 `config-patch.json` 可按需包含 `prompt_language`、`pacing`、`production_profile`、`rhythm_profile` 等配置块（中文项目若剧本可能含少量英文借词，建议同时填写 `spoken_characters_per_second` 与 `spoken_words_per_second`，例如 `{"prompt_language":"zh-CN","pacing":{"spoken_characters_per_second":4.2,"spoken_words_per_second":3.0,"seconds_per_action_paragraph":2.5},"rhythm_profile":{"form":"国漫二次元","first_hook_seconds":5}}`）；单个 JSON 参数亦支持 `@<文件路径>`（如 `--production-profile-json @profile.json`）。
 
-- **模型配置（`production_profile`）**：用户在对话中点名具体目标视频模型时，先用 `configure` 写入模型标识、提示词语言、时长范围（按对应模型卡原生区间填写，如 Seedance 2.5、MAGI-2 为 `4–30` 秒，Kling 4.0 为 `3–30` 秒，Seedance 2.0 / MiniMax H3 为 `4–15` 秒）、是否启用多镜合生（`multi_shot_containers`）及接力路线（`continuation_route`），再开展下游提示词编写；项目模板默认 `prompt_language: "en"`，若全链路提示词均用中文写作，记得同步传入 `--prompt-language zh-CN` 与 `video_prompt_language: "zh-CN"` 对齐，避免图片/首帧与视频提示词意外分属不同语种。
+- **模型配置（`production_profile`）**：用户在对话中点名具体目标视频模型时，先用 `configure` 写入模型标识、提示词语言、时长范围（按对应模型卡原生区间填写，如 Seedance 2.5、MAGI-2 为 `4–30` 秒，Kling 4.0 为 `3–30` 秒，HappyWan 为 `2–45` 秒，Seedance 2.0 / MiniMax H3 为 `4–15` 秒）、是否启用多镜合生（`multi_shot_containers`）及接力路线（`continuation_route`），再开展下游提示词编写；项目模板默认 `prompt_language: "en"`，若全链路提示词均用中文写作，记得同步传入 `--prompt-language zh-CN` 与 `video_prompt_language: "zh-CN"` 对齐，避免图片/首帧与视频提示词意外分属不同语种。
 - **节奏目标（`rhythm_profile`）**：支持实拍、二维动态漫、风格化三维、水墨笔触、Q 版表达、国漫二次元等全部制作形态名称，按需填写已敲定的部分指标即可，不必凑齐全部字段。可用 `status` 查看当前生效配置。
 - **确定性分集骨架与缺口清单（`scaffold-episode`）**：从已有单集草稿升级为正式项目结构，或快速检查某集缺少哪些标准文档与结构编号时运行：
 

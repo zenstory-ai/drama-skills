@@ -13,6 +13,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- `short-drama-video-prompts` 新增 HappyWan（含优速版）视频提示词方言：45 秒整场多镜合生、`图N` 编号、首尾帧与参考素材互斥。
+- `short-drama-produce` 补充生成被内容审核拒绝时的排查方法，拆镜重提照常确认；`short-drama-develop` 写明改编项目分集大纲的 `source_chapters` 字段。
+- `short-drama-develop` 排分集前先按单集时长估取材范围，装不下时把加集、拉长单集或只改编前段交给创作者；`short-drama-write` 补充一场一时一地、场次密度要与集长相称，取材过密时退回 develop。
+
+### Removed
+
+- README 移除已过时的样片视频。
+
 ## [0.14.0] - 2026-12-01
 
 本版新增 Kling 4.0（含快速版）与 MAGI-2 视频提示词方言，支持在 Google Antigravity 中发现与安装技能；检查器、投产、剪辑、估时与创作台改为共用同一套文档读法（参考声明、时间区间、交付规格、剧本对白等收进共享实现），读不出的写法直接报出，语义猜测不再阻断创作或静默改写外发给生成接口的内容；同时删除旧格式示例与退役测试。
