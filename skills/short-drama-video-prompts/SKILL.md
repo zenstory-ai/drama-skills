@@ -64,3 +64,4 @@ license: MIT
 - Wan 3.0 自然指令、`图N` 编号与扩写开关：[Wan 3.0 提示词写法](references/wan-3.0.md)
 - Kling 4.0 四段结构、`@ImageN` 点名、智能分镜与音色：[Kling 4.0 提示词写法](references/kling-4.0.md)
 - MAGI-2 分段时间轴、首尾帧与参考互斥、增强开关：[MAGI-2 提示词写法](references/magi-2.md)
+- HappyWan 45 秒多镜合生、`图N` 编号与参考互斥：[HappyWan 提示词写法](references/happywan.md)

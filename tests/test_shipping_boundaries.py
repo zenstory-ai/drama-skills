@@ -64,6 +64,10 @@ ALLOWED_PROVIDER_URLS = {
         "https://sand.ai/blog/magi-2/",
         "https://github.com/SandAI-org/MAGI-2-preview",
     },
+    "skills/short-drama-video-prompts/references/happywan.md": {
+        "https://help.aliyun.com/zh/model-studio/happywan-video-generation-api-reference",
+        "https://developer.aliyun.com/article/1795461",
+    },
     "skills/short-drama-video-prompts/references/wan-3.0.md": {
         "https://help.aliyun.com/zh/model-studio/wan3-video-generation-api-reference",
         "https://platform.qianwenai.com/docs/developer-guides/video-generation/wan30-video",
