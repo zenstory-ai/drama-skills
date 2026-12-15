@@ -58,6 +58,10 @@ ALLOWED_PROVIDER_URLS = {
         "https://kling.ai/document-api/api/usage-guide/kling-4-0-prompt-guide.md",
         "https://kling.ai/document-api/api/video/4-0-flash/video-omni.md",
     },
+    "skills/short-drama-video-prompts/references/kling-4.5-preview.md": {
+        "https://kling.ai/blog/kling45preview-is-now-live-subscribers-get-early-access",
+        "https://www.npmjs.com/package/@klingai/plugin-cn/v/1.3.1",
+    },
     "skills/short-drama-video-prompts/references/magi-2.md": {
         "https://platform.sand.ai/docs/create-generation/",
         "https://platform.sand.ai/docs/ark-generations",
