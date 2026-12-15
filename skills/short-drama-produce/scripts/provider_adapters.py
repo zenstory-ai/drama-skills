@@ -33,6 +33,7 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 SEEDANCE_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 MINIMAX_BASE_URL = "https://api.minimax.io/v1"
 MINIMAX_VIDEO_BASE_URL = "https://api.minimax.io/v2"
+SCENEPOND_BASE_URL = "https://open.scenepond.ai/v1"
 MAX_JSON_RESPONSE = 128 * 1024 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024 * 1024
 MAX_REFERENCE_BYTES = 50 * 1024 * 1024
@@ -63,6 +64,28 @@ MINIMAX_VIDEO_ROLES = {
     "reference_video": "video_url",
     "reference_audio": "audio_url",
 }
+SCENEPOND_RATIOS = {"adaptive", "1:1", "3:4", "4:3", "9:16", "16:9", "21:9"}
+SCENEPOND_RESOLUTIONS = {
+    "480p",
+    "720p",
+    "1080p",
+    "4k",
+    "480P",
+    "720P",
+    "768P",
+    "1080P",
+    "1K",
+    "2K",
+    "4K",
+}
+SCENEPOND_REFERENCE_ROLES = {
+    "first_frame": "image_url",
+    "last_frame": "image_url",
+    "reference_image": "image_url",
+    "reference_video": "video_url",
+    "reference_audio": "audio_url",
+}
+SCENEPOND_INPUT_URI_RE = re.compile(r"^scenepond-input://[A-Za-z0-9][A-Za-z0-9._-]{3,127}$")
 # Both providers document a `data:<mime>;base64,<...>` URI as an accepted media
 # input alongside a public URL, so a local project reference needs no upload
 # service to reach them. The caps are MiniMax's published per-modality limits;
@@ -2080,6 +2103,616 @@ def _poll_minimax_video(
     )
 
 
+def _is_scenepond_reference_uri(url: str) -> bool:
+    parsed = urllib.parse.urlparse(url)
+    return bool(
+        (parsed.scheme == "https" and parsed.netloc)
+        or SCENEPOND_INPUT_URI_RE.fullmatch(url)
+        or _is_inline_reference(url)
+    )
+
+
+def _resolve_scenepond_model(
+    parameters: dict[str, Any],
+    *,
+    modality: str,
+    default_model: str = "",
+) -> str:
+    if "model" in parameters:
+        raw = parameters.pop("model")
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError("Scenepond model must be a non-empty string")
+        candidate = raw.strip()
+    elif isinstance(default_model, str) and default_model.strip():
+        candidate = default_model.strip()
+    else:
+        env_key = (
+            "SCENEPOND_VIDEO_MODEL"
+            if modality == "video"
+            else "SCENEPOND_IMAGE_MODEL"
+        )
+        env_val = os.environ.get(env_key, "").strip() or os.environ.get(
+            "SCENEPOND_MODEL", ""
+        ).strip()
+        if not env_val:
+            raise ValueError("Scenepond model must be explicitly configured")
+        candidate = env_val
+    if len(candidate) > 200 or any(ch.isspace() for ch in candidate):
+        raise ValueError("Scenepond model identifier is invalid")
+    return candidate
+
+
+def compile_scenepond_payload(
+    job: Mapping[str, Any],
+    *,
+    model: str = "",
+    reference_urls: Sequence[str] = (),
+    reference_roles: Sequence[str] = (),
+    duration_range: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Compile an image or video job into Scenepond ``POST /v1/tasks`` format."""
+    modality = job.get("modality")
+    if modality not in {"image", "video"}:
+        raise ValueError("Scenepond adapter supports image and video modalities")
+    prompt, parameters = _require_job(
+        job, modality, max_outputs=16 if modality == "image" else 1
+    )
+    resolved_model = _resolve_scenepond_model(
+        parameters, modality=modality, default_model=model
+    )
+    references = job.get("references", [])
+    if not isinstance(references, list) or len(reference_urls) != len(references):
+        raise ValueError("Scenepond reference URLs must match job references")
+
+    if modality == "image":
+        if reference_roles and len(reference_roles) != len(reference_urls):
+            raise ValueError("Scenepond reference roles must match job references")
+        targets = job["outputs"]
+        if not 1 <= len(targets) <= 16:
+            raise ValueError("Scenepond image output count must be 1 to 16")
+        for target in targets:
+            if Path(target).suffix.casefold() not in {".png", ".jpg", ".jpeg", ".webp"}:
+                raise ValueError("Scenepond image adapter requires an image target")
+        parameters = _take(
+            parameters,
+            {"ratio", "aspect_ratio", "resolution", "size", "seed", "prompt_language"},
+        )
+        prompt_language = _pop_prompt_language(parameters)
+        img_tokens = [f"@图片{idx}" for idx in range(1, len(reference_urls) + 1)]
+        text = (
+            _prompt_with_reference_contract(
+                prompt,
+                job,
+                prompt_language=prompt_language,
+                reference_tokens=img_tokens,
+            )
+            if job.get("reference_bindings")
+            else prompt
+        )
+        compiled_img: dict[str, Any] = {"prompt": text}
+        ratio = parameters.get("aspect_ratio", parameters.get("ratio"))
+        if ratio is not None:
+            if not isinstance(ratio, str) or ratio.strip() not in SCENEPOND_RATIOS - {"adaptive"}:
+                raise ValueError("Scenepond image ratio is outside the supported profile")
+            compiled_img["aspect_ratio"] = ratio.strip()
+        resolution = parameters.get("resolution")
+        if resolution is not None:
+            if not isinstance(resolution, str) or resolution.strip() not in SCENEPOND_RESOLUTIONS:
+                raise ValueError("Scenepond image resolution is outside the supported profile")
+            compiled_img["resolution"] = resolution.strip()
+        size = parameters.get("size")
+        if size is not None:
+            if not isinstance(size, str) or not re.fullmatch(r"\d{3,4}x\d{3,4}", size.strip()):
+                raise ValueError("Scenepond image size must be WIDTHxHEIGHT")
+            compiled_img["size"] = size.strip()
+        seed = parameters.get("seed")
+        if seed is not None:
+            if not isinstance(seed, int) or isinstance(seed, bool) or seed < 0:
+                raise ValueError("Scenepond seed must be a non-negative integer")
+            compiled_img["seed"] = seed
+        if len(targets) > 1:
+            compiled_img["num_images"] = len(targets)
+        if reference_urls:
+            validated_imgs: list[str] = []
+            for index, url in enumerate(reference_urls):
+                suffix = Path(str(references[index])).suffix.casefold()
+                if suffix not in {".png", ".jpg", ".jpeg", ".webp"}:
+                    raise ValueError("Scenepond image reference must be an image file")
+                if not isinstance(url, str) or not _is_scenepond_reference_uri(url):
+                    raise ValueError(
+                        "Scenepond reference URL must use https, scenepond-input:// or a base64 data URI"
+                    )
+                validated_imgs.append(url)
+            compiled_img["image_urls"] = validated_imgs
+        return {"model": resolved_model, "parameters": compiled_img}
+
+    if len(reference_roles) != len(reference_urls):
+        raise ValueError("Scenepond reference roles must match job references")
+    if len(job["outputs"]) != 1 or Path(job["outputs"][0]).suffix.casefold() != ".mp4":
+        raise ValueError("Scenepond video adapter requires a single MP4 target")
+    parameters = _take(
+        parameters,
+        {
+            "duration",
+            "ratio",
+            "aspect_ratio",
+            "resolution",
+            "generate_audio",
+            "seed",
+            "prompt_language",
+        },
+    )
+    prompt_language = _pop_prompt_language(parameters)
+    duration = parameters.get("duration")
+    if duration is not None:
+        if not isinstance(duration, int) or isinstance(duration, bool) or not 1 <= duration <= 45:
+            raise ValueError("Scenepond video duration must be an integer from 1 to 45")
+        minimum, maximum = (1, 45) if duration_range is None else duration_range
+        if not 1 <= minimum <= maximum <= 45 or not minimum <= duration <= maximum:
+            raise ValueError("Scenepond video duration is outside the configured model profile")
+    ratio = parameters.get("aspect_ratio", parameters.get("ratio"))
+    if ratio is not None:
+        if not isinstance(ratio, str) or ratio.strip() not in SCENEPOND_RATIOS:
+            raise ValueError("Scenepond video ratio is outside the supported profile")
+        ratio = ratio.strip()
+    resolution = parameters.get("resolution")
+    if resolution is not None:
+        if not isinstance(resolution, str) or resolution.strip() not in SCENEPOND_RESOLUTIONS:
+            raise ValueError("Scenepond video resolution is outside the supported profile")
+        resolution = resolution.strip()
+    generate_audio = parameters.get("generate_audio")
+    if generate_audio is not None and not isinstance(generate_audio, bool):
+        raise ValueError("Scenepond generate_audio must be a boolean")
+    seed = parameters.get("seed")
+    if seed is not None and (not isinstance(seed, int) or isinstance(seed, bool) or seed < 0):
+        raise ValueError("Scenepond seed must be a non-negative integer")
+
+    counters = {"image_url": 0, "video_url": 0, "audio_url": 0}
+    labels = {"image_url": "图片", "video_url": "视频", "audio_url": "音频"}
+    reference_tokens: list[str] = []
+    singular_seen: set[str] = set()
+    first_frame_url: str | None = None
+    last_frame_url: str | None = None
+    ref_images: list[str] = []
+    ref_videos: list[str] = []
+    ref_audios: list[str] = []
+
+    for index, role in enumerate(reference_roles):
+        field = SCENEPOND_REFERENCE_ROLES.get(role)
+        if field is None:
+            raise ValueError(f"unsupported Scenepond reference role: {role}")
+        if role in SEEDANCE_SINGULAR_ROLES:
+            if role in singular_seen:
+                raise ValueError(f"Scenepond accepts one {role} reference")
+            singular_seen.add(role)
+        url = reference_urls[index]
+        if not isinstance(url, str) or not _is_scenepond_reference_uri(url):
+            raise ValueError(
+                "Scenepond reference URL must use https, scenepond-input:// or a base64 data URI"
+            )
+        suffix = Path(str(references[index])).suffix.casefold()
+        expected = {
+            "image_url": {".png", ".jpg", ".jpeg", ".webp"},
+            "video_url": {".mp4", ".mov", ".webm"},
+            "audio_url": {".wav", ".mp3", ".m4a", ".aac", ".flac", ".opus"},
+        }[field]
+        if suffix not in expected:
+            raise ValueError(f"Scenepond {role} does not match the reference file type")
+        counters[field] += 1
+        reference_tokens.append(f"@{labels[field]}{counters[field]}")
+        if role == "first_frame":
+            first_frame_url = url
+        elif role == "last_frame":
+            last_frame_url = url
+        elif role == "reference_image":
+            ref_images.append(url)
+        elif role == "reference_video":
+            ref_videos.append(url)
+        elif role == "reference_audio":
+            ref_audios.append(url)
+
+    text = _prompt_with_reference_contract(
+        prompt,
+        job,
+        prompt_language=prompt_language,
+        reference_tokens=reference_tokens,
+    )
+    compiled_vid: dict[str, Any] = {"prompt": text}
+    if ratio is not None:
+        compiled_vid["aspect_ratio"] = ratio
+    if resolution is not None:
+        compiled_vid["resolution"] = resolution
+    if duration is not None:
+        compiled_vid["duration"] = duration
+    if generate_audio is not None:
+        compiled_vid["generate_audio"] = generate_audio
+    if seed is not None:
+        compiled_vid["seed"] = seed
+    if first_frame_url is not None:
+        if resolved_model.startswith("alibaba/wan-3.0"):
+            compiled_vid["start_image_url"] = first_frame_url
+        else:
+            compiled_vid["image_url"] = first_frame_url
+    if last_frame_url is not None:
+        compiled_vid["end_image_url"] = last_frame_url
+    if ref_images:
+        compiled_vid["image_urls"] = ref_images
+    if ref_videos:
+        compiled_vid["video_urls"] = ref_videos
+    if ref_audios:
+        compiled_vid["audio_urls"] = ref_audios
+    return {"model": resolved_model, "parameters": compiled_vid}
+
+
+def _upload_scenepond_image(base: str, token: str, path: Path) -> str:
+    content = _read_reference(path)
+    image_limit = INLINE_REFERENCE_LIMITS["image_url"]
+    if not content:
+        raise AdapterFailure(
+            "Scenepond reference image is empty",
+            category="configuration",
+            code="empty_reference",
+            submitted=False,
+            detail="Scenepond reference image is empty",
+        )
+    if len(content) > image_limit:
+        raise AdapterFailure(
+            f"Scenepond reference image exceeds the {image_limit // (1024 * 1024)}MB limit",
+            category="configuration",
+            code="reference_too_large",
+            submitted=False,
+            detail=f"Scenepond reference image exceeds the {image_limit // (1024 * 1024)}MB limit",
+        )
+    try:
+        _validate_media_content(path.name, content)
+    except AdapterFailure as exc:
+        raise AdapterFailure(
+            str(exc),
+            category="configuration",
+            code="invalid_reference_media",
+            submitted=False,
+            detail="reference file bytes do not match its file extension",
+        ) from exc
+    media_type = INLINE_REFERENCE_MIME.get(path.suffix.casefold())
+    if media_type is None or not media_type.startswith("image/"):
+        raise AdapterFailure(
+            "Scenepond image upload accepts only PNG, JPEG or WebP files",
+            category="configuration",
+            code="invalid_reference_type",
+            submitted=False,
+            detail="Scenepond image upload accepts only PNG, JPEG or WebP files",
+        )
+    boundary = "short-drama-" + secrets.token_hex(16)
+    safe_filename = re.sub(r'[\x00-\x1f\x7f"\\]', "_", path.name) or "reference.png"
+    encoded = b"".join(
+        [
+            f"--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="file"; filename="{safe_filename}"\r\n'.encode(),
+            f"Content-Type: {media_type}\r\n\r\n".encode(),
+            content,
+            b"\r\n",
+            f"--{boundary}--\r\n".encode(),
+        ]
+    )
+    request = urllib.request.Request(  # noqa: S310  # HTTPS enforced by _base_url
+        f"{base}/media/images", data=encoded, method="POST"
+    )
+    request.add_header("Authorization", f"Bearer {token}")
+    request.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:  # noqa: S310  # HTTPS enforced by _base_url
+            raw = response.read(MAX_JSON_RESPONSE + 1)
+            request_id = _request_id(dict(response.headers.items()))
+    except urllib.error.HTTPError as exc:
+        raise _http_failure("scenepond", exc) from exc
+    except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as exc:
+        if _is_timeout_error(exc):
+            raise AdapterFailure(
+                "Scenepond image upload timed out",
+                category="timeout",
+                code="request_timeout",
+                retryable=True,
+                submitted=False,
+            ) from exc
+        raise AdapterFailure(
+            "Scenepond image upload failed",
+            category="network",
+            code="network_error",
+            retryable=True,
+            submitted=False,
+        ) from exc
+    if len(raw) > MAX_JSON_RESPONSE:
+        raise AdapterFailure(
+            "Scenepond upload response is too large",
+            code="response_too_large",
+            request_id=request_id,
+            submitted=False,
+        )
+    try:
+        document = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise AdapterFailure(
+            "Scenepond upload returned invalid JSON",
+            code="invalid_json",
+            request_id=request_id,
+            submitted=False,
+        ) from exc
+    data = document.get("data") if isinstance(document, Mapping) else None
+    reference = data.get("reference") if isinstance(data, Mapping) else None
+    if not isinstance(reference, str) or not SCENEPOND_INPUT_URI_RE.fullmatch(
+        reference.strip()
+    ):
+        raise AdapterFailure(
+            "Scenepond upload did not return a valid input reference",
+            code="missing_upload_reference",
+            request_id=request_id,
+            submitted=False,
+        )
+    return reference.strip()
+
+
+def _download_scenepond_artifact(
+    job: Mapping[str, Any],
+    *,
+    base: str,
+    token: str,
+    content_url: str,
+    target: str,
+    index: int | None = None,
+) -> Path:
+    raw_url = content_url.strip()
+    base_parsed = urllib.parse.urlparse(base)
+    if raw_url.startswith("/"):
+        raw_url = f"{base_parsed.scheme}://{base_parsed.netloc}{raw_url}"
+    parsed = urllib.parse.urlparse(raw_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise AdapterFailure("Scenepond output URL is invalid", code="invalid_output_url")
+    same_origin = (parsed.scheme, parsed.netloc) == (base_parsed.scheme, base_parsed.netloc)
+    has_signed_access = bool(urllib.parse.parse_qs(parsed.query).get("access"))
+    request = urllib.request.Request(raw_url, method="GET")  # noqa: S310  # HTTPS checked above
+    if same_origin and not has_signed_access:
+        request.add_header("Authorization", f"Bearer {token}")
+    stem = "result" if index is None else f"result-{index}"
+    path = _output_root(job) / (stem + Path(target).suffix.casefold())
+    size = 0
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response, path.open(  # noqa: S310  # HTTPS checked above
+            "xb"
+        ) as handle:
+            while chunk := response.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_OUTPUT_BYTES:
+                    raise AdapterFailure("provider output is too large")
+                handle.write(chunk)
+    except AdapterFailure:
+        path.unlink(missing_ok=True)
+        raise
+    except urllib.error.HTTPError as exc:
+        path.unlink(missing_ok=True)
+        raise _http_failure("scenepond", exc) from exc
+    except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as exc:
+        path.unlink(missing_ok=True)
+        if _is_timeout_error(exc):
+            raise AdapterFailure(
+                "Scenepond output download timed out",
+                category="timeout",
+                code="download_timeout",
+                retryable=True,
+            ) from exc
+        raise AdapterFailure(
+            "Scenepond output download failed",
+            category="network",
+            code="download_failed",
+            retryable=True,
+        ) from exc
+    if size == 0:
+        raise AdapterFailure("provider output is empty")
+    with path.open("rb") as handle:
+        _validate_media_content(target, handle.read(64))
+    return path
+
+
+def _extract_scenepond_task(document: Mapping[str, Any]) -> Mapping[str, Any]:
+    if isinstance(document.get("task_id"), str):
+        return document
+    nested = document.get("data")
+    if isinstance(nested, Mapping) and isinstance(nested.get("task_id"), str):
+        return nested
+    return document
+
+
+def _run_scenepond(job: Mapping[str, Any]) -> tuple[Path | list[Path], str]:
+    token = _credential("SCENEPOND_API_KEY")
+    base = _base_url("SCENEPOND_BASE_URL", SCENEPOND_BASE_URL)
+    interval, timeout_seconds = _polling_config(
+        "SCENEPOND_POLL_INTERVAL",
+        "SCENEPOND_TIMEOUT_SECONDS",
+        provider="Scenepond",
+    )
+    collecting = _collect_target(job)
+    if collecting is not None:
+        return _poll_scenepond(
+            job,
+            base=base,
+            token=token,
+            task_id=collecting,
+            interval=interval,
+            timeout_seconds=timeout_seconds,
+        )
+    modality = job.get("modality")
+    references = _reference_paths(job)
+    reference_roles: list[str] = []
+    reference_urls: list[str] = []
+    if references:
+        if modality == "video" or job.get("reference_bindings"):
+            reference_roles = _binding_roles(
+                job, allowed=SCENEPOND_REFERENCE_ROLES, provider="Scenepond"
+            )
+        else:
+            reference_roles = ["reference_image"] * len(references)
+        for ref_path, role in zip(references, reference_roles):
+            field = SCENEPOND_REFERENCE_ROLES[role]
+            if field == "image_url":
+                reference_urls.append(_upload_scenepond_image(base, token, ref_path))
+            else:
+                reference_urls.extend(
+                    _inline_reference_urls(
+                        [ref_path],
+                        [role],
+                        allowed=SCENEPOND_REFERENCE_ROLES,
+                        provider="Scenepond",
+                    )
+                )
+    body = compile_scenepond_payload(
+        job,
+        reference_urls=reference_urls,
+        reference_roles=reference_roles,
+    )
+    created_doc, _ = _request_json(
+        f"{base}/tasks",
+        provider="scenepond",
+        body=body,
+        token=token,
+    )
+    created = _extract_scenepond_task(created_doc)
+    task_id = _safe_public_id(created.get("task_id"))
+    if task_id is None:
+        raise AdapterFailure(
+            "Scenepond did not return a task id",
+            code=_provider_code(created_doc) or "missing_task_id",
+        )
+    # Billed from here on. Record the id before the first poll.
+    _record_handle(job, task_id)
+    return _poll_scenepond(
+        job,
+        base=base,
+        token=token,
+        task_id=task_id,
+        interval=interval,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _poll_scenepond(
+    job: Mapping[str, Any],
+    *,
+    base: str,
+    token: str,
+    task_id: str,
+    interval: float | None = None,
+    timeout_seconds: float | None = None,
+) -> tuple[Path | list[Path], str]:
+    if interval is None or timeout_seconds is None:
+        interval, timeout_seconds = _polling_config(
+            "SCENEPOND_POLL_INTERVAL",
+            "SCENEPOND_TIMEOUT_SECONDS",
+            provider="Scenepond",
+        )
+    quoted_id = urllib.parse.quote(task_id, safe="")
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        raw_doc, _ = _request_json(
+            f"{base}/tasks/{quoted_id}",
+            provider="scenepond",
+            method="GET",
+            token=token,
+        )
+        task_doc = _extract_scenepond_task(raw_doc)
+        raw_status = task_doc.get("status")
+        status = raw_status.casefold() if isinstance(raw_status, str) else None
+        if status in {"succeeded", "success"}:
+            artifacts_doc, _ = _request_json(
+                f"{base}/tasks/{quoted_id}/artifacts",
+                provider="scenepond",
+                method="GET",
+                token=token,
+            )
+            artifacts = artifacts_doc.get("artifacts")
+            if not isinstance(artifacts, list):
+                nested = artifacts_doc.get("data")
+                if isinstance(nested, Mapping):
+                    artifacts = nested.get("artifacts")
+            targets = job["outputs"]
+            urls: list[str] = []
+            if isinstance(artifacts, list):
+                for item in artifacts:
+                    if isinstance(item, Mapping):
+                        candidate_url = item.get("content_url")
+                        if isinstance(candidate_url, str):
+                            urls.append(candidate_url)
+            if len(urls) < len(targets):
+                raise AdapterFailure(
+                    "Scenepond succeeded without enough output artifacts",
+                    code="missing_artifacts",
+                    request_id=task_id,
+                )
+            if len(targets) == 1:
+                return (
+                    _download_scenepond_artifact(
+                        job,
+                        base=base,
+                        token=token,
+                        content_url=urls[0],
+                        target=targets[0],
+                    ),
+                    task_id,
+                )
+            return (
+                [
+                    _download_scenepond_artifact(
+                        job,
+                        base=base,
+                        token=token,
+                        content_url=url,
+                        target=target,
+                        index=idx,
+                    )
+                    for idx, (target, url) in enumerate(zip(targets, urls), 1)
+                ],
+                task_id,
+            )
+        if status is not None and status in (TERMINAL_FAILURES | {"failure"}):
+            error_obj = task_doc.get("error")
+            error_code = (
+                _safe_token(error_obj.get("code"))
+                if isinstance(error_obj, Mapping)
+                else None
+            )
+            retryable = (
+                bool(error_obj.get("retryable"))
+                if isinstance(error_obj, Mapping)
+                and isinstance(error_obj.get("retryable"), bool)
+                else False
+            )
+            raise AdapterFailure(
+                "Scenepond task failed",
+                code=error_code or ("task_" + status),
+                request_id=task_id,
+                retryable=retryable,
+            )
+        if status not in {
+            "submitting",
+            "queued",
+            "running",
+            "processing",
+            "pending",
+            "in_progress",
+        }:
+            raise AdapterFailure(
+                "Scenepond returned an unknown task status",
+                code="unknown_task_status",
+                request_id=task_id,
+            )
+        time.sleep(interval)
+    raise AdapterFailure(
+        "Scenepond task polling timed out",
+        category="timeout",
+        code="task_poll_timeout",
+        request_id=task_id,
+        retryable=True,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2091,6 +2724,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "minimax-music",
             "minimax-h3",
             "minimax-speech",
+            "scenepond",
         ),
     )
     args = parser.parse_args(argv)
@@ -2116,6 +2750,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "minimax-music": _run_minimax,
             "minimax-h3": _run_minimax_video,
             "minimax-speech": _run_minimax_speech,
+            "scenepond": _run_scenepond,
         }
         result_paths, provider_job_id = runners[args.provider](job)
         paths = result_paths if isinstance(result_paths, list) else [result_paths]

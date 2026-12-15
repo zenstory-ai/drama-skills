@@ -2322,6 +2322,236 @@ class ProviderRuntimeTests(unittest.TestCase):
                 {**base_music_job, "parameters": {"is_instrumental": True, "model": ""}}
             )
 
+    def test_scenepond_compiles_45s_video_and_multi_image_payloads_safely(self) -> None:
+        video: dict[str, object] = {
+            "modality": "video",
+            "prompt": "slow push in as the evidence is revealed",
+            "references": ["输入/first.png", "输入/hero.png", "输入/voice.wav"],
+            "outputs": ["剧集/EP001/制作成果/video/shot.mp4"],
+            "parameters": {
+                "duration": 45,
+                "ratio": "9:16",
+                "resolution": "720p",
+                "generate_audio": True,
+                "prompt_language": "zh-CN",
+            },
+        }
+        video["reference_bindings"] = [
+            {
+                "slot_id": "REF-OPEN",
+                "order": 1,
+                "path": "输入/first.png",
+                "label": "开场首帧",
+                "role": "first_frame",
+                "may_control": ["构图"],
+                "must_not_control": ["台词"],
+            },
+            {
+                "slot_id": "REF-HERO",
+                "order": 2,
+                "path": "输入/hero.png",
+                "label": "女主定妆照",
+                "role": "reference_image",
+                "may_control": ["脸型", "服装"],
+                "must_not_control": ["机位"],
+            },
+            {
+                "slot_id": "REF-VOICE",
+                "order": 3,
+                "path": "输入/voice.wav",
+                "label": "女主参考音色",
+                "role": "reference_audio",
+                "character": "林晚",
+                "may_control": ["音色"],
+                "must_not_control": ["画面"],
+            },
+        ]
+        compiled_video = provider_adapters.compile_scenepond_payload(
+            video,
+            model="configured-video-model",
+            reference_urls=[
+                "scenepond-input://frame-open-001",
+                "scenepond-input://hero-anchor-002",
+                "data:audio/wav;base64,UklGRg==",
+            ],
+            reference_roles=["first_frame", "reference_image", "reference_audio"],
+        )
+        self.assertEqual(compiled_video["model"], "configured-video-model")
+        params = compiled_video["parameters"]
+        self.assertEqual(params["duration"], 45)
+        self.assertEqual(params["aspect_ratio"], "9:16")
+        self.assertEqual(params["resolution"], "720p")
+        self.assertTrue(params["generate_audio"])
+        self.assertEqual(params["image_url"], "scenepond-input://frame-open-001")
+        self.assertEqual(params["image_urls"], ["scenepond-input://hero-anchor-002"])
+        self.assertEqual(params["audio_urls"], ["data:audio/wav;base64,UklGRg=="])
+        self.assertIn("@图片1", params["prompt"])
+        self.assertIn("@图片2", params["prompt"])
+        self.assertIn("@音频1", params["prompt"])
+
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "explicitly configured"):
+                provider_adapters.compile_scenepond_payload(
+                    {
+                        "modality": "video",
+                        "prompt": "test",
+                        "references": [],
+                        "outputs": ["剧集/EP001/制作成果/video/shot.mp4"],
+                        "parameters": {"duration": 5},
+                    }
+                )
+        with self.assertRaisesRegex(ValueError, "1 to 45"):
+            provider_adapters.compile_scenepond_payload(
+                {
+                    "modality": "video",
+                    "prompt": "test",
+                    "references": [],
+                    "outputs": ["剧集/EP001/制作成果/video/shot.mp4"],
+                    "parameters": {"duration": 46},
+                },
+                model="configured-video-model",
+            )
+
+        multi_img: dict[str, object] = {
+            "modality": "image",
+            "prompt": "vertical character portrait",
+            "references": [],
+            "outputs": [
+                "剧集/EP001/制作成果/images/c1.png",
+                "剧集/EP001/制作成果/images/c2.png",
+            ],
+            "parameters": {
+                "ratio": "9:16",
+                "resolution": "2K",
+                "model": "configured-image-model",
+            },
+        }
+        compiled_img = provider_adapters.compile_scenepond_payload(multi_img)
+        self.assertEqual(compiled_img["model"], "configured-image-model")
+        self.assertEqual(compiled_img["parameters"]["num_images"], 2)
+        self.assertEqual(compiled_img["parameters"]["aspect_ratio"], "9:16")
+        self.assertEqual(compiled_img["parameters"]["resolution"], "2K")
+
+    def test_scenepond_uploads_local_image_records_handle_and_supports_collect(self) -> None:
+        mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isomvideo-payload"
+        png_bytes = b"\x89PNG\r\n\x1a\nreference-image"
+        with tempfile.TemporaryDirectory() as project_dir, tempfile.TemporaryDirectory() as out_dir:
+            ref_path = Path(project_dir) / "first.png"
+            ref_path.write_bytes(png_bytes)
+            handle_path = Path(out_dir) / "handle.json"
+            calls: list[tuple[str, str]] = []
+
+            class FakeStream:
+                def __init__(self, body: bytes, headers: object = None) -> None:
+                    self._buf = io.BytesIO(body)
+                    self.headers = headers if isinstance(headers, dict) else {}
+
+                def __enter__(self) -> "FakeStream":
+                    return self
+
+                def __exit__(self, exc_type: object, exc: object, tb: object) -> bool:
+                    return False
+
+                def read(self, size: int = -1) -> bytes:
+                    return self._buf.read(size)
+
+            def fake_urlopen(req: object, timeout: float = 0) -> FakeStream:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                method = getattr(req, "method", None) or "GET"
+                calls.append((method, url))
+                if url.endswith("/media/images"):
+                    return FakeStream(
+                        json.dumps(
+                            {"success": True, "data": {"reference": "scenepond-input://frame-1234"}}
+                        ).encode("utf-8")
+                    )
+                if url.endswith("/tasks") and method == "POST":
+                    self.assertFalse(handle_path.exists())
+                    return FakeStream(
+                        json.dumps({"task_id": "task_sp_demo_01", "status": "queued"}).encode(
+                            "utf-8"
+                        )
+                    )
+                if url.endswith("/tasks/task_sp_demo_01"):
+                    # Handle must be recorded on disk before the first status poll!
+                    self.assertEqual(
+                        json.loads(handle_path.read_text(encoding="utf-8")),
+                        {"provider_job_id": "task_sp_demo_01"},
+                    )
+                    return FakeStream(
+                        json.dumps({"task_id": "task_sp_demo_01", "status": "succeeded"}).encode(
+                            "utf-8"
+                        )
+                    )
+                if url.endswith("/tasks/task_sp_demo_01/artifacts"):
+                    return FakeStream(
+                        json.dumps(
+                            {
+                                "artifacts": [
+                                    {
+                                        "key": "video",
+                                        "type": "video",
+                                        "content_url": "/v1/tasks/task_sp_demo_01/artifacts/video/content?access=signed_tok",
+                                    }
+                                ]
+                            }
+                        ).encode("utf-8")
+                    )
+                if "/artifacts/video/content" in url:
+                    auth = req.get_header("Authorization") if hasattr(req, "get_header") else None
+                    # Signed capability URLs omit Bearer header to avoid cross-origin token leakage on redirect.
+                    self.assertIsNone(auth)
+                    return FakeStream(mp4_bytes)
+                raise AssertionError(f"unexpected URL: {method} {url}")
+
+            job = {
+                "modality": "video",
+                "prompt": "缓慢推进镜头",
+                "project_root": project_dir,
+                "output_root": out_dir,
+                "handle_path": str(handle_path),
+                "references": ["first.png"],
+                "reference_bindings": [
+                    {
+                        "slot_id": "REF-1",
+                        "order": 1,
+                        "path": "first.png",
+                        "label": "起始帧",
+                        "role": "first_frame",
+                        "may_control": ["构图"],
+                        "must_not_control": ["动作"],
+                    }
+                ],
+                "outputs": ["剧集/EP001/制作成果/video/shot01.mp4"],
+                "parameters": {"duration": 5, "ratio": "9:16", "prompt_language": "zh-CN"},
+            }
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SCENEPOND_API_KEY": "sk-test-token",
+                    "SCENEPOND_VIDEO_MODEL": "configured-video-model",
+                    "SCENEPOND_POLL_INTERVAL": "0.01",
+                },
+                clear=False,
+            ), mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                saved_path, returned_id = provider_adapters._run_scenepond(job)
+                self.assertEqual(returned_id, "task_sp_demo_01")
+                self.assertEqual(Path(saved_path).read_bytes(), mp4_bytes)
+
+                # Verify collect mode polls and downloads without re-submitting POST /tasks or /media/images.
+                calls.clear()
+                collect_out = Path(out_dir) / "collect"
+                collect_out.mkdir()
+                collect_job = {
+                    **job,
+                    "output_root": str(collect_out),
+                    "collect_provider_job_id": "task_sp_demo_01",
+                }
+                recovered_path, recovered_id = provider_adapters._run_scenepond(collect_job)
+                self.assertEqual(recovered_id, "task_sp_demo_01")
+                self.assertEqual(Path(recovered_path).read_bytes(), mp4_bytes)
+                self.assertTrue(all(method == "GET" for method, _ in calls))
+
 
 if __name__ == "__main__":
     unittest.main()
