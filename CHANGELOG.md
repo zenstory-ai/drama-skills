@@ -15,7 +15,7 @@
 
 ### Added
 
-- `short-drama-video-prompts` 新增可灵 Kling 4.5 Preview 模型卡，涵盖文生、首帧与首尾帧写法、最长 45 秒的同场多镜合生，以及 480p 样片转 1080p 正片的流程。`short-drama-produce` 补充外置接口的首尾帧配置示例。
+- `short-drama-video-prompts` 新增可灵 Kling 4.5 Preview 模型卡，涵盖文生、首尾帧与运镜控制、最长 45 秒的同场多镜合生、剪后末帧续接和样片转正片。`short-drama-produce` 补充外置接口的首尾帧配置示例。
 
 ## [0.14.1] - 2026-12-08
 
