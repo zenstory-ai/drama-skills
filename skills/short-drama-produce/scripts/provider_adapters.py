@@ -2581,6 +2581,20 @@ def _run_scenepond(job: Mapping[str, Any]) -> tuple[Path | list[Path], str]:
             )
         else:
             reference_roles = ["reference_image"] * len(references)
+        # Validate model configuration and job parameters before uploading any local file.
+        preflight_urls = [
+            "scenepond-input://preflight-check"
+            if SCENEPOND_REFERENCE_ROLES[role] == "image_url"
+            else "data:audio/wav;base64,UklGRg=="
+            if SCENEPOND_REFERENCE_ROLES[role] == "audio_url"
+            else "data:video/mp4;base64,AAAA"
+            for role in reference_roles
+        ]
+        compile_scenepond_payload(
+            job,
+            reference_urls=preflight_urls,
+            reference_roles=reference_roles,
+        )
         for ref_path, role in zip(references, reference_roles):
             field = SCENEPOND_REFERENCE_ROLES[role]
             if field == "image_url":
