@@ -2595,19 +2595,25 @@ def _run_scenepond(job: Mapping[str, Any]) -> tuple[Path | list[Path], str]:
             reference_urls=preflight_urls,
             reference_roles=reference_roles,
         )
-        for ref_path, role in zip(references, reference_roles):
-            field = SCENEPOND_REFERENCE_ROLES[role]
-            if field == "image_url":
+        non_image_indices = [
+            idx
+            for idx, role in enumerate(reference_roles)
+            if SCENEPOND_REFERENCE_ROLES[role] != "image_url"
+        ]
+        inline_map: dict[int, str] = {}
+        if non_image_indices:
+            encoded_inlines = _inline_reference_urls(
+                [references[idx] for idx in non_image_indices],
+                [reference_roles[idx] for idx in non_image_indices],
+                allowed=SCENEPOND_REFERENCE_ROLES,
+                provider="Scenepond",
+            )
+            inline_map = dict(zip(non_image_indices, encoded_inlines))
+        for idx, (ref_path, role) in enumerate(zip(references, reference_roles)):
+            if SCENEPOND_REFERENCE_ROLES[role] == "image_url":
                 reference_urls.append(_upload_scenepond_image(base, token, ref_path))
             else:
-                reference_urls.extend(
-                    _inline_reference_urls(
-                        [ref_path],
-                        [role],
-                        allowed=SCENEPOND_REFERENCE_ROLES,
-                        provider="Scenepond",
-                    )
-                )
+                reference_urls.append(inline_map[idx])
     body = compile_scenepond_payload(
         job,
         reference_urls=reference_urls,
