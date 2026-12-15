@@ -228,6 +228,50 @@ class ConfirmedProductionTests(unittest.TestCase):
         )
         return preview
 
+    def test_kling_preview_card_round_trips_and_prepares_its_text_group(self) -> None:
+        card = (
+            SUITE / "skills/short-drama-video-prompts/references/kling-4.5-preview.md"
+        ).read_text(encoding="utf-8")
+        profile = json.loads(re.findall(r"```json\n(.*?)\n```", card, re.S)[0])
+        group = re.findall(r"```markdown\n(## GROUP-.*?)\n```", card, re.S)[0]
+        entry = group.split()[1]
+        duration = int(re.findall(r"^- 时长：(\d+)s$", group, re.M)[0])
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            project_tool.configure_project(root, production_profile=profile)
+            active = project_tool.project_status(root)["video_model_profile"]
+            self.assertEqual(active, profile)
+            self.assertEqual(active["native_duration_seconds"], {"min": 3, "max": 45})
+            self.assertCountEqual(
+                active["supported_generation_modes"], ["text", "first_frame", "first_last_frame"]
+            )
+            self.assertTrue(active["multi_shot_containers"])
+
+            source = "剧集/EP001/视频提示词.md"
+            (root / source).write_text(group, encoding="utf-8")
+            job = root / "group.json"
+            task = {
+                "schema_version": "1.0",
+                "job_id": "EP001-GROUP",
+                "modality": "video",
+                "adapter": "fixture",
+                "source": source,
+                "source_entry": entry,
+                "outputs": ["剧集/EP001/制作成果/video/group.mp4"],
+                "parameters": {
+                    "model": active["target_video_model"],
+                    "duration": duration,
+                    "prompt_language": active["video_prompt_language"],
+                },
+            }
+            job.write_text(json.dumps(task), encoding="utf-8")
+            preview = production_tool.prepare_job(root, job)
+            self.assertEqual(preview["state"], "needs_confirmation")
+            self.assertEqual(preview["parameters"]["model"], "kling-4.5-preview")
+            self.assertEqual(preview["reference_bindings"], [])
+            self.assertEqual(preview["prompt"].splitlines(), re.findall(r"^> (.+)$", group, re.M))
+
     def test_prepare_only_returns_a_complete_preview_and_creates_no_media(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = self.make_project(directory)
