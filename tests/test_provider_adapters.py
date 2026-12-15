@@ -2504,6 +2504,10 @@ class ProviderRuntimeTests(unittest.TestCase):
                     return FakeStream(mp4_bytes)
                 raise AssertionError(f"unexpected URL: {method} {url}")
 
+            class FakeOpener:
+                def open(self, req: object, timeout: float = 0) -> FakeStream:
+                    return fake_urlopen(req, timeout=timeout)
+
             job = {
                 "modality": "video",
                 "prompt": "缓慢推进镜头",
@@ -2533,10 +2537,29 @@ class ProviderRuntimeTests(unittest.TestCase):
                     "SCENEPOND_POLL_INTERVAL": "0.01",
                 },
                 clear=False,
-            ), mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            ), mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), mock.patch(
+                "urllib.request.build_opener", return_value=FakeOpener()
+            ):
                 saved_path, returned_id = provider_adapters._run_scenepond(job)
                 self.assertEqual(returned_id, "task_sp_demo_01")
                 self.assertEqual(Path(saved_path).read_bytes(), mp4_bytes)
+
+                # Verify cross-origin 307 redirect handler strips Authorization headers.
+                handler = provider_adapters._SafeArtifactRedirectHandler()
+                initial_req = provider_adapters.urllib.request.Request(
+                    "https://api.example.test/v1/tasks/task_sp_demo_01/artifacts/video/content",
+                    headers={"Authorization": "Bearer sk-test-token"},
+                )
+                redirected_req = handler.redirect_request(
+                    initial_req,
+                    io.BytesIO(b""),
+                    307,
+                    "Temporary Redirect",
+                    {},
+                    "https://cdn.storage.test/private/video.mp4?sig=abc",
+                )
+                assert redirected_req is not None
+                self.assertFalse(redirected_req.has_header("Authorization"))
 
                 # Verify collect mode polls and downloads without re-submitting POST /tasks or /media/images.
                 calls.clear()

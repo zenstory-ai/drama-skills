@@ -2451,6 +2451,36 @@ def _upload_scenepond_image(base: str, token: str, path: Path) -> str:
     return reference.strip()
 
 
+class _SafeArtifactRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization when an artifact download redirects off the API origin."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            return None
+        old_parsed = urllib.parse.urlparse(req.full_url)
+        new_parsed = urllib.parse.urlparse(redirected.full_url)
+        if new_parsed.scheme != "https" or not new_parsed.netloc:
+            raise AdapterFailure("Scenepond redirect URL is invalid", code="invalid_output_url")
+        if (old_parsed.scheme, old_parsed.netloc) != (
+            new_parsed.scheme,
+            new_parsed.netloc,
+        ):
+            redirected.headers.pop("Authorization", None)
+            redirected.headers.pop("authorization", None)
+            redirected.unredirected_hdrs.pop("Authorization", None)
+            redirected.unredirected_hdrs.pop("authorization", None)
+        return redirected
+
+
 def _download_scenepond_artifact(
     job: Mapping[str, Any],
     *,
@@ -2472,11 +2502,12 @@ def _download_scenepond_artifact(
     request = urllib.request.Request(raw_url, method="GET")  # noqa: S310  # HTTPS checked above
     if same_origin and not has_signed_access:
         request.add_header("Authorization", f"Bearer {token}")
+    opener = urllib.request.build_opener(_SafeArtifactRedirectHandler())
     stem = "result" if index is None else f"result-{index}"
     path = _output_root(job) / (stem + Path(target).suffix.casefold())
     size = 0
     try:
-        with urllib.request.urlopen(request, timeout=180) as response, path.open(  # noqa: S310  # HTTPS checked above
+        with opener.open(request, timeout=180) as response, path.open(
             "xb"
         ) as handle:
             while chunk := response.read(1024 * 1024):
