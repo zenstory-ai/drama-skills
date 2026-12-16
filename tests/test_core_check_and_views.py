@@ -430,5 +430,346 @@ class CompoundShotScaleTests(unittest.TestCase):
         )
 
 
+class BoardReferenceSoftWarningTests(unittest.TestCase):
+    """Issue #295: soft warnings when IMG boards are unattached or already rendered on disk."""
+
+    def _episode_texts(
+        self,
+        *,
+        shot_input: str,
+        motion_mode: str = "图生视频",
+        motion_input: str | None = None,
+        include_image_prompt_field: bool = False,
+        image_prompts_doc: str | None = None,
+        shot_basis: str = "《视觉设定.md》·人物「林岚」（控制：外貌）；地点「茶室」（控制：木桌与窗光）",
+    ) -> dict[str, str]:
+        texts = _minimal_episode_texts(motion_prompt="近景固定，林岚微微点头。")
+        image_field_line = (
+            "- 图片提示词项：IMG-LINLAN-SHEET《林岚角色板》（控制：外貌与风衣）\n"
+            if include_image_prompt_field
+            else ""
+        )
+        texts["分镜.md"] = (
+            "# EP001 分镜\n\n"
+            "## SHOT-EP001-001 · 茶室开场\n"
+            "- 来源：EP001-SC001\n"
+            "- 时长：6s\n"
+            "- 目的：交代谈话开场。\n"
+            "- 景别/机位：近景，平视\n"
+            "- 运镜：固定。\n"
+            "- 起点：林岚推门进屋。\n"
+            "- 动作：林岚落座开口。\n"
+            "- 终点：林岚直视对面。\n"
+            f"{image_field_line}"
+            f"- 输入参考图：{shot_input}\n"
+            f"- 出场设定：{shot_basis}\n"
+            "- 声音：林岚现场对白。\n\n"
+            "### 首帧提示词\n"
+            "> 茶室木桌旁，林岚穿米色风衣平视前方，自然窗光。\n"
+        )
+        resolved_motion_input = shot_input if motion_input is None else motion_input
+        texts["视频提示词.md"] = (
+            "# EP001 视频提示词\n\n"
+            "## MOTION-EP001-001 · 茶室开场\n"
+            "- 分镜：SHOT-EP001-001\n"
+            "- 时长：6s\n"
+            f"- 生成方式：{motion_mode}\n"
+            f"- 输入参考图：{resolved_motion_input}\n"
+            "- 开场画面：茶室木桌旁，林岚穿米色风衣平视前方，自然窗光。\n"
+            "- 起始帧：林岚站在木桌旁。\n"
+            "- 动作过程：林岚落座开口说话。\n"
+            "- 终点：林岚直视对面。\n\n"
+            "### 可复制提示词\n"
+            "> 近景固定，林岚微微点头。\n"
+        )
+        if image_prompts_doc is not None:
+            texts["图片提示词.md"] = image_prompts_doc
+        return texts
+
+    def test_storyboard_first_board_later_warns_when_only_self_plan_start_is_bound(self) -> None:
+        self_only = (
+            "PLAN-START（顺序：1）· SHOT-EP001-001《本镜首帧》"
+            "（用途：起始帧；控制：构图；不得控制：动作）"
+        )
+        manifest = {"format": {"prompt_language": "zh-CN"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Even without `- 图片提示词项：` (storyboard written before boards),
+            # existing IMG-LINLAN-SHEET triggers soft warning (a) with exit code 0.
+            episode = _write_project(
+                root,
+                self._episode_texts(shot_input=self_only, include_image_prompt_field=False),
+                manifest,
+            )
+            result = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(len(result.warnings), 1)
+            self.assertIn("SHOT-EP001-001", result.warnings[0])
+            self.assertIn("IMG-LINLAN-SHEET", result.warnings[0])
+
+            cli = subprocess.run(
+                [sys.executable, str(CHECK_SCRIPT), str(episode), "--project-root", str(root)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli.returncode, 0, cli.stdout + cli.stderr)
+            self.assertIn("WARNING:", cli.stdout)
+            self.assertIn("IMG-LINLAN-SHEET", cli.stdout)
+
+    def test_explicit_t2v_and_pending_references_do_not_trigger_unattached_board_warning(
+        self,
+    ) -> None:
+        manifest = {"format": {"prompt_language": "zh-CN"}}
+        cases = (
+            ("无（文生视频）", "文生视频", "无（文生视频）", False),
+            ("无", "文生视频", "无", False),
+            ("无（待补参考图：林岚角色板）", "图生视频", None, True),
+            (
+                "PLAN-START（顺序：1）· SHOT-EP001-001《本镜首帧》"
+                "（用途：起始帧；控制：构图；不得控制：动作）；待补参考图：林岚角色板",
+                "图生视频",
+                None,
+                True,
+            ),
+        )
+        for shot_input, mode, motion_input, partial in cases:
+            with self.subTest(shot_input=shot_input), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                texts = self._episode_texts(
+                    shot_input=shot_input,
+                    motion_mode=mode,
+                    motion_input=motion_input,
+                )
+                if partial:
+                    texts.pop("视频提示词.md")
+                episode = _write_project(root, texts, manifest)
+                result = check.validate_episode_with_warnings(episode, root, partial=partial)
+                self.assertEqual(result.errors, [])
+                self.assertEqual(result.warnings, [])
+
+    def test_attaching_plan_board_clears_a_and_rendering_board_triggers_b_until_rebound_to_ref(
+        self,
+    ) -> None:
+        manifest = {"format": {"prompt_language": "zh-CN"}}
+        plan_with_board = (
+            "PLAN-START（顺序：1）· SHOT-EP001-001《本镜首帧》"
+            "（用途：起始帧；控制：构图；不得控制：动作）；"
+            "PLAN-HERO（顺序：2）· IMG-LINLAN-SHEET《林岚角色板》"
+            "（用途：外貌；控制：五官与风衣；不得控制：姿态与光线）"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            episode = _write_project(
+                root,
+                self._episode_texts(
+                    shot_input=plan_with_board,
+                    motion_input="无（文生视频）",
+                    motion_mode="文生视频",
+                ),
+                manifest,
+            )
+            # Board not yet rendered on disk: neither (a) nor (b) fires.
+            before_render = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(before_render.errors, [])
+            self.assertEqual(before_render.warnings, [])
+
+            # Once IMG-LINLAN-SHEET.png lands under 剧集/EP001/制作成果/, (b) warns to rebind to REF-.
+            rendered_file = episode / "制作成果/images/IMG-LINLAN-SHEET.png"
+            rendered_file.parent.mkdir(parents=True, exist_ok=True)
+            rendered_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            after_render = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(after_render.errors, [])
+            self.assertEqual(len(after_render.warnings), 1)
+            self.assertIn("SHOT-EP001-001", after_render.warnings[0])
+            self.assertIn("PLAN-HERO", after_render.warnings[0])
+            self.assertIn("IMG-LINLAN-SHEET", after_render.warnings[0])
+            self.assertIn("剧集/EP001/制作成果/images/IMG-LINLAN-SHEET.png", after_render.warnings[0])
+
+            # Rebinding PLAN-HERO -> REF-HERO clears warning (b).
+            rebound = (
+                "PLAN-START（顺序：1）· SHOT-EP001-001《本镜首帧》"
+                "（用途：起始帧；控制：构图；不得控制：动作）；"
+                "REF-HERO（顺序：2）· 剧集/EP001/制作成果/images/IMG-LINLAN-SHEET.png《林岚角色板》"
+                "（用途：外貌；控制：五官与风衣；不得控制：姿态与光线）"
+            )
+            (episode / "分镜.md").write_text(
+                (episode / "分镜.md").read_text(encoding="utf-8").replace(plan_with_board, rebound),
+                encoding="utf-8",
+            )
+            after_rebind = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(after_rebind.errors, [])
+            self.assertEqual(after_rebind.warnings, [])
+
+    def test_unrelated_board_or_other_shot_plan_does_not_false_warn(self) -> None:
+        manifest = {"format": {"prompt_language": "zh-CN"}}
+        unrelated_board_doc = (
+            "# EP001 图片提示词\n\n"
+            "## IMG-LOOKDEV-01 · 视觉定调测试图\n"
+            "- 用途：确认整集冷灰胶片色调\n"
+            "- 参考：无外部参考\n\n"
+            "### 可复制提示词\n"
+            "> 视觉定调图，自然窗光。\n"
+        )
+        self_only = (
+            "PLAN-START（顺序：1）· SHOT-EP001-001《本镜首帧》"
+            "（用途：起始帧；控制：构图；不得控制：动作）"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            episode = _write_project(
+                root,
+                self._episode_texts(
+                    shot_input=self_only,
+                    motion_input="无（文生视频）",
+                    motion_mode="文生视频",
+                    image_prompts_doc=unrelated_board_doc,
+                ),
+                manifest,
+            )
+            result = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(result.warnings, [])
+
+        # Location board matched via `- 用途：` triggers (a) even if title is generic.
+        purpose_matched_doc = (
+            "# EP001 图片提示词\n\n"
+            "## IMG-ROOM-PLATE · 室内空镜板\n"
+            "- 用途：固定茶室木桌与落地窗空间布局\n"
+            "- 参考：无外部参考\n\n"
+            "### 可复制提示词\n"
+            "> 空无一人的茶室，木桌与落地窗。\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            episode = _write_project(
+                root,
+                self._episode_texts(
+                    shot_input=self_only,
+                    motion_input="无（文生视频）",
+                    motion_mode="文生视频",
+                    image_prompts_doc=purpose_matched_doc,
+                ),
+                manifest,
+            )
+            result = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(len(result.warnings), 1)
+            self.assertIn("IMG-ROOM-PLATE", result.warnings[0])
+
+        # Reusing another shot's keyframe via PLAN-... -> SHOT-EP001-001 does not trigger (a).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            texts = self._episode_texts(
+                shot_input="无（文生视频）",
+                motion_input="无（文生视频）",
+                motion_mode="文生视频",
+            )
+            texts["分镜.md"] += (
+                "\n## SHOT-EP001-002 · 反打续接\n"
+                "- 来源：EP001-SC001\n"
+                "- 时长：4s\n"
+                "- 输入参考图：PLAN-ABA（顺序：1）· SHOT-EP001-001《上镜首帧》"
+                "（用途：起始帧；控制：构图；不得控制：动作）\n"
+                "- 出场设定：《视觉设定.md》·人物「林岚」（控制：外貌）\n\n"
+                "### 首帧提示词\n"
+                "> 茶室近景，林岚抬头。\n"
+            )
+            texts["视频提示词.md"] += (
+                "\n## MOTION-EP001-002 · 反打续接\n"
+                "- 分镜：SHOT-EP001-002\n"
+                "- 时长：4s\n"
+                "- 生成方式：文生视频\n"
+                "- 输入参考图：无（文生视频）\n"
+                "- 开场画面：茶室近景，林岚抬头。\n\n"
+                "### 可复制提示词\n"
+                "> 近景固定，林岚抬眼。\n"
+            )
+            episode = _write_project(root, texts, manifest)
+            result = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(result.warnings, [])
+
+    def test_prop_board_mentioning_in_frame_character_in_purpose_is_not_listed_when_prop_absent(
+        self,
+    ) -> None:
+        manifest = {"format": {"prompt_language": "zh-CN"}}
+        self_only = (
+            "PLAN-START（顺序：1）· SHOT-EP001-001《本镜首帧》"
+            "（用途：起始帧；控制：构图；不得控制：动作）"
+        )
+        visual_with_prop = (
+            "# EP001 视觉设定\n\n"
+            "- 制作形态：实拍\n\n"
+            "## 人物 · 林雾\n"
+            "- 外观特征：黑长发、米色风衣。\n"
+            "- 角色声线：清亮平稳女声。\n"
+            "- 提示词名称：林雾, Lin Wu\n\n"
+            "## 地点 · 茶室\n"
+            "- 空间特征：木桌与落地窗。\n\n"
+            "## 道具 · 怀表\n"
+            "- 外观特征：旧铜壳翻盖怀表，内盖刻字「林雾」。\n"
+        )
+        # 1) Prop board title names 怀表, purpose mentions 林雾; 林雾 is in frame, 怀表 is not.
+        # Only IMG-LINWU-SHEET should be listed; IMG-WATCH-PROP must NOT be listed.
+        boards_with_both = (
+            "# EP001 图片提示词\n\n"
+            "## IMG-LINWU-SHEET · 林雾角色板\n"
+            "- 用途：定好林雾五官与风衣造型\n"
+            "- 参考：无外部参考\n\n"
+            "### 可复制提示词\n"
+            "> 林雾三视图，米色风衣。\n\n"
+            "## IMG-WATCH-PROP · 怀表道具板\n"
+            "- 用途：定好旧铜壳怀表外观，内盖刻字「林雾」\n"
+            "- 参考：无外部参考\n\n"
+            "### 可复制提示词\n"
+            "> 旧铜壳翻盖怀表，内盖刻字。\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            texts = self._episode_texts(
+                shot_input=self_only,
+                motion_input="无（文生视频）",
+                motion_mode="文生视频",
+                shot_basis="《视觉设定.md》·人物「林雾」（控制：外貌）",
+                image_prompts_doc=boards_with_both,
+            )
+            texts["视觉设定.md"] = visual_with_prop
+            texts["剧本.md"] = texts["剧本.md"].replace("林岚", "林雾")
+            episode = _write_project(root, texts, manifest)
+            result = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(len(result.warnings), 1)
+            self.assertIn("IMG-LINWU-SHEET", result.warnings[0])
+            self.assertNotIn("IMG-WATCH-PROP", result.warnings[0])
+
+        # 2) Prop board with generic title whose purpose names 怀表 before 林雾:
+        # primary subject is 怀表 (absent from frame) -> zero warnings when no character board exists.
+        prop_only_generic_title = (
+            "# EP001 图片提示词\n\n"
+            "## IMG-WATCH-PROP · 关键道具板\n"
+            "- 用途：定好怀表外观，内盖刻字「林雾」\n"
+            "- 参考：无外部参考\n\n"
+            "### 可复制提示词\n"
+            "> 旧铜壳翻盖怀表，内盖刻字。\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            texts = self._episode_texts(
+                shot_input=self_only,
+                motion_input="无（文生视频）",
+                motion_mode="文生视频",
+                shot_basis="《视觉设定.md》·人物「林雾」（控制：外貌）",
+                image_prompts_doc=prop_only_generic_title,
+            )
+            texts["视觉设定.md"] = visual_with_prop
+            texts["剧本.md"] = texts["剧本.md"].replace("林岚", "林雾")
+            episode = _write_project(root, texts, manifest)
+            result = check.validate_episode_with_warnings(episode, root)
+            self.assertEqual(result.errors, [])
+            self.assertEqual(result.warnings, [])
+
+
 if __name__ == "__main__":
     unittest.main()
