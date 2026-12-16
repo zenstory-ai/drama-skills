@@ -13,6 +13,10 @@
 
 ## [Unreleased]
 
+## [0.14.2] - 2026-12-16
+
+本版修复设定图写在分镜之后时没有挂进首帧生成参考的问题，漏挂或未改绑实图时检查器与投产预览给出提醒；另新增可灵 Kling 4.5 Preview 视频提示词方言。
+
 ### Added
 
 - `short-drama-video-prompts` 新增可灵 Kling 4.5 Preview 模型卡，说明如何用首尾帧控制构图、一次生成最长 45 秒的多镜头视频、从剪好的画面接着拍下一段，以及将样片转为正片。`short-drama-produce` 补充外置接口的首尾帧配置示例。
@@ -2196,7 +2200,8 @@ image-prompts / storyboard / video-prompts / review。
 fresh-agent 双臂盲测、独立 reviewer verdict 与 protected-release gate 三项未完成，
 由维护者知情后放行；相应记录以 `hold` 而非 `promotion` 留在仓库外的受控工作区。
 
-[Unreleased]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.1...HEAD
+[Unreleased]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.2...HEAD
+[0.14.2]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/zenstory-ai/drama-skills/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/zenstory-ai/drama-skills/compare/v0.12.1...v0.13.0
