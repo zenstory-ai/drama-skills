@@ -3990,6 +3990,107 @@ class ConfirmedProductionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "does not match the job modality"):
                 production_tool.prepare_job(root, bad_file_job)
 
+    def test_shot_plan_board_image_exists_soft_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            storyboard = root / "剧集/EP001/分镜.md"
+            storyboard.parent.mkdir(parents=True, exist_ok=True)
+            plan_line = (
+                "PLAN-START（顺序：1）· SHOT-EP001-001《本镜首帧》"
+                "（用途：起始帧；控制：构图；不得控制：镜头运动）；"
+                "PLAN-HERO（顺序：2）· IMG-HERO-SHEET《主角角色板》"
+                "（用途：外貌；控制：脸型与常服；不得控制：姿态与光线）"
+            )
+            storyboard.write_text(
+                "# EP001 分镜\n\n"
+                "## SHOT-EP001-001 · 雨夜门口\n\n"
+                f"- 输入参考图：{plan_line}\n\n"
+                "### 首帧提示词\n"
+                "> Using Image 2 for hero appearance: medium shot under rain.\n",
+                encoding="utf-8",
+            )
+            job_file = root / "shot-keyframe-job.json"
+            job_file.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "job_id": "EP001-SHOT-001-KEYFRAME",
+                        "modality": "image",
+                        "adapter": "dummy-image",
+                        "source": "剧集/EP001/分镜.md",
+                        "source_entry": "SHOT-EP001-001",
+                        "outputs": ["剧集/EP001/制作成果/images/SHOT-EP001-001.png"],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            # Before the IMG board file exists on disk: no warning, PLAN slots skipped.
+            before_preview = production_tool.prepare_job(root, job_file)
+            self.assertEqual(before_preview["warnings"], [])
+            self.assertEqual(before_preview["references"], [])
+            self.assertEqual(before_preview["reference_bindings"], [])
+
+            # Once IMG-HERO-SHEET.png lands under 剧集/EP001/制作成果/: soft warning fires
+            # in both prepare_job and prepare_batch, without blocking or auto-rebinding.
+            board_file = root / "剧集/EP001/制作成果/images/IMG-HERO-SHEET.png"
+            board_file.parent.mkdir(parents=True, exist_ok=True)
+            board_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            after_preview = production_tool.prepare_job(root, job_file)
+            self.assertEqual(
+                [w["code"] for w in after_preview["warnings"]],
+                ["plan_board_image_exists"],
+            )
+            self.assertIn("PLAN-HERO -> IMG-HERO-SHEET", after_preview["warnings"][0]["message"])
+            self.assertIn(
+                "剧集/EP001/制作成果/images/IMG-HERO-SHEET.png",
+                after_preview["warnings"][0]["message"],
+            )
+            # Does not auto-rebind or alter what gets sent to the adapter.
+            self.assertEqual(after_preview["references"], [])
+            self.assertEqual(after_preview["reference_bindings"], [])
+            self.assertEqual(after_preview["confirmation"], before_preview["confirmation"])
+
+            batch_preview = production_tool.prepare_batch(
+                root, [job_file], batch_id="EP001-KEYFRAMES"
+            )
+            self.assertEqual(
+                [w["code"] for w in batch_preview["warnings"]],
+                ["plan_board_image_exists"],
+            )
+
+            # After rebinding PLAN-HERO -> REF-HERO in 分镜.md, warning clears and
+            # reference_bindings passes the real board image to the adapter.
+            rebound_line = (
+                "PLAN-START（顺序：1）· SHOT-EP001-001《本镜首帧》"
+                "（用途：起始帧；控制：构图；不得控制：镜头运动）；"
+                "REF-HERO（顺序：2）· 剧集/EP001/制作成果/images/IMG-HERO-SHEET.png《主角角色板》"
+                "（用途：外貌；控制：脸型与常服；不得控制：姿态与光线）"
+            )
+            storyboard.write_text(
+                storyboard.read_text(encoding="utf-8").replace(plan_line, rebound_line),
+                encoding="utf-8",
+            )
+            rebound_preview = production_tool.prepare_job(root, job_file)
+            self.assertNotIn(
+                "plan_board_image_exists",
+                [w["code"] for w in rebound_preview["warnings"]],
+            )
+            self.assertEqual(
+                rebound_preview["references"],
+                ["剧集/EP001/制作成果/images/IMG-HERO-SHEET.png"],
+            )
+            # A SHOT keyframe file on disk does not cause PLAN-START -> SHOT-... to false-warn.
+            shot_file = root / "剧集/EP001/制作成果/images/SHOT-EP001-001.png"
+            shot_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+            with_shot_file_preview = production_tool.prepare_job(root, job_file)
+            self.assertNotIn(
+                "plan_board_image_exists",
+                [w["code"] for w in with_shot_file_preview["warnings"]],
+            )
+
     def test_explicit_adapter_capabilities_and_soft_gate_warnings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = self.make_project(directory)

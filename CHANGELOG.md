@@ -17,6 +17,10 @@
 
 - `short-drama-video-prompts` 新增可灵 Kling 4.5 Preview 模型卡，说明如何用首尾帧控制构图、一次生成最长 45 秒的多镜头视频、从剪好的画面接着拍下一段，以及将样片转为正片。`short-drama-produce` 补充外置接口的首尾帧配置示例。
 
+### Fixed
+
+- 设定图写在分镜之后或出图落盘后，不再漏挂进分镜的 `- 输入参考图：`（`short-drama-storyboard`、`short-drama-image-prompts`、`short-drama-produce`）：入画人物、地点、道具已有设定板时默认挂上，落盘后改绑实图；`creator_markdown_check.py` 与 `production_tool.py` 对漏挂、未改绑给出提醒，不阻断。
+
 ## [0.14.1] - 2026-12-08
 
 本版新增 HappyWan（含优速版）视频提示词方言，一整场戏可一次合成最长 45 秒的多镜段落；开发与剧本阶段改为先按篇幅定取材范围，原著装不下时交创作者决定加集、拉长单集或只改编前段。

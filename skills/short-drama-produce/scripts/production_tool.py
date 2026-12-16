@@ -310,6 +310,62 @@ def is_no_external_reference(value: str) -> bool:
             # either width, brackets inside it balanced.
             return rest == "" or none_note("无" + rest) not in (None, "")
     return False
+
+
+BOARD_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_BOARD_IMG_STEM_RE = re.compile(r"^IMG-[A-Z0-9-]+$")
+
+
+def find_rendered_board_images(
+    episode_dir: Path, project_root: Path
+) -> dict[str, str]:
+    """Map uppercase `IMG-...` stems to project-relative POSIX image paths under `制作成果/`.
+
+    Walks `episode_dir / "制作成果"` without following symlinks, keeping only
+    regular image files whose resolved paths remain inside `project_root`.
+    """
+    outputs_dir = episode_dir / "制作成果"
+    if outputs_dir.is_symlink() or not outputs_dir.is_dir():
+        return {}
+    try:
+        resolved_root = project_root.resolve()
+        resolved_outputs = outputs_dir.resolve()
+    except OSError:
+        return {}
+    if resolved_outputs != resolved_root and resolved_root not in resolved_outputs.parents:
+        return {}
+    found: dict[str, str] = {}
+    pending: list[Path] = [outputs_dir]
+    while pending:
+        current = pending.pop()
+        try:
+            children = sorted(current.iterdir(), key=lambda item: item.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink():
+                continue
+            if child.is_dir():
+                pending.append(child)
+                continue
+            if not child.is_file():
+                continue
+            if child.suffix.casefold() not in BOARD_IMAGE_SUFFIXES:
+                continue
+            stem_upper = child.stem.upper()
+            if _BOARD_IMG_STEM_RE.fullmatch(stem_upper) is None:
+                continue
+            try:
+                resolved = child.resolve()
+                if resolved != resolved_root and resolved_root not in resolved.parents:
+                    continue
+                rel_path = resolved.relative_to(resolved_root).as_posix()
+            except (OSError, ValueError):
+                continue
+            existing = found.get(stem_upper)
+            if existing is None or rel_path < existing:
+                found[stem_upper] = rel_path
+    return found
 # END SHARED: ref_slots
 
 
@@ -329,8 +385,8 @@ _SLOT_SCOPE = (
     rf"（(?:用途：({SCOPE_VALUE})；)?控制：({SCOPE_VALUE})；不得控制：({SCOPE_VALUE})）"
 )
 PLAN_SLOT_RE = re.compile(
-    r"PLAN-[A-Z0-9][A-Z0-9-]{0,79}" + _SLOT_ORDER
-    + r"(?:IMG|SHOT)-[A-Z0-9-]+《[^》\n]+》" + _SLOT_SCOPE
+    r"(?P<slot_id>PLAN-[A-Z0-9][A-Z0-9-]{0,79})" + _SLOT_ORDER
+    + r"(?P<locator>(?:IMG|SHOT)-[A-Z0-9-]+)《[^》\n]+》" + _SLOT_SCOPE
 )
 SOURCE_ENTRY_RE = re.compile(r"[A-Z][A-Z0-9-]{1,99}")
 REFERENCE_SUFFIX_RE = r"(?:png|jpe?g|webp)"
@@ -1980,6 +2036,77 @@ def _read_job(root: Path, job_id: str) -> dict[str, Any]:
     return _validate_stored_job(root, document, expected_job_id=job_id)
 
 
+def _plan_img_slots_in_section(section: str) -> list[tuple[str, str]]:
+    """Return `(slot_id, img_id)` for `PLAN-...` slots pointing to `IMG-...` in a section."""
+    lines = _field_values(section, "输入参考图")
+    if len(lines) != 1:
+        return []
+    value = strip_pending_suffix(canonical_slot_punctuation(lines[0].strip()))
+    if none_note(value) is not None:
+        return []
+    try:
+        clauses = _split_slot_clauses(value)
+    except ValueError:
+        return []
+    slots: list[tuple[str, str]] = []
+    for clause in clauses:
+        match = PLAN_SLOT_RE.fullmatch(clause.strip())
+        if match is None:
+            continue
+        locator = match.group("locator")
+        if locator.startswith("IMG-"):
+            slots.append((match.group("slot_id"), locator))
+    return slots
+
+
+def _rendered_board_images_for_source(root: Path, source: str) -> dict[str, str]:
+    """Return `IMG-... -> relative_path` for board images already rendered for `source`'s episode."""
+    source_path = _project_file(root, source)
+    rendered = find_rendered_board_images(source_path.parent, root)
+    image_source = PurePosixPath(source).parent.joinpath("图片提示词.md").as_posix()
+    for name in _metadata_json_names(root, ("jobs",)):
+        try:
+            document = _metadata_read_json(root, ("jobs",), name, maximum=MAX_JOB_BYTES)
+            stored = _validate_stored_job(root, document)
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        entry = stored.get("source_entry")
+        if (
+            stored.get("modality") != "image"
+            or stored.get("source") != image_source
+            or not isinstance(entry, str)
+            or not entry.startswith("IMG-")
+            or entry in rendered
+        ):
+            continue
+        try:
+            history = _read_run_history(root, str(stored["job_id"]))
+        except (OSError, ValueError, json.JSONDecodeError):
+            continue
+        for run in reversed(history):
+            if run.get("status") != "succeeded":
+                continue
+            outputs = run.get("outputs")
+            if not isinstance(outputs, list):
+                continue
+            for item in outputs:
+                if not isinstance(item, Mapping):
+                    continue
+                out_path = item.get("path")
+                if not isinstance(out_path, str):
+                    continue
+                try:
+                    candidate = _project_file(root, out_path)
+                except ValueError:
+                    continue
+                if not candidate.is_symlink() and candidate.is_file():
+                    rendered[entry] = out_path
+                    break
+            if entry in rendered:
+                break
+    return rendered
+
+
 def _preview_warnings(root: Path, job: Mapping[str, Any]) -> list[dict[str, str]]:
     """Soft-gate advisory reminders for the Agent/creator to inspect before confirming."""
     warnings: list[dict[str, str]] = []
@@ -2036,6 +2163,41 @@ def _preview_warnings(root: Path, job: Mapping[str, Any]) -> list[dict[str, str]
                 ),
             }
         )
+    source_entry = job.get("source_entry")
+    if (
+        job.get("modality") == "image"
+        and isinstance(source, str)
+        and PurePosixPath(source).name == "分镜.md"
+        and isinstance(source_entry, str)
+        and source_entry.startswith("SHOT-")
+    ):
+        try:
+            document = _read_project_markdown_text(root, source)
+            section = _markdown_section(document, source_entry)
+            plan_img_slots = _plan_img_slots_in_section(section)
+        except (OSError, ValueError):
+            plan_img_slots = []
+        if plan_img_slots:
+            rendered_boards = _rendered_board_images_for_source(root, source)
+            ready = [
+                f"{slot_id} -> {img_id} ({rendered_boards[img_id]})"
+                for slot_id, img_id in plan_img_slots
+                if img_id in rendered_boards
+            ]
+            if ready:
+                warnings.append(
+                    {
+                        "code": "plan_board_image_exists",
+                        "severity": "warning",
+                        "message": (
+                            f"{source_entry} declares PLAN slot(s) pointing to IMG board(s) "
+                            f"with rendered image(s) already on disk ({', '.join(ready)}); "
+                            "PLAN slots are skipped when rendering SHOT keyframes — "
+                            "rebind them to REF-... in 分镜.md via short-drama-storyboard "
+                            "if the model should receive those board references"
+                        ),
+                    }
+                )
     return warnings
 
 

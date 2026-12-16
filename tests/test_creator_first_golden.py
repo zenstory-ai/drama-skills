@@ -321,10 +321,16 @@ class CreatorFirstGoldenTests(unittest.TestCase):
             with self.subTest(unsafe_path=unsafe_path):
                 self.assertFalse(is_portable_project_relative_path(unsafe_path))
 
+        board_referenced_shots = []
         for shot_id, body in sections(text("分镜.md"), "SHOT-").items():
             with self.subTest(shot=shot_id):
                 fields = bullet_fields(body)
-                self.assertEqual(fields["输入参考图"], EXPLICIT_TEXT_TO_VIDEO)
+                if "PLAN-" in fields["输入参考图"]:
+                    board_referenced_shots.append(shot_id)
+                    self.assertIn("IMG-", fields["输入参考图"])
+                else:
+                    self.assertEqual(fields["输入参考图"], EXPLICIT_TEXT_TO_VIDEO)
+        self.assertEqual(board_referenced_shots, ["SHOT-EP001-005"])
 
     def test_reference_discovery_contract_prevents_silent_text_fallback(self) -> None:
         for skill_name in ("short-drama-storyboard", "short-drama-video-prompts"):

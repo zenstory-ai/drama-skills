@@ -205,6 +205,62 @@ def is_no_external_reference(value: str) -> bool:
             # either width, brackets inside it balanced.
             return rest == "" or none_note("无" + rest) not in (None, "")
     return False
+
+
+BOARD_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_BOARD_IMG_STEM_RE = re.compile(r"^IMG-[A-Z0-9-]+$")
+
+
+def find_rendered_board_images(
+    episode_dir: Path, project_root: Path
+) -> dict[str, str]:
+    """Map uppercase `IMG-...` stems to project-relative POSIX image paths under `制作成果/`.
+
+    Walks `episode_dir / "制作成果"` without following symlinks, keeping only
+    regular image files whose resolved paths remain inside `project_root`.
+    """
+    outputs_dir = episode_dir / "制作成果"
+    if outputs_dir.is_symlink() or not outputs_dir.is_dir():
+        return {}
+    try:
+        resolved_root = project_root.resolve()
+        resolved_outputs = outputs_dir.resolve()
+    except OSError:
+        return {}
+    if resolved_outputs != resolved_root and resolved_root not in resolved_outputs.parents:
+        return {}
+    found: dict[str, str] = {}
+    pending: list[Path] = [outputs_dir]
+    while pending:
+        current = pending.pop()
+        try:
+            children = sorted(current.iterdir(), key=lambda item: item.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink():
+                continue
+            if child.is_dir():
+                pending.append(child)
+                continue
+            if not child.is_file():
+                continue
+            if child.suffix.casefold() not in BOARD_IMAGE_SUFFIXES:
+                continue
+            stem_upper = child.stem.upper()
+            if _BOARD_IMG_STEM_RE.fullmatch(stem_upper) is None:
+                continue
+            try:
+                resolved = child.resolve()
+                if resolved != resolved_root and resolved_root not in resolved.parents:
+                    continue
+                rel_path = resolved.relative_to(resolved_root).as_posix()
+            except (OSError, ValueError):
+                continue
+            existing = found.get(stem_upper)
+            if existing is None or rel_path < existing:
+                found[stem_upper] = rel_path
+    return found
 # END SHARED: ref_slots
 
 
@@ -2565,6 +2621,222 @@ class ValidationResult(NamedTuple):
     warnings: list[str]
 
 
+BOARD_SETTING_CATEGORIES = frozenset({"人物", "地点", "道具"})
+_EPISODE_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9])(EP[0-9]+)(?![A-Za-z0-9])")
+
+
+def _infer_episode_dir(
+    project_root: Optional[Path],
+    episode_dir: Optional[Path],
+    entry_ids: Iterable[str],
+) -> Optional[Path]:
+    if episode_dir is not None:
+        return episode_dir
+    if project_root is None:
+        return None
+    for entry_id in entry_ids:
+        match = _EPISODE_TOKEN_RE.search(entry_id)
+        if match is not None:
+            candidate = project_root / "剧集" / match.group(1)
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def _in_frame_board_subjects(basis_value: str) -> list[tuple[str, str]]:
+    """In-frame 人物/地点/道具 entries parsed from a shot's 出场设定."""
+    if not basis_value or _is_none(basis_value):
+        return []
+    plain = _plain(basis_value)
+    if OFFSCREEN_PREFIX in plain:
+        plain, _, _ = plain.partition(OFFSCREEN_PREFIX)
+    if not plain.startswith(VISUAL_BASIS_PREFIX):
+        return []
+    body = plain[len(VISUAL_BASIS_PREFIX) :]
+    items: list[tuple[str, str]] = []
+    for match in VISUAL_BASIS_ENTRY_RE.finditer(body):
+        category, name = match.group(1), match.group(2).strip()
+        if category in BOARD_SETTING_CATEGORIES and name:
+            items.append((category, name))
+    return items
+
+
+def _find_term_pos(term: str, text: str) -> Optional[int]:
+    """Return earliest match offset of `term` in `text`, or None."""
+    token = term.strip()
+    if len(token) < 2 or not text:
+        return None
+    if token.isascii():
+        match = re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
+            text,
+            re.IGNORECASE,
+        )
+        return match.start() if match is not None else None
+    pos = text.casefold().find(token.casefold())
+    return pos if pos >= 0 else None
+
+
+def _entry_board_terms(entry: VisualEntry) -> list[str]:
+    terms: list[str] = [entry.name]
+    if "/" in entry.name:
+        for part in entry.name.split("/"):
+            stripped = part.strip()
+            if len(stripped) >= 2:
+                terms.append(stripped)
+    terms.extend(entry.designators)
+    return _unique(term.strip() for term in terms if len(term.strip()) >= 2)
+
+
+def _earliest_subject_in_text(
+    text: str,
+    candidates: list[tuple[tuple[str, str], list[str]]],
+) -> Optional[tuple[str, str]]:
+    """Pick the single setting entry appearing earliest in `text` (longest match breaks ties)."""
+    best_rank: Optional[tuple[int, int, int]] = None
+    best_key: Optional[tuple[str, str]] = None
+    for order, (key, terms) in enumerate(candidates):
+        for term in terms:
+            pos = _find_term_pos(term, text)
+            if pos is None:
+                continue
+            rank = (pos, -len(term), order)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best_key = key
+    return best_key
+
+
+def _resolve_board_primary_subjects(
+    image_headings: Mapping[str, str],
+    image_purposes: Mapping[str, str],
+    visual_entries: Iterable[VisualEntry],
+) -> dict[str, tuple[str, str]]:
+    """Determine at most one primary 人物/地点/道具 subject per IMG board.
+
+    Prefers the earliest-appearing setting entry (including screen-name
+    designators) in the board's heading title; only if the title names none,
+    falls back to the earliest-appearing entry in `- 用途：`.
+    """
+    candidates = [
+        (entry.key, _entry_board_terms(entry))
+        for entry in visual_entries
+        if entry.category in BOARD_SETTING_CATEGORIES
+    ]
+    if not candidates:
+        return {}
+    subjects: dict[str, tuple[str, str]] = {}
+    for img_id, title in image_headings.items():
+        primary = _earliest_subject_in_text(title, candidates)
+        if primary is None:
+            primary = _earliest_subject_in_text(image_purposes.get(img_id, ""), candidates)
+        if primary is not None:
+            subjects[img_id] = primary
+    return subjects
+
+
+def _matching_board_ids_for_shot(
+    in_frame_subjects: list[tuple[str, str]],
+    *,
+    shot_image_prompt_ids: list[str],
+    image_headings: Mapping[str, str],
+    board_primary_subjects: Mapping[str, tuple[str, str]],
+    locks: Iterable[ContinuityLock],
+) -> list[str]:
+    if not in_frame_subjects or not image_headings:
+        return []
+    subject_set = set(in_frame_subjects)
+    matched: set[str] = set()
+    for img_id in shot_image_prompt_ids:
+        if img_id in image_headings:
+            matched.add(img_id)
+    for lock in locks:
+        if lock.entry in subject_set:
+            for img_id in lock.images:
+                if img_id in image_headings:
+                    matched.add(img_id)
+    for img_id in image_headings:
+        if img_id in matched:
+            continue
+        primary = board_primary_subjects.get(img_id)
+        if primary is not None and primary in subject_set:
+            matched.add(img_id)
+    return [img_id for img_id in image_headings if img_id in matched]
+
+
+def _warn_unattached_boards_for_shot(
+    *,
+    shot_id: str,
+    shot_input: str,
+    basis_value: str,
+    shot_image_prompt_ids: list[str],
+    image_headings: Mapping[str, str],
+    board_primary_subjects: Mapping[str, tuple[str, str]],
+    locks: Iterable[ContinuityLock],
+    warnings: list[str],
+) -> None:
+    """Soft warning (a): existing IMG boards for in-frame subjects not attached in 输入参考图."""
+    if (
+        not shot_input
+        or not image_headings
+        or _is_explicit_text_to_video(shot_input)
+        or _has_pending_references(shot_input)
+        or "待补参考图" in shot_input
+        or _is_none(shot_input)
+    ):
+        return
+    in_frame = _in_frame_board_subjects(basis_value)
+    if not in_frame:
+        return
+    slots = _slot_matches(canonical_slot_punctuation(strip_pending_suffix(shot_input)))
+    if not slots:
+        return
+    # Any REF slot or any PLAN slot pointing outside this shot (e.g., an IMG board
+    # or another shot's keyframe) means this shot is not bare self-SHOT only.
+    if any(
+        kind == "REF" or (kind == "PLAN" and groups[2] != shot_id)
+        for _start, _end, kind, groups in slots
+    ):
+        return
+    matched_boards = _matching_board_ids_for_shot(
+        in_frame,
+        shot_image_prompt_ids=shot_image_prompt_ids,
+        image_headings=image_headings,
+        board_primary_subjects=board_primary_subjects,
+        locks=locks,
+    )
+    if not matched_boards:
+        return
+    warnings.append(
+        f"{shot_id}: 入画出场设定在《图片提示词.md》已有对应设定板（{'、'.join(matched_boards)}），"
+        "但输入参考图只挂了指向本镜首帧的槽位，出首帧时不会带入这些板子；"
+        "请核对是否在输入参考图补挂 PLAN-...（或已落盘的 REF-...），"
+        "确认不垫板时改写「无（文生视频）」"
+    )
+
+
+def _warn_rendered_plan_boards(
+    *,
+    owner: str,
+    input_value: str,
+    rendered_boards: Mapping[str, str],
+    warnings: list[str],
+) -> None:
+    """Soft warning (b): PLAN-... points to an IMG-... that already has an image file on disk."""
+    if not input_value or not rendered_boards or _is_none(input_value):
+        return
+    slots = _slot_matches(canonical_slot_punctuation(strip_pending_suffix(input_value)))
+    for _start, _end, kind, groups in slots:
+        if kind != "PLAN":
+            continue
+        slot_id, locator = groups[0], groups[2]
+        if locator.startswith("IMG-") and locator in rendered_boards:
+            warnings.append(
+                f"{owner}: {slot_id} 指向的 {locator} 已在项目内有落盘图片（{rendered_boards[locator]}），"
+                "投产时会跳过 PLAN 槽位；如需带入该设定板，请将其改绑为 REF-... 槽位"
+            )
+
+
 def validate_episode_with_warnings(
     episode: Path, project_root: Optional[Path] = None, *, partial: bool = False
 ) -> ValidationResult:
@@ -2581,7 +2853,10 @@ def validate_episode_with_warnings(
         if (episode / name).is_file()
     }
     return validate_documents_with_warnings(
-        texts, (project_root or episode.parent.parent).resolve(), partial=partial
+        texts,
+        (project_root or episode.parent.parent).resolve(),
+        partial=partial,
+        episode_dir=episode,
     )
 
 
@@ -2597,9 +2872,12 @@ def collect_warnings(
     project_root: Optional[Path],
     *,
     partial: bool = False,
+    episode_dir: Optional[Path] = None,
 ) -> list[str]:
     """Return only the non-blocking soft warnings for ``texts``."""
-    return validate_documents_with_warnings(texts, project_root, partial=partial).warnings
+    return validate_documents_with_warnings(
+        texts, project_root, partial=partial, episode_dir=episode_dir
+    ).warnings
 
 
 def validate_documents(
@@ -2617,6 +2895,7 @@ def validate_documents_with_warnings(
     project_root: Optional[Path],
     *,
     partial: bool = False,
+    episode_dir: Optional[Path] = None,
 ) -> ValidationResult:
     """Validate document text in hand, returning blocking errors and soft warnings.
 
@@ -2730,10 +3009,11 @@ def validate_documents_with_warnings(
     ):
         errors.append("图片提示词.md: IMG 标题 ID 重复")
     image_prompts: dict[str, Optional[str]] = {}
+    image_purposes: dict[str, str] = {}
     for image_id, body in _sections(images, "IMG").items():
-        reference_value = _fields(body, owner=image_id, errors=errors).get(
-            "参考", ""
-        )
+        img_fields = _fields(body, owner=image_id, errors=errors)
+        image_purposes[image_id] = img_fields.get("用途", "")
+        reference_value = img_fields.get("参考", "")
         if not reference_value:
             errors.append(f"{image_id}: 缺少参考字段")
         elif _has_pending_references(reference_value) or "待补参考图" in reference_value:
@@ -2829,6 +3109,22 @@ def validate_documents_with_warnings(
     if has_storyboard and has_video and set(motion_by_shot) != set(shots):
         errors.append("分镜.md/视频提示词.md: SHOT 与 MOTION 未一一对应")
 
+    board_primary_subjects = (
+        _resolve_board_primary_subjects(image_headings, image_purposes, visual_entries)
+        if has_images and has_visual
+        else {}
+    )
+    resolved_episode_dir = _infer_episode_dir(
+        project_root,
+        episode_dir,
+        (*shot_ids, *motion_ids, *scene_headings),
+    )
+    rendered_boards = (
+        find_rendered_board_images(resolved_episode_dir, project_root)
+        if resolved_episode_dir is not None and project_root is not None
+        else {}
+    )
+
     def check_motion(
         motion_id: str,
         motion_body: str,
@@ -2842,7 +3138,15 @@ def validate_documents_with_warnings(
         if not motion_input:
             errors.append(f"{motion_id}: 缺少输入参考图字段")
         else:
+            before_motion_ref_errors = len(errors)
             _references(motion_input, motion_id, project_root, errors, entries)
+            if len(errors) == before_motion_ref_errors:
+                _warn_rendered_plan_boards(
+                    owner=motion_id,
+                    input_value=motion_input,
+                    rendered_boards=rendered_boards,
+                    warnings=warnings,
+                )
         if "参考音频" in motion_fields:
             _audio_references(
                 motion_fields["参考音频"],
@@ -2901,6 +3205,7 @@ def validate_documents_with_warnings(
                 f"{motion_seconds:g} 秒不一致；视频提示词时长必须与分镜一致"
             )
         image_value = fields.get("图片提示词项", "")
+        shot_image_prompt_ids: list[str] = []
         if image_value and not _is_none(image_value):
             image_refs = IMG_RE.findall(image_value)
             image_remainder = IMG_RE.sub("", image_value).strip("；。 ")
@@ -2910,6 +3215,7 @@ def validate_documents_with_warnings(
             ):
                 errors.append(f"{shot_id}: 图片提示词项语法不完整")
             for image_id, label, _ in image_refs:
+                shot_image_prompt_ids.append(image_id)
                 if not has_images:
                     continue
                 if image_id not in image_headings:
@@ -2918,10 +3224,13 @@ def validate_documents_with_warnings(
                     errors.append(f"{shot_id}: IMG 名称与标题不一致: {image_id}")
 
         shot_input = fields.get("输入参考图", "")
+        shot_input_valid = False
         if not shot_input:
             errors.append(f"{shot_id}: 缺少输入参考图字段")
         else:
+            before_shot_ref_errors = len(errors)
             _references(shot_input, shot_id, project_root, errors, entries)
+            shot_input_valid = len(errors) == before_shot_ref_errors
         if "参考音频" in fields:
             errors.append(
                 f"{shot_id}: 参考音频写在《视频提示词.md》的 MOTION 条目里，分镜不登记"
@@ -2933,6 +3242,24 @@ def validate_documents_with_warnings(
         elif has_visual:
             _visual_basis(
                 basis_value, shot_id, visual_entries, other_headings, errors
+            )
+        if shot_input_valid:
+            if has_images:
+                _warn_unattached_boards_for_shot(
+                    shot_id=shot_id,
+                    shot_input=shot_input,
+                    basis_value=basis_value,
+                    shot_image_prompt_ids=shot_image_prompt_ids,
+                    image_headings=image_headings,
+                    board_primary_subjects=board_primary_subjects,
+                    locks=locks,
+                    warnings=warnings,
+                )
+            _warn_rendered_plan_boards(
+                owner=shot_id,
+                input_value=shot_input,
+                rendered_boards=rendered_boards,
+                warnings=warnings,
             )
         keyframe = _copyable_prompt(shot_body, heading="首帧提示词")
         collected_keyframes.append(keyframe)
@@ -2985,6 +3312,13 @@ def validate_documents_with_warnings(
         partial=partial,
         voices=voices,
     )
+    for group_id, (_, _, group_input) in group_members.items():
+        _warn_rendered_plan_boards(
+            owner=group_id,
+            input_value=group_input,
+            rendered_boards=rendered_boards,
+            warnings=warnings,
+        )
 
     image_family_prompts: list[Optional[str]] = [
         *(image_prompts.values() if has_images else ()),

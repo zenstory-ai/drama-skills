@@ -9,6 +9,7 @@ region into each consumer script.
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 # BEGIN SHARED: ref_slots
 # A creator types slot punctuation in either width and with loose spacing:
@@ -192,4 +193,60 @@ def is_no_external_reference(value: str) -> bool:
             # either width, brackets inside it balanced.
             return rest == "" or none_note("无" + rest) not in (None, "")
     return False
+
+
+BOARD_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_BOARD_IMG_STEM_RE = re.compile(r"^IMG-[A-Z0-9-]+$")
+
+
+def find_rendered_board_images(
+    episode_dir: Path, project_root: Path
+) -> dict[str, str]:
+    """Map uppercase `IMG-...` stems to project-relative POSIX image paths under `制作成果/`.
+
+    Walks `episode_dir / "制作成果"` without following symlinks, keeping only
+    regular image files whose resolved paths remain inside `project_root`.
+    """
+    outputs_dir = episode_dir / "制作成果"
+    if outputs_dir.is_symlink() or not outputs_dir.is_dir():
+        return {}
+    try:
+        resolved_root = project_root.resolve()
+        resolved_outputs = outputs_dir.resolve()
+    except OSError:
+        return {}
+    if resolved_outputs != resolved_root and resolved_root not in resolved_outputs.parents:
+        return {}
+    found: dict[str, str] = {}
+    pending: list[Path] = [outputs_dir]
+    while pending:
+        current = pending.pop()
+        try:
+            children = sorted(current.iterdir(), key=lambda item: item.name)
+        except OSError:
+            continue
+        for child in children:
+            if child.is_symlink():
+                continue
+            if child.is_dir():
+                pending.append(child)
+                continue
+            if not child.is_file():
+                continue
+            if child.suffix.casefold() not in BOARD_IMAGE_SUFFIXES:
+                continue
+            stem_upper = child.stem.upper()
+            if _BOARD_IMG_STEM_RE.fullmatch(stem_upper) is None:
+                continue
+            try:
+                resolved = child.resolve()
+                if resolved != resolved_root and resolved_root not in resolved.parents:
+                    continue
+                rel_path = resolved.relative_to(resolved_root).as_posix()
+            except (OSError, ValueError):
+                continue
+            existing = found.get(stem_upper)
+            if existing is None or rel_path < existing:
+                found[stem_upper] = rel_path
+    return found
 # END SHARED: ref_slots
