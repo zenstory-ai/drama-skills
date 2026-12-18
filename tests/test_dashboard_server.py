@@ -4162,7 +4162,7 @@ const okResp = (data) => ({ ok: true, status: 200, json: async () => data });
             )
             self.assertEqual(status, 200)
             self.assertTrue(saved["saved"])
-            self.assertEqual(ep1_script.read_text(encoding="utf-8"), forced_text)
+            self.assertEqual(ep1_script.read_bytes(), forced_text.encode("utf-8"))
 
     def test_title_parsing_variants_and_redesign_helpers(self) -> None:
         views = dashboard_server.views
