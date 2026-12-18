@@ -165,7 +165,12 @@ def is_close_framing(framing: str) -> bool:
 _EPISODE = r"EP(?:[0-9]{3}|[1-9][0-9]{3,})"
 # The same spelling project_tool.py's EPISODE_ID_RE enforces on 剧集/<EP>/.
 EPISODE_ID_RE = re.compile(_EPISODE)
-TITLE_RE = re.compile(r"^#[ \t\u3000]+(?:" + _EPISODE + r")?[ \t\u3000]*(?:·[ \t\u3000]*)?(.*?)\r?$")
+TITLE_RE = re.compile(
+    r"^#[ \t\u3000]+"
+    r"(?:" + _EPISODE + r"(?=$|[ \t\u3000·：:－—-]))?"
+    r"(?:[ \t\u3000]*(?:分集)?剧本(?=$|[ \t\u3000·：:－—-]))?"
+    r"[ \t\u3000]*(?:[·：:－—-][ \t\u3000]*)?(.*?)\r?$"
+)
 # Same heading grammar as the writing stage's index, season prefix included
 # (`S01-EP001-SC001`), so a screenplay the index accepts never drops scenes here.
 SCENE_RE = check.FULL_SCENE_HEADING_RE
@@ -1344,8 +1349,21 @@ def _attempt(
         return None
 
 
-def episode_title(script: Optional[dict[str, Any]]) -> str:
-    return str(script.get("title", "")) if script else ""
+def extract_screenplay_title(text: Optional[str]) -> str:
+    """Extract the H1 episode title from raw screenplay Markdown even if scenes fail to parse."""
+    if not text:
+        return ""
+    for paragraph in _paragraphs(text):
+        if re.match(r"^#[ \t\u3000]+", paragraph):
+            found = TITLE_RE.match(paragraph)
+            return (found.group(1) if found else re.sub(r"^#[ \t\u3000]+", "", paragraph)).strip()
+    return ""
+
+
+def episode_title(script: Optional[dict[str, Any]], raw_script: Optional[str] = None) -> str:
+    if script:
+        return str(script.get("title", ""))
+    return extract_screenplay_title(raw_script)
 
 
 def metrics(script: Optional[dict[str, Any]], board: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -1425,7 +1443,7 @@ def read_episode(episode_id: str, documents: dict[str, Optional[str]], review: O
     parsed_review = _attempt(problems, "审查意见", parse_review, review)
     return {
         "id": episode_id,
-        "title": episode_title(script),
+        "title": episode_title(script, documents.get(SCREENPLAY)),
         "script": script,
         "settings": settings,
         "board": board,
