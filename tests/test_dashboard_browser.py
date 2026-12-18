@@ -565,6 +565,66 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         expect(page.locator("#saveError")).to_have_count(0)
         self.assertIn("我的修改", path.read_text(encoding="utf-8"))
 
+    def test_round3_zenstory_logo_direct_interactions_and_defect_fixes(self) -> None:
+        # 1. ZenStory SVG logo, favicon Data URI, zero legacy stamp, and matrix pip direct jump.
+        page = self.open(1440, 900, route="#/")
+        expect(page.locator("#topbar .zs-brand svg.zs-logo-mark")).to_have_count(1)
+        expect(page.locator(".zs-mark")).to_have_count(0)
+        self.assertIn("data:image/svg+xml", page.locator('link[rel="icon"]').get_attribute("href") or "")
+        page.locator('.matrix tbody tr[data-episode="EP001"] a.pip[data-stage="board"]').click()
+        page.wait_for_function("() => location.hash === '#/EP001/board'")
+        expect(page.locator("#stagebar .tab-sep")).to_have_count(0)
+        expect(page.locator(".strip-card .legend")).to_have_count(0)
+
+        # 2. Inspector drawer exposes edit & prompt copy above the fold.
+        page.locator('.shot[data-shot="SHOT-EP001-001"]').click()
+        page.wait_for_function("() => location.hash === '#/EP001/board/SHOT-EP001-001'")
+        edit_box = page.locator("#inspector").get_by_role("link", name="在分镜.md 里编辑这一镜").bounding_box()
+        self.assertIsNotNone(edit_box)
+        self.assertLess(edit_box["y"] + edit_box["height"], 900)
+        expect(page.locator("#inspector .ins-quick").get_by_role("button", name="复制提示词")).to_be_visible()
+
+        # 3. Review cards drop the heavy left stripe.
+        self.go(page, "#/EP001/review")
+        expect(page.locator(".finding .stripe")).to_have_count(0)
+
+        # 4. Global '[' / ']' switches episodes while preserving current view; script dblclick opens editor.
+        self.go(page, "#/EP001/script")
+        page.keyboard.press("]")
+        page.wait_for_function("() => location.hash === '#/EP002/script'")
+        page.keyboard.press("[")
+        page.wait_for_function("() => location.hash === '#/EP001/script'")
+        page.locator('[data-view="script"] .page .slug').first.dblclick()
+        page.wait_for_function("() => location.hash.startsWith('#/edit?') && location.hash.includes('at=EP001-SC001')")
+        expect(page.locator("#editState")).to_have_text("已载入")
+
+        # 5. Micro-defect #1: 409 conflict card suppresses duplicate #externalUpdateBanner even across polls.
+        script_path = self.project / "剧集/EP001/剧本.md"
+        original = script_path.read_text(encoding="utf-8")
+        self.addCleanup(script_path.write_text, original, encoding="utf-8")
+        editor = page.locator("#editor")
+        editor.evaluate("node => { node.value = node.value + '\\n<!-- 本地草稿 -->\\n'; node.dispatchEvent(new Event('input')); }")
+        script_path.write_text(original + "\n<!-- 外部改动1 -->\n", encoding="utf-8")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        expect(page.locator("#externalUpdateBanner")).to_be_visible()
+        page.keyboard.press("Control+s")
+        expect(page.locator('#saveError[data-conflict="1"]')).to_be_visible()
+        expect(page.locator("#externalUpdateBanner")).to_have_count(0)
+        script_path.write_text(original + "\n<!-- 外部改动2 -->\n", encoding="utf-8")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(300)
+        expect(page.locator("#externalUpdateBanner")).to_have_count(0)
+
+        # 6. Micro-defect #2: 768px tablet topbar has no 70px gap between search & theme buttons.
+        tablet = self.open(768, 1024, route="#/")
+        search_box = tablet.locator(".search-trigger").bounding_box()
+        theme_box = tablet.locator(".theme-btn").bounding_box()
+        self.assertIsNotNone(search_box)
+        self.assertIsNotNone(theme_box)
+        gap = theme_box["x"] - (search_box["x"] + search_box["width"])
+        self.assertGreaterEqual(gap, 4)
+        self.assertLessEqual(gap, 16)
+
 
 @unittest.skipUnless(sync_playwright, "Playwright is unavailable")
 class DeliveryGroupBrowserTests(Browser, unittest.TestCase):
