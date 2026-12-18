@@ -113,10 +113,13 @@ REPLACE_ATTEMPTS = 6
 
 
 class DashboardError(Exception):
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(
+        self, status: int, message: str, *, extra: dict[str, Any] | None = None
+    ) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.extra = extra
 
 
 def _is_loopback(host: str) -> bool:
@@ -313,8 +316,17 @@ class _DescriptorDirectory:
         return result
 
     def coordinated_edit(
-        self, tool: ModuleType, relative: str, expected_version: str
+        self,
+        tool: ModuleType,
+        relative: str,
+        expected_version: str,
+        *,
+        force: bool = False,
     ) -> Any:
+        if force:
+            return tool.coordinated_project_text_edit_at(
+                self._fd, relative, expected_version, force=True
+            )
         return tool.coordinated_project_text_edit_at(
             self._fd, relative, expected_version
         )
@@ -441,8 +453,17 @@ class _PathDirectory:
         return result
 
     def coordinated_edit(
-        self, tool: ModuleType, relative: str, expected_version: str
+        self,
+        tool: ModuleType,
+        relative: str,
+        expected_version: str,
+        *,
+        force: bool = False,
     ) -> Any:
+        if force:
+            return tool.coordinated_project_text_edit(
+                self._pinned(), relative, expected_version, force=True
+            )
         return tool.coordinated_project_text_edit(
             self._pinned(), relative, expected_version
         )
@@ -819,7 +840,9 @@ class ProjectStore:
             "writable": not self._is_protected(pure),
         }
 
-    def _read_regular(self, parent: Directory, name: str) -> tuple[bytes, int]:
+    def _read_regular_with_stat(
+        self, parent: Directory, name: str
+    ) -> tuple[bytes, int, int]:
         descriptor = parent.open_regular(name, os.O_RDONLY)
         try:
             details = os.fstat(descriptor)
@@ -838,10 +861,30 @@ class ProjectStore:
                     HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                     "file exceeds preview limit",
                 )
-            return data, stat.S_IMODE(details.st_mode)
+            return data, stat.S_IMODE(details.st_mode), int(details.st_mtime_ns // 1_000_000)
         finally:
             if descriptor >= 0:
                 os.close(descriptor)
+
+    def _read_regular(self, parent: Directory, name: str) -> tuple[bytes, int]:
+        data, mode, _mtime_ms = self._read_regular_with_stat(parent, name)
+        return data, mode
+
+    def _conflict_extra(
+        self, directory: Directory, pure: PurePosixPath
+    ) -> dict[str, Any]:
+        try:
+            with _open_parent_directory(directory, pure) as (parent, name):
+                current, _mode, mtime_ms = self._read_regular_with_stat(parent, name)
+            text = current.decode("utf-8", errors="replace")
+            return {
+                "currentVersion": _version(current),
+                "mtimeMs": mtime_ms,
+                "size": len(current),
+                "lines": len(text.splitlines()) if text else 0,
+            }
+        except (DashboardError, OSError):
+            return {}
 
     def _replace_text(
         self,
@@ -850,6 +893,8 @@ class ProjectStore:
         encoded: bytes,
         mode: int,
         expected_version: str,
+        *,
+        force: bool = False,
     ) -> None:
         temporary_name = f".{name}.{uuid.uuid4().hex}.tmp"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -865,11 +910,20 @@ class ProjectStore:
                 # bit; the mode the file already carries is the right one there.
                 if hasattr(os, "fchmod"):
                     os.fchmod(handle.fileno(), mode)
-            latest, _ = self._read_regular(parent, name)
-            if _version(latest) != expected_version:
-                raise DashboardError(
-                    HTTPStatus.CONFLICT, "file changed since it was opened"
-                )
+            if not force:
+                latest, _mode, mtime_ms = self._read_regular_with_stat(parent, name)
+                if _version(latest) != expected_version:
+                    text = latest.decode("utf-8", errors="replace")
+                    raise DashboardError(
+                        HTTPStatus.CONFLICT,
+                        "file changed since it was opened",
+                        extra={
+                            "currentVersion": _version(latest),
+                            "mtimeMs": mtime_ms,
+                            "size": len(latest),
+                            "lines": len(text.splitlines()) if text else 0,
+                        },
+                    )
             try:
                 parent.replace(temporary_name, name)
             except PermissionError as exc:
@@ -893,16 +947,25 @@ class ProjectStore:
 
     @contextlib.contextmanager
     def _coordinated_edit(
-        self, directory: Directory, relative: PurePosixPath, expected_version: str
+        self,
+        directory: Directory,
+        relative: PurePosixPath,
+        expected_version: str,
+        *,
+        force: bool = False,
     ) -> Iterator[None]:
         try:
             with directory.coordinated_edit(
-                self.project_tool, relative.as_posix(), expected_version
+                self.project_tool, relative.as_posix(), expected_version, force=force
             ):
                 yield
         except Exception as exc:
             if exc.__class__.__name__ == "ProjectConflictError":
-                raise DashboardError(HTTPStatus.CONFLICT, str(exc)) from exc
+                raise DashboardError(
+                    HTTPStatus.CONFLICT,
+                    str(exc),
+                    extra=self._conflict_extra(directory, relative),
+                ) from exc
             if isinstance(exc, ValueError):
                 raise DashboardError(
                     HTTPStatus.FORBIDDEN, "project path changed during the save"
@@ -917,7 +980,13 @@ class ProjectStore:
             raise
 
     def write_text(
-        self, project_id: str, relative: str, content: Any, expected_version: Any
+        self,
+        project_id: str,
+        relative: str,
+        content: Any,
+        expected_version: Any,
+        *,
+        force: bool = False,
     ) -> dict[str, Any]:
         pure = self._safe_relative(relative)
         if pure.suffix.casefold() not in TEXT_EXTENSIONS:
@@ -928,15 +997,27 @@ class ProjectStore:
             raise DashboardError(
                 HTTPStatus.FORBIDDEN, "file is protected and read-only"
             )
-        if not isinstance(content, str) or not isinstance(expected_version, str):
+        if not isinstance(force, bool):
+            raise DashboardError(
+                HTTPStatus.BAD_REQUEST, "force must be a boolean"
+            )
+        if not isinstance(content, str):
             raise DashboardError(
                 HTTPStatus.BAD_REQUEST,
                 "content and expectedVersion are required strings",
             )
-        if re.fullmatch(r"[0-9a-f]{64}", expected_version) is None:
-            raise DashboardError(
-                HTTPStatus.BAD_REQUEST, "expectedVersion must be a SHA-256 digest"
-            )
+        if not force:
+            if not isinstance(expected_version, str):
+                raise DashboardError(
+                    HTTPStatus.BAD_REQUEST,
+                    "content and expectedVersion are required strings",
+                )
+            if re.fullmatch(r"[0-9a-f]{64}", expected_version) is None:
+                raise DashboardError(
+                    HTTPStatus.BAD_REQUEST, "expectedVersion must be a SHA-256 digest"
+                )
+        else:
+            expected_version = expected_version if isinstance(expected_version, str) else ""
         encoded = content.encode("utf-8")
         if len(encoded) > self.max_file_bytes:
             raise DashboardError(
@@ -946,27 +1027,146 @@ class ProjectStore:
         with (
             self._write_lock,
             self._pinned_project(project_id) as (directory, _root),
-            self._coordinated_edit(directory, pure, expected_version),
+            self._coordinated_edit(directory, pure, expected_version, force=force),
         ):
             # The in-process lock and the project's file lock keep the version
             # check and atomic replace together. Pinned parents stop a
             # concurrent symlink swap from redirecting the write.
             try:
                 with _open_parent_directory(directory, pure) as (parent, name):
-                    current, mode = self._read_regular(parent, name)
-                    if _version(current) != expected_version:
+                    current, mode, mtime_ms = self._read_regular_with_stat(parent, name)
+                    if not force and _version(current) != expected_version:
+                        text = current.decode("utf-8", errors="replace")
                         raise DashboardError(
                             HTTPStatus.CONFLICT,
                             "file changed since it was opened",
+                            extra={
+                                "currentVersion": _version(current),
+                                "mtimeMs": mtime_ms,
+                                "size": len(current),
+                                "lines": len(text.splitlines()) if text else 0,
+                            },
                         )
                     self._replace_text(
-                        parent, name, encoded, mode, expected_version
+                        parent, name, encoded, mode, expected_version, force=force
                     )
             except OSError as exc:
                 raise DashboardError(
                     HTTPStatus.FORBIDDEN, "text file cannot be replaced safely"
                 ) from exc
         return {"path": pure.as_posix(), "version": _version(encoded), "saved": True}
+
+    def revision(
+        self, project_id: str, file_path: str | None = None
+    ) -> dict[str, Any]:
+        """Lightweight content/stat fingerprint for silent incremental polling."""
+        with self._pinned_project(project_id) as (directory, _root):
+            nodes = 0
+            all_records: list[str] = []
+            episode_buckets: dict[str, list[str]] = {}
+            manifest_token = ""
+
+            def token_for_file(parent: Directory, entry: os.DirEntry[str], suffix: str) -> str:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    return "unreadable"
+                if suffix in TEXT_EXTENSIONS and st.st_size <= self.max_file_bytes:
+                    try:
+                        data, _ = self._read_regular(parent, entry.name)
+                        return _version(data)[:16]
+                    except (DashboardError, OSError):
+                        pass
+                return f"{st.st_size}:{st.st_mtime_ns}"
+
+            def record_episode(ep_id: str, entry_record: str) -> None:
+                episode_buckets.setdefault(ep_id, []).append(entry_record)
+
+            def scan(parent: Directory, parts: tuple[str, ...], depth: int) -> None:
+                nonlocal nodes, manifest_token
+                try:
+                    with parent.scandir() as iterator:
+                        entries = sorted(iterator, key=lambda item: item.name.casefold())
+                except OSError:
+                    return
+                for entry in entries:
+                    if _entry_is_link(entry):
+                        continue
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                    if is_dir and entry.name.casefold() in SKIPPED_DIRECTORIES:
+                        continue
+                    if parts == () and entry.name.casefold() == ".short-drama":
+                        continue
+                    if nodes >= self.max_nodes:
+                        break
+                    nodes += 1
+                    rel = "/".join((*parts, entry.name))
+                    if is_dir:
+                        all_records.append(f"d:{rel}")
+                        if (
+                            len(parts) == 1
+                            and parts[0] in EPISODE_ROOTS
+                            and views.EPISODE_ID_RE.fullmatch(entry.name)
+                        ):
+                            episode_buckets.setdefault(entry.name, [])
+                        if depth < self.max_depth:
+                            try:
+                                child = parent.child(entry.name)
+                            except OSError:
+                                continue
+                            try:
+                                scan(child, (*parts, entry.name), depth + 1)
+                            finally:
+                                child.close()
+                        continue
+                    suffix = PurePosixPath(entry.name).suffix.casefold()
+                    if suffix not in TEXT_EXTENSIONS and suffix not in MEDIA_EXTENSIONS:
+                        continue
+                    tok = token_for_file(parent, entry, suffix)
+                    rec = f"f:{rel}:{tok}"
+                    all_records.append(rec)
+                    if rel == "short-drama.json":
+                        manifest_token = tok
+                    elif len(parts) >= 2 and parts[0] in EPISODE_ROOTS and views.EPISODE_ID_RE.fullmatch(parts[1]):
+                        record_episode(parts[1], rec)
+                    elif len(parts) == 1 and parts[0] in REVIEW_ROOTS:
+                        match = re.fullmatch(r"(.+)-审查\.md", entry.name)
+                        if match and views.EPISODE_ID_RE.fullmatch(match.group(1)):
+                            record_episode(match.group(1), rec)
+
+            scan(directory, (), 0)
+            episodes_rev: dict[str, str] = {}
+            for ep_id in sorted(episode_buckets, key=lambda name: int(name[2:])):
+                joined = "\n".join(sorted(episode_buckets[ep_id])).encode("utf-8")
+                episodes_rev[ep_id] = hashlib.sha256(joined).hexdigest()[:16]
+            files_rev = hashlib.sha256("\n".join(all_records).encode("utf-8")).hexdigest()[:16]
+            project_payload = json.dumps(
+                {
+                    "manifest": manifest_token,
+                    "files": files_rev,
+                    "episodes": episodes_rev,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            project_rev = hashlib.sha256(project_payload).hexdigest()[:16]
+            result: dict[str, Any] = {
+                "projectRevision": project_rev,
+                "episodes": episodes_rev,
+                "filesRevision": files_rev,
+            }
+            if file_path:
+                file_ver: str | None = None
+                try:
+                    pure = self._safe_relative(file_path)
+                    if pure.suffix.casefold() in TEXT_EXTENSIONS:
+                        with _open_parent_directory(directory, pure) as (parent, name):
+                            data, _ = self._read_regular(parent, name)
+                            file_ver = _version(data)
+                except (DashboardError, OSError):
+                    file_ver = None
+                result["fileVersion"] = file_ver
+            return result
 
     # -------------------------------------------------------------- views
     #
@@ -1535,6 +1735,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                     HTTPStatus.OK, self.server.store.tree(self._one(query, "project"))
                 )
                 return
+            if path == "/api/revision":
+                file_path = query["path"][0] if query.get("path") and query["path"][0] else None
+                self._json(
+                    HTTPStatus.OK,
+                    self.server.store.revision(
+                        self._one(query, "project"), file_path
+                    ),
+                )
+                return
             if path == "/api/series":
                 self._json(
                     HTTPStatus.OK, self.server.store.series(self._one(query, "project"))
@@ -1662,10 +1871,14 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._one(query, "path"),
                 payload.get("content"),
                 payload.get("expectedVersion"),
+                force=payload.get("force", False),
             )
             self._json(HTTPStatus.OK, result)
         except DashboardError as exc:
-            self._json(exc.status, {"error": exc.message})
+            body = {"error": exc.message}
+            if exc.extra:
+                body.update(exc.extra)
+            self._json(exc.status, body)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
             self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON request"})
         except OSError as exc:

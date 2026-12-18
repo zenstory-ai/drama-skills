@@ -51,7 +51,17 @@ class Browser:
         cls.origin = f"http://{host}:{port}"
         cls.url = f"{cls.origin}/#{cls.server.access_token}"
         cls.playwright = sync_playwright().start()
-        cls.browser = cls.playwright.chromium.launch(headless=True)
+        try:
+            try:
+                cls.browser = cls.playwright.chromium.launch(headless=True)
+            except Exception:
+                cls.browser = cls.playwright.chromium.launch(headless=True, channel="chrome")
+        except Exception:
+            cls.playwright.stop()
+            cls.server.shutdown()
+            cls.server.server_close()
+            cls.thread.join(timeout=3)
+            raise
 
     @classmethod
     def stop(cls) -> None:
@@ -333,7 +343,7 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         expect(page.locator("#saveError")).to_have_attribute("data-conflict", "1")
         self.assertIn("别处的修改", path.read_text(encoding="utf-8"))
         page.once("dialog", lambda dialog: dialog.accept())
-        page.get_by_role("button", name="载入最新版本").click()
+        page.get_by_role("button", name="载入磁盘版本").click()
         expect(page.locator("#editState")).to_have_text("已载入")
         editor.evaluate("node => { node.value = node.value.replace('## SHOT-EP001-011 · 冷茶', '## SHOT-EP001-011 · 凉茶'); node.dispatchEvent(new Event('input')); }")
         page.get_by_role("button", name="保存").click()
@@ -364,6 +374,196 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         self.go(page, "#/")
         expect(page.locator(".ep-cards")).to_be_visible()
         expect(page.locator(".matrix-wrap")).to_be_hidden()
+
+    def test_zenstory_cuts_and_mobile_board_metrics_and_theme_toggle(self) -> None:
+        # 1440x900: scene blocking collapsed by default so first shot card enters the fold.
+        page = self.open(1440, 900, route="#/EP001/board")
+        details = page.locator("#boardBlockingDetails")
+        expect(details).to_be_visible()
+        self.assertFalse(details.evaluate("node => node.open"))
+        first_shot_top = page.locator(".shot").first.bounding_box()["y"]
+        self.assertLess(first_shot_top, 900)
+        # Prompts stage bar count matches all sub-tabs including keyframes.
+        self.go(page, "#/EP001/prompts/video")
+        stage_prompts = page.locator('#stagebar [data-stage="prompts"] .meta').inner_text()
+        self.assertEqual(stage_prompts, "48 条")
+        # Overview maps motion_comic -> 二维动态漫 and review summary includes 可以更好.
+        self.go(page, "#/")
+        expect(page.locator(".profile")).to_contain_text("二维动态漫")
+        self.assertNotIn("motion_comic", page.locator("#view").inner_text())
+        self.go(page, "#/EP001")
+        expect(page.locator(".pipeline")).to_contain_text("可以更好 1")
+        # Review page subtitle no longer contradicts 编辑原文.
+        self.go(page, "#/EP001/review")
+        self.assertNotIn("只读；修改请交给助手", page.locator(".head .sub").inner_text())
+        # 390x844 mobile: theme button visible & working; board metrics are 2x2 with .rule visible.
+        mobile = self.open(390, 844, route="#/EP001/board")
+        theme_btn = mobile.locator(".theme-btn")
+        expect(theme_btn).to_be_visible()
+        theme_btn.click()
+        self.assertIn(mobile.evaluate("() => document.documentElement.dataset.theme"), ("light", "dark"))
+        rules = mobile.locator("#boardMetrics .gauge .rule")
+        expect(rules).to_have_count(4)
+        expect(rules.first).to_be_visible()
+        cols = mobile.locator("#boardMetrics .gauge").evaluate_all(
+            "nodes => nodes.map((n) => Math.round(n.getBoundingClientRect().x))"
+        )
+        # 2x2 grid: row 1 has 2 distinct x positions, row 2 aligns with row 1.
+        self.assertEqual(cols[0], cols[2])
+        self.assertEqual(cols[1], cols[3])
+        self.assertNotEqual(cols[0], cols[1])
+
+    def test_missing_start_frame_is_distinguished_from_text_to_video(self) -> None:
+        board_path = self.project / "剧集/EP001/分镜.md"
+        original = board_path.read_text(encoding="utf-8")
+        self.addCleanup(board_path.write_text, original, encoding="utf-8")
+        patched = original.replace(
+            "## SHOT-EP001-004 · 没有针眼的手\n",
+            "## SHOT-EP001-004 · 没有针眼的手\n- 输入参考图：REF-START-004（顺序：1）· 剧集/EP001/制作成果/images/missing-frame.png《起始帧》（用途：起始帧；控制：构图、人物位置；不得控制：镜头运动）\n",
+            1,
+        )
+        # Remove any existing 输入参考图 inside SHOT-EP001-004 section after our inserted line.
+        patched = re.sub(
+            r"(## SHOT-EP001-004 · 没有针眼的手\n- 输入参考图：REF-START-004[^\n]*\n[\s\S]*?)\n- 输入参考图：[^\n]+",
+            r"\1",
+            patched,
+            count=1,
+        )
+        board_path.write_text(patched, encoding="utf-8")
+        page = self.open(route="#/EP001/board")
+        card = page.locator('#c-SHOT-EP001-004')
+        expect(card.locator(".thumb.thumb-missing")).to_have_count(1)
+        expect(card.locator(".missing-badge")).to_contain_text("缺图")
+        card.click()
+        drawer = page.locator("#inspector")
+        expect(drawer.locator(".ins-media-note.missing")).to_contain_text("起始帧文件缺失")
+        expect(drawer.locator(".refstate.missing")).to_contain_text("起始帧文件缺失")
+        expect(drawer.locator(".refstate.missing")).to_contain_text("missing-frame.png")
+        # Contrast with an unbound text-to-video shot.
+        self.go(page, "#/EP001/board/SHOT-EP001-005")
+        expect(drawer.locator(".ins-media-note")).to_contain_text("文生视频")
+
+    def test_hot_reload_zero_change_silent_in_place_and_drawer_focus_preservation(self) -> None:
+        board_path = self.project / "剧集/EP001/分镜.md"
+        script_path = self.project / "剧集/EP001/剧本.md"
+        ep2_script = self.project / "剧集/EP002/剧本.md"
+        orig_board = board_path.read_text(encoding="utf-8")
+        orig_script = script_path.read_text(encoding="utf-8")
+        orig_ep2 = ep2_script.read_text(encoding="utf-8")
+        self.addCleanup(board_path.write_text, orig_board, encoding="utf-8")
+        self.addCleanup(script_path.write_text, orig_script, encoding="utf-8")
+        self.addCleanup(ep2_script.write_text, orig_ep2, encoding="utf-8")
+
+        # T8: zero-change return -> 0 DOM mutations and scrollY preserved.
+        page = self.open(1440, 900, route="#/EP001/board")
+        page.evaluate("() => window.scrollTo(0, 720)")
+        page.evaluate(
+            """() => {
+              window.__muts = 0;
+              window.__loadingSeen = false;
+              const obs = new MutationObserver((records) => {
+                window.__muts += records.length;
+                if (document.querySelector('#view .loading')) window.__loadingSeen = true;
+              });
+              obs.observe(document.querySelector('#view'), { childList: true, subtree: true });
+              window.__obs = obs;
+            }"""
+        )
+        page.evaluate(
+            """() => {
+              Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+              document.dispatchEvent(new Event('visibilitychange'));
+            }"""
+        )
+        page.wait_for_timeout(400)
+        self.assertEqual(page.evaluate("() => window.__muts"), 0)
+        self.assertGreater(page.evaluate("() => window.scrollY"), 600)
+
+        # Unrelated episode edit -> 0 DOM mutations on EP001 board.
+        ep2_script.write_text(orig_ep2 + "\n<!-- unrelated -->\n", encoding="utf-8")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(400)
+        self.assertEqual(page.evaluate("() => window.__muts"), 0)
+        self.assertFalse(page.evaluate("() => window.__loadingSeen"))
+
+        # T4: drawer open + scrolled -> same-shot edit updates text, keeps scrollY and ins-body scrollTop, 0 loading flash.
+        self.go(page, "#/EP001/board/SHOT-EP001-005")
+        page.evaluate(
+            """() => {
+              window.__loadingSeen = false;
+              const body = document.querySelector('#inspector .ins-body');
+              body.scrollTop = 180;
+            }"""
+        )
+        before_ins_scroll = page.evaluate("() => document.querySelector('#inspector .ins-body').scrollTop")
+        board_path.write_text(
+            orig_board.replace("## SHOT-EP001-005 · ", "## SHOT-EP001-005 · 热更新后-", 1),
+            encoding="utf-8",
+        )
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        expect(page.locator("#inspector .ins-head .t")).to_contain_text("热更新后-")
+        self.assertFalse(page.evaluate("() => window.__loadingSeen"))
+        after_ins_scroll = page.evaluate("() => document.querySelector('#inspector .ins-body').scrollTop")
+        self.assertAlmostEqual(after_ins_scroll, before_ins_scroll, delta=4)
+
+        # T7: script view preserves scrollY and focused scene-link across external write.
+        self.go(page, "#/EP001/script")
+        page.evaluate(
+            """() => {
+              window.scrollTo(0, 420);
+              document.querySelector('a.scene-link').focus({ preventScroll: true });
+            }"""
+        )
+        script_path.write_text(orig_script + "\n江晨：热更新测试台词。\n", encoding="utf-8")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        expect(page.locator(".page")).to_contain_text("热更新测试台词")
+        self.assertGreater(page.evaluate("() => window.scrollY"), 350)
+        self.assertEqual(
+            page.evaluate("() => document.activeElement?.className || ''"),
+            "scene-link",
+        )
+
+    def test_editor_409_force_save_and_clean_focused_external_banner(self) -> None:
+        path = self.project / "剧集/EP001/剧本.md"
+        original = path.read_text(encoding="utf-8")
+        self.addCleanup(path.write_text, original, encoding="utf-8")
+
+        page = self.open(route=f"#/edit?path={quote('剧集/EP001/剧本.md')}")
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.origin)
+        expect(page.locator("#editState")).to_have_text("已载入")
+        editor = page.locator("#editor")
+        editor.focus()
+
+        # Clean-focused external write -> amber banner without stealing focus or clobbering text.
+        path.write_text(original + "\n<!-- 外部新版 -->\n", encoding="utf-8")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        expect(page.locator("#externalUpdateBanner")).to_be_visible()
+        self.assertEqual(page.evaluate("() => document.activeElement?.id"), "editor")
+        page.get_by_role("button", name="载入新版").click()
+        expect(page.locator("#externalUpdateBanner")).to_have_count(0)
+        self.assertIn("外部新版", editor.input_value())
+
+        # Trigger 409 conflict and resolve via force-save.
+        editor.evaluate(
+            "node => { node.value = node.value + '\\n<!-- 我的修改 -->\\n'; node.dispatchEvent(new Event('input')); }"
+        )
+        path.write_text(original + "\n<!-- 第二次外部修改 -->\n", encoding="utf-8")
+        page.keyboard.press("Control+s")
+        conflict = page.locator("#saveError")
+        expect(conflict).to_have_attribute("data-conflict", "1")
+        expect(conflict.get_by_role("button", name="复制我的修改")).to_be_visible()
+        expect(conflict.get_by_role("button", name="载入磁盘版本")).to_be_visible()
+        expect(conflict.get_by_role("button", name="以我的修改覆盖保存")).to_be_visible()
+        self.assertNotEqual(
+            page.evaluate("() => document.activeElement?.dataset?.act || ''"),
+            "force-save",
+        )
+        conflict.get_by_role("button", name="复制我的修改").click()
+        self.assertIn("我的修改", page.evaluate("() => navigator.clipboard.readText()"))
+        conflict.get_by_role("button", name="以我的修改覆盖保存").click()
+        expect(page.locator("#editState")).to_contain_text("已保存")
+        expect(page.locator("#saveError")).to_have_count(0)
+        self.assertIn("我的修改", path.read_text(encoding="utf-8"))
 
 
 @unittest.skipUnless(sync_playwright, "Playwright is unavailable")
@@ -475,7 +675,7 @@ class MusicPromptsBrowserTests(Browser, unittest.TestCase):
         page.keyboard.press("Control+k")
         expect(page.locator("#palette")).to_be_visible()
         page.fill("#palq", "轻拨大提琴")
-        hit = page.locator(".pal-item", has_text="MUSIC-EP001-01").first
+        hit = page.locator(".pal-item", has_text="配乐 01").first
         expect(hit).to_be_visible()
         hit.click()
         page.wait_for_function("() => location.hash === '#/EP001/prompts/video?id=MUSIC-EP001-01'")

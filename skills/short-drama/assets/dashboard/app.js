@@ -105,6 +105,48 @@ const SCALE_RUNG = { "远景": 1, "全景": 1, "中景": 2, "中近景": 3, "近
 
 const SEVERITY_LABEL = { must: "必须改", should: "建议改", could: "可以更好" };
 
+const RHYTHM_FORM_LABELS = {
+  motion_comic: "二维动态漫",
+  anime_2d: "国漫二次元",
+  live_action: "实拍",
+  stylized_3d: "风格化三维",
+  ink_wash: "水墨笔触",
+  chibi: "Q版表达",
+};
+
+function formatRhythmForm(form) {
+  const raw = String(form ?? "").trim();
+  if (!raw) return "";
+  return RHYTHM_FORM_LABELS[raw.toLowerCase()] || raw;
+}
+
+function isEpisodeEmpty(row) {
+  if (!row) return true;
+  if (row.legacy) return false;
+  const has = row.has || {};
+  return !DOCUMENT_STAGES.some((stage) => has[stage.key]) && !has.cut && !has.film && !has.review;
+}
+
+function episodeDisplayTitle(row) {
+  if (!row) return "未开始";
+  if (row.title) return row.title;
+  if (row.legacy) return "旧版格式";
+  return isEpisodeEmpty(row) ? "未开始" : "未命名";
+}
+
+function abbreviateSearchWhere(hit) {
+  const raw = String(hit?.w ?? "").trim();
+  if (!raw) return "";
+  let m;
+  if ((m = /^MOTION-(?:EP\d+-)?(\d+)$/i.exec(raw))) return `M${m[1]}`;
+  if ((m = /^SHOT-(?:EP\d+-)?(\d+)$/i.exec(raw))) return `镜 ${m[1]}`;
+  if ((m = /^IMG-(?:EP\d+-)?(\d+)$/i.exec(raw))) return `图 ${m[1]}`;
+  if ((m = /^MUSIC-(?:EP\d+-)?(\d+)$/i.exec(raw))) return `配乐 ${m[1]}`;
+  if ((m = /^GROUP-(?:EP\d+-)?(\d+)$/i.exec(raw))) return `组 ${m[1]}`;
+  if (hit?.g === "镜头" && (m = /^(\d+)\b/.exec(raw))) return `镜 ${m[1]}`;
+  return raw;
+}
+
 const COPYABLE_PROMPT_HEADINGS = new Set(["可复制提示词", "首帧提示词", "尾帧提示词"]);
 const IMAGE_SUFFIXES = new Set(["png", "jpg", "jpeg", "webp", "gif"]);
 const VIDEO_SUFFIXES = new Set(["mp4", "webm", "mov"]);
@@ -493,7 +535,7 @@ function rhythmChecks(metrics, profile, target) {
 function rhythmProfileRows(profile) {
   if (!profile) return [];
   const rows = [];
-  if (profile.form != null && profile.form !== "") rows.push(["制作形态", String(profile.form)]);
+  if (profile.form != null && profile.form !== "") rows.push(["制作形态", formatRhythmForm(profile.form)]);
   if (profile.first_hook_seconds != null) rows.push(["第一个钩子最迟", `${num(profile.first_hook_seconds)} 秒`]);
   if (profile.target_avg_shot_seconds != null) rows.push(["目标平均镜长", `${num(profile.target_avg_shot_seconds)} 秒`]);
   if (profile.close_shot_share_min != null) rows.push(["近景类镜头不少于", pct(profile.close_shot_share_min)]);
@@ -842,6 +884,11 @@ const S = {
   tree: null,
   status: null,
   episodes: new Map(),
+  revision: null,
+  pollTimer: null,
+  refreshInFlight: false,
+  syncHintTimer: null,
+  blockingOpen: false,
   theme: local.get("theme", "auto"),
   layout: local.get("layout", "cards"),
   reviewFilter: "all",
@@ -862,6 +909,7 @@ async function api(path, options) {
   if (!response.ok) {
     const error = new Error((data && data.error) || `HTTP ${response.status}`);
     error.status = response.status;
+    error.data = data;
     throw error;
   }
   return data;
@@ -907,6 +955,7 @@ async function loadProject(id) {
   S.tree = tree;
   S.files = flatten(tree.tree);
   S.episodes = new Map();
+  S.revision = null;
   S.status = null;
   S.copied = new Set(local.get(`copied.${id}`, []));
   local.set("project", id);
@@ -947,6 +996,35 @@ async function refreshProject() {
   return true;
 }
 
+async function fetchRevision(filePath = null) {
+  if (!S.project) return null;
+  const params = { project: S.project };
+  if (filePath) params.path = filePath;
+  return api(`/api/revision?${query(params)}`);
+}
+
+async function seedRevision() {
+  const projectId = S.project;
+  if (!projectId) return;
+  try {
+    const route = parseRoute(location.hash);
+    const rev = await fetchRevision(route.page === "edit" && S.edit?.path ? S.edit.path : null);
+    if (S.project === projectId && rev) S.revision = rev;
+  } catch (_error) { /* ignore transient revision errors */ }
+}
+
+function showSyncHint(label = "已同步") {
+  const hint = $("#syncHint");
+  if (!hint) return;
+  hint.textContent = label;
+  hint.classList.add("show");
+  clearTimeout(S.syncHintTimer);
+  S.syncHintTimer = setTimeout(() => {
+    const node = $("#syncHint");
+    if (node) node.classList.remove("show");
+  }, 1500);
+}
+
 /* ================================================================ chrome */
 
 const rowById = (id) => S.series?.episodes.find((row) => row.id === id) || null;
@@ -974,12 +1052,13 @@ function renderTop(route) {
     <nav class="crumbs" aria-label="位置">
       ${S.projects.length > 1 ? `<span class="crumb proj">${project}</span>` : `<a class="crumb proj" href="#/">${project}${row ? "" : '<span class="s">全剧</span>'}</a>`}
       ${row ? `<span class="crumb-sep hide-s">/</span>
-        <button class="crumb" id="epMenuBtn" type="button" aria-haspopup="true"><span class="t mono">${esc(row.id)}</span><span class="s">${esc(row.title || "未命名")}</span>${icon("down")}</button>
+        <button class="crumb" id="epMenuBtn" type="button" aria-haspopup="true"><span class="t mono">${esc(row.id)}</span><span class="s">${esc(episodeDisplayTitle(row))}</span>${icon("down")}</button>
         <button class="step-btn" type="button" data-go="#/${esc(rows[index - 1]?.id || "")}/${esc(viewKey)}" ${index > 0 ? "" : "disabled"} aria-label="上一集">${icon("left")}</button>
         <button class="step-btn" type="button" data-go="#/${esc(rows[index + 1]?.id || "")}/${esc(viewKey)}" ${index >= 0 && index < rows.length - 1 ? "" : "disabled"} aria-label="下一集">${icon("right")}</button>` : ""}
     </nav>
     <span class="spacer"></span>
     <button class="search-trigger" type="button" data-act="search" aria-label="搜索">${icon("search")}<span>搜索台词、镜头、设定…</span><kbd>⌘K</kbd></button>
+    <span class="sync-hint" id="syncHint" role="status" aria-live="polite">已同步</span>
     <button class="icon-btn theme-btn" type="button" data-act="theme" aria-label="${isDark() ? "切换到浅色" : "切换到深色"}">${icon(isDark() ? "sun" : "moon")}</button>`;
   const bar = $("#stagebar");
   bar.hidden = !(route.page === "episode" && row) || Boolean(row?.legacy);
@@ -1005,13 +1084,18 @@ function stageState(row, key) {
 
 function stageMeta(row, E) {
   const findings = row.review.must + row.review.should + row.review.could;
-  const prompts = E ? (E.imagePrompts?.length || 0) + (E.videoPrompts?.length || 0) + (E.musicPrompts?.length || 0) : null;
+  const prompts = E
+    ? videoCopyUnits(row, E).length
+      + keyframeCopyUnits(E.board?.shots).length
+      + (E.imagePrompts?.length || 0)
+      + (E.musicPrompts?.length || 0)
+    : null;
   return {
     "": "",
     script: row.has.script ? (E?.script ? `${E.script.scenes.length} 场` : "已写") : "未写",
     settings: row.has.settings ? (E?.settings ? `${E.settings.items.length} 项` : "已写") : "未写",
     board: row.has.board ? `${row.shots || "—"} 镜` : "未写",
-    prompts: row.has.imgp || row.has.vidp ? (prompts != null ? `${prompts} 条` : "已写") : "未写",
+    prompts: (row.has.imgp || row.has.vidp || (prompts != null && prompts > 0)) ? (prompts != null ? `${prompts} 条` : "已写") : "未写",
     film: row.has.film ? fmt(row.cutSeconds || row.seconds) : row.has.cut ? "未渲染" : "未剪",
     review: row.has.review ? (findings ? `${findings} 条` : "已审") : "无",
   };
@@ -1023,7 +1107,7 @@ function episodeMenu(anchor) {
   const menu = document.createElement("div");
   menu.className = "menu";
   menu.id = "epMenu";
-  menu.innerHTML = (S.series?.episodes || []).map((row) => `<a href="#/${esc(row.id)}/${esc(route.view)}" ${row.id === route.ep ? 'aria-current="true"' : ""}><span class="menu-id">${esc(row.id)}</span><span class="menu-t">${esc(row.title || "未开始")}</span>${pips(row)}</a>`).join("");
+  menu.innerHTML = (S.series?.episodes || []).map((row) => `<a href="#/${esc(row.id)}/${esc(route.view)}" ${row.id === route.ep ? 'aria-current="true"' : ""}><span class="menu-id">${esc(row.id)}</span><span class="menu-t">${esc(episodeDisplayTitle(row))}</span>${pips(row)}</a>`).join("");
   const box = anchor.getBoundingClientRect();
   menu.dataset.css = `left:${Math.max(8, Math.min(box.left, innerWidth - 300))}px;top:${box.bottom + 6}px`;
   document.body.append(menu);
@@ -1122,10 +1206,19 @@ function context(E) {
 const findingsFor = (C, id) => C.findings.filter((finding) => finding.targets.includes(id));
 const placeOf = (C, sceneId) => C.scenes.find((scene) => scene.id === sceneId)?.place || "";
 
-function thumb(C, shot, withSeconds = true) {
+function startFrameState(C, shot) {
   const frame = C.frame(shot);
+  const slot = (shot.refs || []).find((item) => item.kind === "REF" && item.use === "起始帧") || null;
+  if (frame) return { state: "bound_ok", frame, slot, missingPath: "" };
+  if (slot) return { state: "bound_missing", frame: null, slot, missingPath: slot.path || "" };
+  return { state: "unbound", frame: null, slot: null, missingPath: "" };
+}
+
+function thumb(C, shot, withSeconds = true) {
+  const sf = startFrameState(C, shot);
   const clip = C.clipByShot[shot.id];
-  return `<div class="thumb">${frame ? `<img src="${esc(mediaUrl(frame))}" alt="${esc(shot.title)} 起始帧" loading="lazy">` : placeholderSVG(shot)}${clip ? `<span class="clip" title="已有素材">${fillIcon("play")}</span>` : ""}${withSeconds ? `<span class="sec">${esc(num(shot.sec))}s</span>` : ""}</div>`;
+  const missing = sf.state === "bound_missing";
+  return `<div class="thumb${missing ? " thumb-missing" : ""}">${sf.frame ? `<img src="${esc(mediaUrl(sf.frame))}" alt="${esc(shot.title)} 起始帧" loading="lazy">` : placeholderSVG(shot)}${missing ? `<span class="missing-badge" title="${esc(`起始帧文件缺失：${sf.missingPath}`)}">${icon("alert")}缺图</span>` : ""}${clip ? `<span class="clip" title="已有素材">${fillIcon("play")}</span>` : ""}${withSeconds ? `<span class="sec">${esc(num(shot.sec))}s</span>` : ""}</div>`;
 }
 
 /* ================================================================ overview */
@@ -1170,7 +1263,7 @@ function viewOverview() {
         <div class="card kpi"><div class="k">${whole ? "已剪时长 / 全剧目标" : "已剪时长"}</div><div class="v">${fmt(cut)}${whole ? `<small>/ ${fmt(whole)}</small>` : ""}</div><div class="bar"><i data-css="width:${whole ? Math.min(100, (cut / whole) * 100) : 0}%"></i></div></div>
       </div>
     </div>
-    <div class="card next" id="nextSteps">
+    <div class="card next${todos.some((item) => item.next.kind === "fix") ? " has-must" : ""}" id="nextSteps">
       <div class="eyebrow">下一步</div>
       ${todos.length ? todos.map((item, i) => `<div class="todo" data-ep="${esc(item.row.id)}"><span class="num ${i ? "soft" : ""}">${i + 1}</span><div><div class="t"><span class="mono">${esc(item.row.id)}</span> · ${esc(item.next.text)}</div><div class="d">${esc(todoDetail(item.row, item.next))}</div></div>
         <div class="acts">${askButton(item.next.ask, i === 0)}<a class="btn sm ghost" href="${esc(item.next.href)}">打开</a></div></div>`).join("") : `<div class="todo"><span class="num">✓</span><div><div class="t">${rows.length ? "每一集都走完了" : "还没有分集"}</div><div class="d">${rows.length ? "可以在对话里请助手导出。" : "在对话里请助手建立第一集。"}</div></div></div>`}
@@ -1179,7 +1272,7 @@ function viewOverview() {
   </section>
 
   <div class="section-t"><h3>分集进度</h3><span class="n">${rows.length} 集 · 点一行进入该集</span></div>
-  ${rows.length ? `<div class="card matrix-wrap"><table class="matrix">
+  ${rows.length ? `<div class="scroll-fade matrix-shell"><div class="card matrix-wrap" data-scroll-fade><table class="matrix">
     <thead>
       <tr><th colspan="2"></th><th class="group" colspan="5">五份创作文档</th><th class="group" colspan="2">后期</th><th colspan="3"></th></tr>
       <tr><th>集</th><th>集名</th>${STAGES.map((stage) => `<th class="c">${stage.label}</th>`).join("")}<th>时长 / 目标</th><th>下一步</th></tr>
@@ -1187,15 +1280,15 @@ function viewOverview() {
     <tbody>${rows.map((row) => {
       const next = nextFor(row);
       const dur = row.cutSeconds || row.seconds;
-      const dim = !DOCUMENT_STAGES.some((stage) => row.has[stage.key]) && !row.legacy;
-      return `<tr data-go="#/${esc(row.id)}" data-episode="${esc(row.id)}" class="${dim ? "dim" : ""}"><td class="ep"><a href="#/${esc(row.id)}">${esc(row.id)}</a></td><td class="ttl">${esc(row.title || (row.legacy ? "旧版格式" : "未开始"))}</td>
+      const dim = isEpisodeEmpty(row);
+      return `<tr data-go="#/${esc(row.id)}" data-episode="${esc(row.id)}" class="${dim ? "dim" : ""}"><td class="ep"><a href="#/${esc(row.id)}">${esc(row.id)}</a></td><td class="ttl">${esc(episodeDisplayTitle(row))}</td>
       ${STAGES.map((stage) => { const warn = stage.key === "review" && reviewNeedsAttention(row); const on = row.has[stage.key]; const warnNote = row.review.must ? "：有必须改的意见" : `：${row.reviewLabel || "审查未通过"}`;
         return `<td><div class="cell"><span class="pip ${warn ? "warn" : on ? "on" : ""}" title="${stage.label}${warn ? esc(warnNote) : on ? "：已有" : "：还没有"}" data-stage="${stage.key}" data-on="${on ? 1 : 0}">${warn ? icon("alert") : on ? icon("check") : ""}<span class="sr-only">${stage.label}${warn ? esc(warnNote) : on ? "：已有" : "：还没有"}</span></span></div></td>`; }).join("")}
       <td>${dur ? `<div class="dur"><span class="mono">${fmt(dur)}</span>${perEpisode ? `<span class="bar"><i data-css="width:${Math.min(100, (dur / (perEpisode * 1.25)) * 100)}%"></i><span class="tgt" data-css="left:80%"></span></span>` : ""}</div>` : '<span class="muted">—</span>'}</td>
       <td class="nextcell">${dim ? '<span class="muted">未开始</span>' : next.kind === "fix" ? `<b>${esc(next.text)}</b>` : esc(next.text)}</td></tr>`; }).join("")}</tbody>
-  </table></div>
+  </table></div></div>
   <div class="ep-cards">${rows.map((row) => { const next = nextFor(row); const dur = row.cutSeconds || row.seconds;
-    return `<a class="card ep-card" href="#/${esc(row.id)}" data-episode="${esc(row.id)}"><div class="r1"><span class="ep">${esc(row.id)}</span><span class="ttl">${esc(row.title || "未开始")}</span>${row.review.must ? `<span class="revdot">${icon("alert")}${row.review.must} 必须改</span>` : reviewNeedsAttention(row) ? `<span class="revdot">${icon("alert")}${esc(row.reviewLabel || "待复核")}</span>` : ""}</div>
+    return `<a class="card ep-card" href="#/${esc(row.id)}" data-episode="${esc(row.id)}"><div class="r1"><span class="ep">${esc(row.id)}</span><span class="ttl">${esc(episodeDisplayTitle(row))}</span>${row.review.must ? `<span class="revdot">${icon("alert")}${row.review.must} 必须改</span>` : reviewNeedsAttention(row) ? `<span class="revdot">${icon("alert")}${esc(row.reviewLabel || "待复核")}</span>` : ""}</div>
     <div class="segs" aria-hidden="true">${STAGES.map((stage) => `<i class="${stage.key === "review" ? (!row.has.review ? "" : reviewPassed(row) ? "on" : "warn") : row.has[stage.key] ? "on" : ""}"></i>`).join("")}</div>
     <div class="r3"><span>${STAGES.filter((stage) => row.has[stage.key]).length}/8 · ${dur ? fmt(dur) : "—"}</span><span>${esc(next.kind === "done" ? "可以导出" : next.text)}</span></div></a>`; }).join("")}</div>` : `<div class="empty"><h3>还没有分集</h3><p>分集建立在「剧集/EP001」这样的文件夹里。</p></div>`}
 
@@ -1232,13 +1325,14 @@ function viewEpisode(row, E) {
   const counts = { must: 0, should: 0, could: 0 };
   C.findings.forEach((finding) => counts[finding.sev]++);
   const spoken = C.scenes.flatMap((scene) => scene.blocks).filter((block) => block.k === "line").length;
+  const kfCount = keyframeCopyUnits(C.shots).length;
   const facts = {
     script: E.script ? `${C.scenes.length} 场 · ${spoken} 句台词${E.metrics.vo != null ? ` · 旁白 ${pct(E.metrics.vo)}` : ""}` : "按原文阅读",
     settings: E.settings ? `${E.settings.items.length} 项${E.settings.era.period ? ` · 时代：${E.settings.era.period}` : ""}` : "按原文阅读",
     board: E.board ? `${C.shots.length} 镜 · ${num(C.total)} 秒${E.metrics.avg != null ? ` · 平均 ${num(E.metrics.avg)} 秒` : ""}` : "按原文阅读",
-    prompts: `图片 ${E.imagePrompts?.length ?? "—"} 条 · 视频 ${E.videoPrompts?.length ?? "—"} 条${E.musicPrompts?.length ? ` · 配乐 ${E.musicPrompts.length} 条` : ""}`,
+    prompts: `图片 ${E.imagePrompts?.length ?? "—"} 条${kfCount ? ` · 关键帧 ${kfCount} 条` : ""} · 视频 ${E.videoPrompts ? videoCopyUnits(row, E).length : "—"} 条${E.musicPrompts?.length ? ` · 配乐 ${E.musicPrompts.length} 条` : ""}`,
     film: E.cutlist ? `${C.cuts.length} 段 · ${fmt(C.cutTotal)}${E.media.film ? " · 已渲染成片" : " · 未渲染"}` : E.media.film ? "已有成片" : "按原文阅读",
-    review: E.review ? `${E.review.verdict || "已写"} · 必须改 ${counts.must} · 建议改 ${counts.should}` : "按原文阅读",
+    review: E.review ? `${E.review.verdict || "已写"} · 必须改 ${counts.must} · 建议改 ${counts.should} · 可以更好 ${counts.could}` : "按原文阅读",
   };
   const docRows = [
     ["script", "剧本", row.has.script, "剧本.md"],
@@ -1261,7 +1355,7 @@ function viewEpisode(row, E) {
     <div>
       <div class="head"><div><div class="eyebrow">${esc(row.id)}</div><h2 class="serif">${esc(row.title || "未命名")}</h2><div class="sub">${[C.scenes.length ? `${C.scenes.length} 场` : "", C.shots.length ? `${C.shots.length} 镜` : "", C.shots.length ? `${num(C.total)} 秒${C.target != null ? `（目标 ${C.target} 秒）` : ""}` : ""].filter(Boolean).join(" · ") || "还没有正文"}</div></div></div>
       ${problemNotices(E)}
-      ${next.kind !== "done" ? `<div class="card next"><div class="todo"><span class="num">!</span><div><div class="t">${esc(next.text)}</div><div class="d">${esc(todoDetail(row, next))}</div></div>
+      ${next.kind !== "done" ? `<div class="card next${next.kind === "fix" ? " has-must" : ""}"><div class="todo"><span class="num">!</span><div><div class="t">${esc(next.text)}</div><div class="d">${esc(todoDetail(row, next))}</div></div>
         <div class="acts">${askButton(next.ask)}${next.href !== `#/${row.id}` ? `<a class="btn sm" href="${esc(next.href)}">去看</a>` : ""}</div></div></div>` : ""}
       ${checks.length ? `<div class="section-t"><h3>对照节奏目标</h3><span class="n">仅核对数值，供创作参考</span></div><div class="gauges">${checks.map((check) => gauge(check, C)).join("")}</div>` : ""}
       <div class="section-t"><h3>本集文档</h3></div>
@@ -1393,7 +1487,15 @@ function blockingRows(block) {
 
 function blockingHTML(blocks) {
   if (!blocks.length) return "";
-  return `<div class="blocking" id="boardBlocking">${blocks.map((block) => `<section class="card blocking-card" data-scene="${esc(block.scene)}"><h3>场景站位 · ${esc(sceneShort(block.scene))}${block.place ? ` ${esc(block.place)}` : ""}</h3>${blockingRows(block)}</section>`).join("")}</div>`;
+  const summaryItems = blocks.map((block) => `${sceneShort(block.scene)}${block.place ? ` ${block.place}` : ""}`).join(" / ");
+  return `<details class="blocking-disclosure card" id="boardBlockingDetails"${S.blockingOpen ? " open" : ""}>
+    <summary class="blocking-summary">
+      <span class="blocking-title">场景站位</span>
+      <span class="blocking-meta">${blocks.length} 场 · ${esc(summaryItems)}</span>
+      <span class="blocking-chevron" aria-hidden="true">${icon("right")}</span>
+    </summary>
+    <div class="blocking" id="boardBlocking">${blocks.map((block) => `<section class="card blocking-card" data-scene="${esc(block.scene)}"><h3>场景站位 · ${esc(sceneShort(block.scene))}${block.place ? ` ${esc(block.place)}` : ""}</h3>${blockingRows(block)}</section>`).join("")}</div>
+  </details>`;
 }
 
 function viewBoard(row, E, arg, q) {
@@ -1419,7 +1521,12 @@ function viewBoard(row, E, arg, q) {
         <div class="sndrow">${soundFlags(C, shot)}</div></div>
       ${found.length ? `<span class="rev"><span class="revdot ${found[0].sev === "must" ? "" : found[0].sev}">${icon("alert")}${found.length}</span></span>` : ""}
     </article>`; }).join("");
-  const rows = list.map((shot) => `<tr data-shot="${esc(shot.id)}" class="${arg === shot.id ? "sel" : ""}"><td><div class="mini">${C.frame(shot) ? `<img src="${esc(mediaUrl(C.frame(shot)))}" alt="">` : placeholderSVG(shot)}</div></td><td class="mono">${esc(shot.n)}</td><td><b>${esc(shot.title)}</b></td><td class="mono">${esc(num(shot.sec))}s</td><td>${esc(shot.scale || "—")}</td><td class="hide-m">${esc(shot.moveKind)}</td><td class="hide-m"><div class="clamp2">${esc(shot.start)} → ${esc(shot.end)}</div></td><td class="hide-m">${soundFlags(C, shot)}</td></tr>`).join("");
+  const rows = list.map((shot) => {
+    const sf = startFrameState(C, shot);
+    const missing = sf.state === "bound_missing";
+    const flags = soundFlags(C, shot);
+    return `<tr data-shot="${esc(shot.id)}" class="${arg === shot.id ? "sel" : ""}"><td><div class="mini${missing ? " thumb-missing" : ""}"${missing ? ` title="${esc(`起始帧文件缺失：${sf.missingPath}`)}"` : ""}>${sf.frame ? `<img src="${esc(mediaUrl(sf.frame))}" alt="">` : placeholderSVG(shot)}</div></td><td class="mono">${esc(shot.n)}</td><td><b>${esc(shot.title)}</b></td><td class="mono col-sec">${esc(num(shot.sec))}s</td><td class="col-scale">${esc(shot.scale || "—")}</td><td class="hide-m col-move">${esc(shot.moveKind)}</td><td class="hide-m"><div class="clamp2">${esc(shot.start)} → ${esc(shot.end)}</div></td><td class="hide-m col-sound">${flags ? `<div class="snd-flags">${flags}</div>` : ""}</td></tr>`;
+  }).join("");
   return `<div class="wrap" data-view="board">
   <div class="head"><div><h2>分镜</h2><div class="sub">${C.shots.length} 镜 · ${num(C.total)} 秒${C.scenes.length ? ` · ${C.scenes.length} 场` : ""}</div></div>
     <div class="actions"><div class="seg" role="group" aria-label="布局"><button type="button" data-layout="cards" aria-pressed="${S.layout === "cards"}">${icon("grid")} 卡片</button><button type="button" data-layout="list" aria-pressed="${S.layout === "list"}">${icon("list")} 列表</button></div>
@@ -1436,7 +1543,7 @@ function viewBoard(row, E, arg, q) {
   <section class="card strip-card"><div class="strip-head"><h3>节奏条</h3><span class="muted small">宽度 = 时长，颜色 = 景别；点一格看这一镜</span></div>${stripHTML(C, row, arg, sceneFilter || entityFilter ? keep : null)}</section>
   <div class="board-tools"><div class="pills">${[null, ...C.scenes.map((scene) => scene.id)].map((id) => `<a class="pill ${sceneFilter === id && !entityFilter ? "on" : ""}" href="#/${esc(row.id)}/board${id ? `?scene=${esc(id)}` : ""}">${id ? `${esc(sceneShort(id))} ${esc(placeOf(C, id))}` : "全部"}</a>`).join("")}</div>
     ${note ? `<span class="filter-note">筛选：${esc(note)} · ${list.length} 镜 <a class="pill" href="#/${esc(row.id)}/board">${icon("close")}清除</a></span>` : ""}</div>
-  ${list.length ? (S.layout === "cards" ? `<div class="shots">${cards}</div>` : `<div class="card table-card"><table class="shot-table"><thead><tr><th></th><th>#</th><th>标题</th><th>时长</th><th>景别</th><th class="hide-m">运镜</th><th class="hide-m">起点 → 终点</th><th class="hide-m">声音</th></tr></thead><tbody>${rows}</tbody></table></div>`) : '<div class="empty"><p>没有符合筛选的镜头。</p></div>'}
+  ${list.length ? (S.layout === "cards" ? `<div class="shots">${cards}</div>` : `<div class="scroll-fade"><div class="card table-card" data-scroll-fade><table class="shot-table"><thead><tr><th></th><th>#</th><th>标题</th><th>时长</th><th>景别</th><th class="hide-m">运镜</th><th class="hide-m">起点 → 终点</th><th class="hide-m">声音</th></tr></thead><tbody>${rows}</tbody></table></div></div>`) : '<div class="empty"><p>没有符合筛选的镜头。</p></div>'}
   <span hidden data-query="${esc(qs)}"></span>
   </div>`;
 }
@@ -1456,15 +1563,22 @@ function renderInspector(row, E, id) {
   const prompt = C.promptByShot[shot.id];
   const found = findingsFor(C, shot.id);
   const clip = C.clipByShot[shot.id];
-  const frame = C.frame(shot);
+  const sf = startFrameState(C, shot);
+  const frame = sf.frame;
   const startAt = C.shots.slice(0, index).reduce((sum, item) => sum + item.sec, 0);
   const cut = C.cuts.find((item) => item.shot === shot.id || (Array.isArray(item.group_shots) && item.group_shots.includes(shot.id)));
   const qs = location.hash.includes("?") ? `?${location.hash.split("?")[1]}` : "";
-  const startSlot = shot.refs.find((slot) => slot.kind === "REF" && slot.use === "起始帧");
   let refClass = shot.refState;
   let refLabel = shot.refLabel;
-  if (startSlot && !frame) { refClass = "missing"; refLabel = "写了起始帧，但项目里找不到这张图"; }
-  else if (frame) { refClass = "bound"; refLabel = "已绑定起始帧"; }
+  if (sf.state === "bound_missing") { refClass = "missing"; refLabel = "起始帧文件缺失 · 请先生成或核对路径"; }
+  else if (sf.state === "bound_ok") { refClass = "bound"; refLabel = "已绑定起始帧"; }
+  const mediaCaption = clip
+    ? `<div class="muted small ins-media-note">${clip.cut.still ? `静帧 · ${esc(moveLabel(clip.cut))}` : "素材"} · 剪辑单 ${esc(clip.cut.id)}</div>`
+    : sf.state === "bound_ok"
+      ? '<div class="muted small ins-media-note">起始帧 · 尚无素材</div>'
+      : sf.state === "bound_missing"
+        ? '<div class="small ins-media-note missing">起始帧文件缺失 · 尚无素材</div>'
+        : '<div class="muted small ins-media-note">文生视频 · 未绑定起始帧</div>';
   host.hidden = false;
   document.body.classList.add("with-inspector");
   $("#scrim").hidden = !(typeof matchMedia === "function" && matchMedia("(max-width: 760px)").matches);
@@ -1474,7 +1588,7 @@ function renderInspector(row, E, id) {
     ${found.map((finding) => `<a class="refstate ${finding.sev === "must" ? "must" : "pending"}" href="#/${esc(row.id)}/review/${esc(finding.id)}"><span class="tag ${finding.sev}">${SEVERITY_LABEL[finding.sev]}</span><span><b>${esc(finding.title)}</b><br><span class="muted">${esc(finding.fix)}</span></span></a>`).join("")}
     <div class="ins-media">
       <div>${clip?.cut.still ? `<div class="thumb"><img src="${esc(mediaUrl(clip.path))}" alt="${esc(shot.title)} 关键帧"></div>` : clip ? `<div class="thumb"><video src="${esc(mediaUrl(clip.path))}#t=${num(clip.cut.in)},${num(clip.cut.out)}" ${frame ? `poster="${esc(mediaUrl(frame))}"` : ""} controls playsinline preload="metadata"></video></div>` : thumb(C, shot, false)}
-        <div class="muted small">${clip ? `${clip.cut.still ? `静帧 · ${esc(moveLabel(clip.cut))}` : "素材"} · 剪辑单 ${esc(clip.cut.id)}` : frame ? "起始帧 · 尚无素材" : "未绑定起始帧 · 尚无素材"}</div></div>
+        ${mediaCaption}</div>
       <div class="facts">
         <div class="fact"><div class="k">时长</div><div class="v">${esc(num(shot.sec))} 秒 · 第 ${fmt(startAt)} 起</div></div>
         <div class="fact"><div class="k">场次</div><div class="v">${shot.scene ? `<a href="#/${esc(row.id)}/script/${esc(shot.scene)}">${esc(sceneShort(shot.scene))} ${esc(placeOf(C, shot.scene))}</a>` : "—"}</div></div>
@@ -1488,7 +1602,7 @@ function renderInspector(row, E, id) {
     <div class="ins-sec"><h4>声音</h4><p>${esc(shot.sound || "—")}</p>${cut?.subs.length ? `<div>${cut.subs.map((sub) => `<span class="subline">「${esc(sub.text)}」</span>`).join("")}</div>` : ""}</div>
     ${shot.screenText || cut?.texts.length ? `<div class="ins-sec"><h4>画面文字</h4>${shot.screenText ? `<p>${esc(shot.screenText)}</p>` : ""}${(cut?.texts || []).map((text) => `<div><span class="stxt">${esc(text.style)}｜${esc(text.items.join("｜"))}</span></div>`).join("")}</div>` : ""}
     <div class="ins-sec"><h4>画面里有</h4><div class="pills">${shot.basis.map((entry) => `<a class="pill" href="#/${esc(row.id)}/settings/${encodeURIComponent(settingKey(entry.cat, entry.name))}" title="${esc(`控制：${entry.ctl}`)}">${icon(entry.cat === "人物" || entry.cat === "造型" ? "person" : entry.cat === "地点" ? "place" : "prop")}${esc(entry.name)}</a>`).join("") || '<span class="muted">无</span>'}</div></div>
-    <div class="ins-sec"><h4>参考图</h4><div class="refstate ${refClass}">${icon(refClass === "bound" ? "check" : refClass === "pending" || refClass === "missing" ? "alert" : "text")}<div><b>${esc(refLabel)}</b>${shot.refs.map((slot) => `<div class="slot">${slot.order}. ${esc(slot.name)}${slot.use ? ` · ${esc(slot.use)}` : ""} · <span class="mono">${esc(slot.path || slot.target)}</span></div>`).join("")}</div></div>
+    <div class="ins-sec"><h4>参考图</h4><div class="refstate ${refClass}">${icon(refClass === "bound" ? "check" : refClass === "pending" || refClass === "missing" ? "alert" : "text")}<div><b>${esc(refLabel)}</b>${sf.state === "bound_missing" && sf.missingPath ? `<div class="slot">缺失文件：<span class="mono">${esc(sf.missingPath)}</span></div>` : ""}${shot.refs.map((slot) => `<div class="slot">${slot.order}. ${esc(slot.name)}${slot.use ? ` · ${esc(slot.use)}` : ""} · <span class="mono">${esc(slot.path || slot.target)}</span></div>`).join("")}</div></div>
       ${shot.imgs.length ? `<div class="pills">${shot.imgs.map((img) => `<a class="pill id" href="#/${esc(row.id)}/prompts/image?id=${esc(img.id)}" title="${esc(`${img.name} · 控制：${img.ctl}`)}">${esc(img.id)}</a>`).join("")}</div>` : ""}</div>
     ${shot.keyframe ? `<div class="ins-sec"><h4>首帧提示词<span class="act">${copyButton(shot.keyframe, `kf-${shot.id}`)}</span></h4><div class="prompt clamp" data-act="expand">${esc(shot.keyframe)}</div></div>` : ""}
     ${shot.closing_keyframe ? `<div class="ins-sec"><h4>尾帧提示词<span class="act">${copyButton(shot.closing_keyframe, `ckf-${shot.id}`)}</span></h4><div class="prompt clamp" data-act="expand">${esc(shot.closing_keyframe)}</div></div>` : ""}
@@ -1654,7 +1768,7 @@ function viewPrompts(row, E, arg, q) {
     ${problemNotices(E)}
     ${unreadable ? `<div data-raw="${esc(docFor)}"><div class="loading">正在读取原文…</div></div>` : hasItems ? `${copyable.length ? `<div class="card copybar"><b>逐条复制</b><span class="bar"><i data-css="width:${(done / copyable.length) * 100}%"></i></span><span class="muted" id="copyProgress">${done} / ${copyable.length}</span>
       ${nextItem ? `<button class="btn sm primary" type="button" data-copy="${esc(nextItem.text)}" data-key="${esc(nextItem.key)}" data-next="1">${icon("copy")}复制下一条 · <span class="mono">${esc(nextLabel)}</span></button>` : `<span class="status ok">${icon("check")}全部复制过</span>`}
-      <button class="btn sm ghost" type="button" data-act="clear-copied" data-tab="${tab}">清除标记</button><span class="muted lbl-long">标记只存在这台电脑的浏览器里</span></div>` : ""}
+      <button class="btn sm ghost" type="button" data-act="clear-copied" data-tab="${tab}">清除标记</button></div>` : ""}
     ${list.length ? `<div class="plist">${list.map((item) => renderPromptCard(item, open)).join("")}</div>` : ""}
     ${musicUnits.length ? `<div class="section-t" id="musicPromptsSection"><h3>成片配乐</h3><span class="n">${musicUnits.length} 条</span></div><div class="plist" data-prompt-group="music">${musicUnits.map((item) => renderPromptCard(item, open)).join("")}</div>` : ""}`
       : `<div class="empty"><h3>这一类还没有提示词</h3><p>${tab === "keyframe" ? "分镜里写了「首帧提示词」或「尾帧提示词」的镜头会列在这里。" : "写好后这里会逐条列出。"}</p></div>`}
@@ -1713,7 +1827,7 @@ function viewFilm(row, E, arg, q) {
       <div>
         ${CL ? `<div class="deliv">${[CL.target != null ? `目标 ${num(CL.target)} 秒` : "", CL.frame ? `${S.series.format.aspect_ratio ? `${S.series.format.aspect_ratio} · ` : ""}${CL.frame.join("×")}${CL.fps ? ` · ${num(CL.fps)}fps` : ""}` : "", CL.lufs != null ? `响度 ${num(CL.lufs)} LUFS` : "", CL.burn ? "硬字幕" : "不烧字幕", CL.grain != null ? `颗粒 ${num(CL.grain)}` : "", CL.shot_match ? "接镜匹配" : ""].filter(Boolean).map((item) => `<span class="pill">${esc(item)}</span>`).join("")}</div>
         <section class="card tl">${timeline}</section>
-        <div class="card table-card"><table class="cuts"><thead><tr><th>段</th><th>镜头</th><th class="hide-m">入–出</th><th>时长</th><th>字幕与画面文字</th><th class="hide-m">配音与音效</th></tr></thead><tbody>${rows}</tbody></table></div>
+        <div class="scroll-fade"><div class="card table-card" data-scroll-fade><table class="cuts"><thead><tr><th>段</th><th>镜头</th><th class="hide-m">入–出</th><th>时长</th><th>字幕与画面文字</th><th class="hide-m">配音与音效</th></tr></thead><tbody>${rows}</tbody></table></div></div>
         ${CL.unused.length ? `<p class="muted small">未采用：${esc(CL.unused.join("；"))}</p>` : ""}` : '<div class="empty"><p>剪辑单写好后，这里会按段列出字幕、画面文字、配音与音效。</p></div>'}
       </div></div></div>`;
 }
@@ -1776,7 +1890,7 @@ function viewReview(row, E, arg) {
   const review = E.review;
   const hooks = review?.deleted_hooks || [];
   if (!review || (!review.findings.length && !hooks.length && !review.verdict)) {
-    return `<div class="wrap" data-view="review"><div class="head"><div><h2>审查意见</h2><div class="sub">按原文显示；修改请交给助手</div></div><div class="actions">${editButton(E.docs.review)}</div></div>${problemNotices(E)}<div data-raw="${esc(E.docs.review)}"><div class="loading">正在读取原文…</div></div></div>`;
+    return `<div class="wrap" data-view="review"><div class="head"><div><h2>审查意见</h2><div class="sub">按原文显示；修改剧本/分镜请交给助手，点右侧可修订审查原文</div></div><div class="actions">${editButton(E.docs.review)}</div></div>${problemNotices(E)}<div data-raw="${esc(E.docs.review)}"><div class="loading">正在读取原文…</div></div></div>`;
   }
   const C = context(E);
   const counts = { must: 0, should: 0, could: 0 };
@@ -1796,7 +1910,7 @@ function viewReview(row, E, arg) {
     <div>${hooks.map((hook) => `<p>${esc(hook)}</p>`).join("")}</div>
   </div></article>` : "";
   return `<div class="wrap" data-view="review">
-    <div class="head"><div><h2>审查意见</h2><div class="sub">只读；修改请交给助手</div></div><div class="actions">${editButton(E.docs.review)}</div></div>
+    <div class="head"><div><h2>审查意见</h2><div class="sub">修改剧本/分镜请交给助手；点右侧可修订审查原文</div></div><div class="actions">${editButton(E.docs.review)}</div></div>
     ${problemNotices(E)}
     <section class="card verdict"><span class="vv ${esc(tone)}">${icon(tone === "ok" ? "check" : "alert")}${esc(review.verdict || "已审查")}</span><span class="vm">${review.independent ? "独立审查" : "自检"}${review.scope ? ` · 范围：${esc(review.scope)}` : ""}</span>
       ${review.findings.length ? `<div class="seg">${[["all", `全部 ${review.findings.length}`], ["must", `必须改 ${counts.must}`], ["should", `建议改 ${counts.should}`], ["could", `可以更好 ${counts.could}`]].map(([key, label]) => `<button type="button" data-rf="${key}" aria-pressed="${S.reviewFilter === key}">${label}</button>`).join("")}</div>` : ""}</section>
@@ -1807,7 +1921,7 @@ function viewReview(row, E, arg) {
         <span class="k">看到了什么</span><div>${esc(finding.evidence || "—")}</div>
         <span class="k">为什么要改</span><div>${esc(finding.impact || "—")}</div>
         <span class="k">改成什么样</span><div class="fix">${esc(finding.fix || "—")}</div></div>
-      <div class="ff"><button class="btn sm primary" type="button" data-copy="${esc(`请按 ${row.id} 审查意见 ${finding.id}（${finding.title}）修改：${finding.fix}`)}" data-copy-label="已复制，去对话里发送">${icon("copy")}复制修改请求</button>
+      <div class="ff"><button class="btn sm ${finding.sev === "must" ? "primary" : ""}" type="button" data-copy="${esc(`请按 ${row.id} 审查意见 ${finding.id}（${finding.title}）修改：${finding.fix}`)}" data-copy-label="已复制，去对话里发送">${icon("copy")}复制修改请求</button>
         ${shots.length ? `<span class="mini-thumbs">${shots.map((id) => `<a href="#/${esc(row.id)}/board/${esc(id)}" title="${esc(id)}">${thumb(C, C.shot[id], false)}</a>`).join("")}</span>` : ""}</div>
     </div></article>`; }).join("")}
     ${hooksHtml}
@@ -1870,10 +1984,10 @@ async function fillRaw(sequence) {
 
 function viewEdit(q) {
   const path = q.get("path") || "";
-  return `<div class="wrap" data-view="edit"><div class="editbar" id="editbar">${icon("edit")}<span>正在编辑 <b class="mono">${esc(pathSegments(path).at(-1) || "")}</b>。保存只写回这一份 Markdown，不会触发任何生成。</span>
+  return `<div class="wrap" data-view="edit"><div id="editNotice"></div><div class="edit-shell"><div class="editbar" id="editbar">${icon("edit")}<span>编辑 <b class="mono">${esc(pathSegments(path).at(-1) || "")}</b> <span class="muted">· 仅写回本文件</span></span>
       <span class="actions"><span class="state" id="editState">正在读取…</span><a class="btn sm ghost" href="${esc(q.get("back") || viewForPath(path))}">返回</a><button class="btn sm primary" type="button" id="saveButton" data-act="save" disabled>保存 <kbd>⌘S</kbd></button></span></div>
-    <div id="editNotice"></div>
-    <label class="sr-only" for="editor">原文</label><textarea class="editor" id="editor" spellcheck="false" disabled></textarea></div>`;
+    <div id="editExternalBanner"></div>
+    <label class="sr-only" for="editor">原文</label><textarea class="editor" id="editor" spellcheck="false" disabled></textarea></div></div>`;
 }
 
 function findHeadingOffset(content, at) {
@@ -1929,7 +2043,16 @@ async function openEditor(q, sequence) {
     const data = await api(`/api/file?${query({ project: S.project, path })}`);
     if (sequence !== S.renderSequence) return;
     const editable = Boolean(data.writable);
-    S.edit = { path, version: data.version, original: data.content, dirty: false, saving: false, writable: editable };
+    S.edit = {
+      path,
+      version: data.version,
+      original: data.content,
+      dirty: false,
+      saving: false,
+      writable: editable,
+      externalVersion: null,
+      dismissedVersion: null,
+    };
     const editor = $("#editor");
     editor.value = data.content;
     editor.disabled = !editable;
@@ -1967,38 +2090,104 @@ function setDirty(dirty) {
   document.title = `${dirty ? "● " : ""}${document.title.replace(/^● /, "")}`;
 }
 
-async function save() {
+function showExternalUpdateBanner(diskVersion, dirty) {
+  const host = $("#editExternalBanner");
+  if (!host || !S.edit) return;
+  S.edit.externalVersion = diskVersion;
+  const text = dirty
+    ? "磁盘文件已在外部更新，你的未保存草稿已保留"
+    : "磁盘文件已更新";
+  const loadLabel = dirty ? "载入磁盘版本" : "载入新版";
+  host.innerHTML = `<div class="external-update-banner" id="externalUpdateBanner" role="status">${icon("alert")}<span>${esc(text)}</span>
+    <span class="actions"><button class="btn sm" type="button" data-act="apply-external">${esc(loadLabel)}</button><button class="btn sm ghost" type="button" data-act="dismiss-external">忽略</button></span></div>`;
+}
+
+function hideExternalUpdateBanner() {
+  const host = $("#editExternalBanner");
+  if (host) host.innerHTML = "";
+}
+
+async function reloadEditorFromDisk({ preserveScroll = true, silentLabel = "" } = {}) {
   const edit = S.edit;
-  if (!edit || !edit.dirty || edit.saving || !edit.writable) return;
+  const editor = $("#editor");
+  if (!edit || !editor) return false;
+  const savedScrollTop = preserveScroll ? editor.scrollTop : 0;
+  try {
+    const data = await api(`/api/file?${query({ project: S.project, path: edit.path })}`);
+    if (S.edit !== edit) return false;
+    edit.version = data.version;
+    edit.original = data.content;
+    edit.externalVersion = null;
+    edit.dismissedVersion = null;
+    edit.writable = Boolean(data.writable);
+    editor.value = data.content;
+    editor.disabled = !edit.writable;
+    if (preserveScroll) editor.scrollTop = savedScrollTop;
+    setDirty(false);
+    hideExternalUpdateBanner();
+    const notice = $("#editNotice");
+    if (notice) notice.innerHTML = "";
+    const state = $("#editState");
+    if (state) state.textContent = silentLabel || (edit.writable ? "已载入" : "只读");
+    return true;
+  } catch (error) {
+    if (S.edit === edit) toast(friendlyFailure(error.message));
+    return false;
+  }
+}
+
+async function save({ force = false } = {}) {
+  const edit = S.edit;
+  if (!edit || (!edit.dirty && !force) || edit.saving || !edit.writable) return;
   const editor = $("#editor");
   const content = editor.value;
   edit.saving = true;
   setDirty(true);
   $("#editState").textContent = "正在保存…";
   try {
+    const body = force
+      ? { content, expectedVersion: edit.version, force: true }
+      : { content, expectedVersion: edit.version };
     const result = await api(`/api/file?${query({ project: S.project, path: edit.path })}`, {
       method: "PUT", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ content, expectedVersion: edit.version }),
+      body: JSON.stringify(body),
     });
     if (S.edit !== edit) return;
     // Structured views must never show the text from before this save.
     S.episodes = new Map();
     edit.version = result.version;
     edit.original = content;
+    edit.externalVersion = null;
+    edit.dismissedVersion = null;
     edit.saving = false;
     $("#editNotice").innerHTML = "";
+    hideExternalUpdateBanner();
     $("#editState").textContent = `已保存 · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
     setDirty(!savedContentIsCurrent(content, editor.value));
-    toast("已保存，页面内容已同步更新。");
-    try { await refreshProject(); } catch (_error) { toast("内容已保存，但刷新失败，请稍后重试"); }
+    toast(force ? "已覆盖保存，页面内容已同步更新。" : "已保存，页面内容已同步更新。");
+    try { await refreshProject(); await seedRevision(); } catch (_error) { toast("内容已保存，但刷新失败，请稍后重试"); }
   } catch (error) {
     if (S.edit !== edit) return;
     edit.saving = false;
     setDirty(true);
     $("#editState").textContent = "没有保存";
     const conflict = error.status === 409;
-    $("#editNotice").innerHTML = `<div class="notice danger" id="saveError" data-conflict="${conflict ? 1 : 0}">${icon("alert")}<span>${esc(conflict ? "这份文件在别处改过了，你的修改没有保存。先复制你的修改，再载入最新版本合并。" : friendlyFailure(error.message))}</span>
-      ${conflict ? `<span class="actions"><button class="btn sm" type="button" data-act="copy-draft">${icon("copy")}复制我的修改</button><button class="btn sm primary" type="button" data-act="reload-latest">载入最新版本</button></span>` : ""}</div>`;
+    if (conflict) {
+      const lines = error.data?.lines;
+      const diskInfo = typeof lines === "number" ? `（当前磁盘版本共 ${lines} 行）` : "";
+      $("#editNotice").innerHTML = `<div class="conflict-card" id="saveError" data-conflict="1" role="alert">
+        <div class="conflict-title">${icon("alert")}<span>磁盘上的文稿比当前版本更新</span></div>
+        <div class="conflict-body">已暂停保存以防覆盖外部改动，你的修改完整保留在编辑框中${esc(diskInfo)}。请选择处理方式：</div>
+        <div class="conflict-actions">
+          <button class="btn sm ghost" type="button" data-act="copy-draft">${icon("copy")}复制我的修改</button>
+          <span class="conflict-spacer"></span>
+          <button class="btn sm" type="button" data-act="reload-latest">载入磁盘版本</button>
+          <button class="btn sm danger" type="button" data-act="force-save">以我的修改覆盖保存</button>
+        </div>
+      </div>`;
+    } else {
+      $("#editNotice").innerHTML = `<div class="notice danger" id="saveError" data-conflict="0">${icon("alert")}<span>${esc(friendlyFailure(error.message))}</span></div>`;
+    }
   }
 }
 
@@ -2013,7 +2202,7 @@ function openPalette(initial = "") {
   host.innerHTML = `<div class="pal"><div class="pal-in">${icon("search")}<input id="palq" placeholder="搜索台词、镜头、设定、提示词、审查…" autocomplete="off" aria-label="搜索"><kbd>esc</kbd></div>
     <div class="pal-scope">${route.ep ? `<button class="pill ${S.palette.scope === "ep" ? "on" : ""}" type="button" data-scope="ep">本集 ${esc(route.ep)}</button>` : ""}<button class="pill ${S.palette.scope === "series" ? "on" : ""}" type="button" data-scope="series">全剧</button></div>
     <div class="pal-res" id="palres" role="listbox"></div>
-    <div class="pal-foot"><span>↑↓ 选择</span><span>↵ 打开</span><span>搜索只读，不改任何文件</span></div></div>`;
+    <div class="pal-foot"><span>↑↓ 选择</span><span>↵ 打开</span></div></div>`;
   const input = $("#palq");
   input.value = initial;
   input.focus();
@@ -2072,7 +2261,8 @@ function paintResults(text, keepScroll = false) {
   const groups = [...new Set(hits.map((hit) => hit.g))];
   host.innerHTML = groups.map((group) => `<div class="pal-g">${esc(group)}</div>${hits.map((hit, index) => ({ hit, index })).filter((item) => item.hit.g === group).map(({ hit, index }) => {
     const inTitle = hit.field !== "x";
-    return `<div class="pal-item" role="option" data-i="${index}" aria-selected="${index === S.palette.sel}"><span class="w">${S.palette.scope === "series" ? `${esc(hit.ep)} · ` : ""}${hit.field === "w" ? snippet(hit) : esc(hit.w)}</span><span class="x">${hit.field === "t" ? snippet(hit) : esc(hit.t)}${inTitle ? "" : `<span class="sn">${snippet(hit)}</span>`}</span></div>`;
+    const whereHtml = hit.field === "w" ? snippet(hit) : esc(abbreviateSearchWhere(hit));
+    return `<div class="pal-item" role="option" data-i="${index}" aria-selected="${index === S.palette.sel}"><span class="w" title="${esc(hit.w)}">${S.palette.scope === "series" ? `${esc(hit.ep)} · ` : ""}${whereHtml}</span><span class="x">${hit.field === "t" ? snippet(hit) : esc(hit.t)}${inTitle ? "" : `<span class="sn">${snippet(hit)}</span>`}</span></div>`;
   }).join("")}`).join("");
   $$(".pal-item", host).forEach((node) => node.addEventListener("click", () => pick(S.palette.items[Number(node.dataset.i)])));
   const selected = $('.pal-item[aria-selected="true"]', host);
@@ -2107,6 +2297,65 @@ function applyCss(root) {
   }
 }
 
+function updateScrollFades() {
+  if (!hasDocument) return;
+  for (const scroller of $$("[data-scroll-fade]")) {
+    const shell = scroller.closest(".scroll-fade");
+    if (!shell) continue;
+    const more = scroller.scrollWidth > scroller.clientWidth + 2
+      && scroller.scrollLeft + scroller.clientWidth < scroller.scrollWidth - 2;
+    shell.classList.toggle("has-scroll-right", more);
+  }
+}
+
+function bindScrollFades(root) {
+  if (!hasDocument) return;
+  for (const scroller of $$("[data-scroll-fade]", root)) {
+    scroller.addEventListener("scroll", updateScrollFades, { passive: true });
+  }
+  updateScrollFades();
+}
+
+function captureViewFocus() {
+  if (!hasDocument) return null;
+  const active = document.activeElement;
+  if (!active || active === document.body || active === document.documentElement) return null;
+  const palette = $("#palette");
+  if (palette && !palette.hidden && palette.contains(active)) return null;
+  const inView = $("#view")?.contains(active);
+  const inInspector = $("#inspector")?.contains(active);
+  if (!inView && !inInspector) return null;
+  const rootSel = inInspector ? "#inspector" : "#view";
+  if (active.id) return { rootSel, selector: `#${CSS.escape(active.id)}` };
+  if (active.dataset?.shot) return { rootSel, selector: `[data-shot="${CSS.escape(active.dataset.shot)}"]` };
+  if (active.dataset?.key) return { rootSel, selector: `[data-key="${CSS.escape(active.dataset.key)}"]` };
+  if (active.dataset?.act) return { rootSel, selector: `[data-act="${CSS.escape(active.dataset.act)}"]` };
+  if (active.dataset?.rf) return { rootSel, selector: `[data-rf="${CSS.escape(active.dataset.rf)}"]` };
+  if (active.dataset?.layout) return { rootSel, selector: `[data-layout="${CSS.escape(active.dataset.layout)}"]` };
+  const href = active.getAttribute?.("href");
+  if (href) {
+    const cls = active.classList?.contains("scene-link") ? "a.scene-link" : "a";
+    return { rootSel, selector: `${cls}[href="${CSS.escape(href)}"]` };
+  }
+  return null;
+}
+
+function restoreViewFocus(saved) {
+  if (!saved || !hasDocument) return;
+  const palette = $("#palette");
+  if (palette && !palette.hidden && palette.contains(document.activeElement)) return;
+  const root = $(saved.rootSel);
+  if (!root) return;
+  const target = $(saved.selector, root);
+  if (target && typeof target.focus === "function") target.focus({ preventScroll: true });
+}
+
+function bindBoardBlocking() {
+  const details = $("#boardBlockingDetails");
+  if (!details) return;
+  details.addEventListener("toggle", () => { S.blockingOpen = details.open; });
+}
+
 function go(hash) {
   if (location.hash === hash) render();
   else location.hash = hash;
@@ -2117,23 +2366,31 @@ function showError(message) {
   $("#view").dataset.state = "error";
 }
 
-async function render() {
+async function render({ silent = false } = {}) {
   const sequence = ++S.renderSequence;
   const route = parseRoute(location.hash);
-  closeMenus();
+  if (!silent) closeMenus();
   if (!S.series) return;
   const view = $("#view");
   if (route.page !== "edit") S.edit = null;
-  view.dataset.state = "loading";
+  const savedScrollX = silent ? window.scrollX : 0;
+  const savedScrollY = silent ? window.scrollY : 0;
+  const savedInsScrollTop = silent ? ($("#inspector .ins-body")?.scrollTop ?? null) : null;
+  const savedFocus = silent ? captureViewFocus() : null;
+  const blockingDetails = $("#boardBlockingDetails");
+  if (silent && blockingDetails) S.blockingOpen = blockingDetails.open;
+  if (!silent) view.dataset.state = "loading";
   let E = null;
   const row = route.ep ? rowById(route.ep) : null;
   if (route.page === "episode" && row) {
     if (!S.episodes.has(row.id)) {
-      renderTop(route);
-      view.innerHTML = '<div class="loading">正在读取这一集…</div>';
+      if (!silent) {
+        renderTop(route);
+        view.innerHTML = '<div class="loading">正在读取这一集…</div>';
+      }
     }
     try { E = await loadEpisode(row.id); }
-    catch (error) { if (sequence === S.renderSequence) showError(friendlyFailure(error.message)); return; }
+    catch (error) { if (sequence === S.renderSequence && !silent) showError(friendlyFailure(error.message)); return; }
     if (sequence !== S.renderSequence) return;
   }
   renderTop(route);
@@ -2158,6 +2415,8 @@ async function render() {
   view.innerHTML = html;
   applyCss(view);
   applyCss($("#topbar"));
+  bindBoardBlocking();
+  bindScrollFades(view);
   const viewLabel = VIEWS.find((item) => item.key === route.view)?.label || "";
   document.title = `${route.ep ? `${route.ep} ${viewLabel} · ` : ""}《${creatorTitle(S.series.title)}》· 短剧创作台`;
   renderInspector(row, E, route.page === "episode" && route.view === "board" ? route.arg : null);
@@ -2167,7 +2426,16 @@ async function render() {
   if (sequence !== S.renderSequence) return;
   view.dataset.route = location.hash || "#/";
   view.dataset.state = "ready";
-  afterRender(route);
+  if (silent) {
+    window.scrollTo(savedScrollX, savedScrollY);
+    if (savedInsScrollTop !== null) {
+      const insBody = $("#inspector .ins-body");
+      if (insBody) insBody.scrollTop = savedInsScrollTop;
+    }
+    restoreViewFocus(savedFocus);
+  } else {
+    afterRender(route);
+  }
   await fillRaw(sequence);
 }
 
@@ -2240,12 +2508,23 @@ async function onClick(event) {
   if (action === "search") { openPalette(); return; }
   if (action === "theme") { S.theme = isDark() ? "light" : "dark"; local.set("theme", S.theme); applyTheme(); renderTop(parseRoute(location.hash)); return; }
   if (action === "save") { save(); return; }
+  if (action === "force-save") { save({ force: true }); return; }
   if (action === "close-ins") { go($("#inspector").dataset.back); return; }
   if (action === "copy-draft") { const ok = await writeClipboard($("#editor").value); toast(ok ? "已复制你的修改" : "浏览器拒绝了剪贴板，请手动选中复制"); return; }
   if (action === "reload-latest") {
-    if (!confirm("载入最新版本会丢掉编辑框里还没保存的修改。确定吗？")) return;
-    S.edit.dirty = false;
-    render();
+    if (!confirm("载入磁盘版本会丢掉编辑框里还没保存的修改。确定吗？")) return;
+    await reloadEditorFromDisk({ preserveScroll: true });
+    return;
+  }
+  if (action === "apply-external") {
+    if (S.edit?.dirty && !confirm("载入磁盘版本会丢掉编辑框里还没保存的修改。确定吗？")) return;
+    const ok = await reloadEditorFromDisk({ preserveScroll: true, silentLabel: "已载入磁盘最新版" });
+    if (ok) showSyncHint("已同步");
+    return;
+  }
+  if (action === "dismiss-external") {
+    if (S.edit) S.edit.dismissedVersion = S.edit.externalVersion;
+    hideExternalUpdateBanner();
     return;
   }
   if (action === "clear-copied") {
@@ -2329,6 +2608,7 @@ async function selectProject(id) {
   try {
     const loaded = await loadProject(id);
     if (!loaded) return;
+    await seedRevision();
     if (location.hash !== "#/") { S.lastHash = "#/"; history.replaceState(null, "", "#/"); }
     render();
   } catch (error) {
@@ -2348,21 +2628,172 @@ async function boot() {
     const id = S.projects.some((project) => project.id === remembered) ? remembered : S.projects[0].id;
     const loaded = await loadProject(id);
     if (!loaded) return;
+    await seedRevision();
     S.lastHash = location.hash;
     await render();
+    startPolling();
   } catch (error) {
     showError(friendlyFailure(error.message));
   }
 }
 
-/** Documents are written in the conversation, not here: reread them when the creator comes back to this tab. */
+function startPolling() {
+  if (!hasDocument || S.pollTimer) return;
+  if (document.visibilityState === "hidden") return;
+  S.pollTimer = setInterval(() => {
+    if (document.visibilityState === "visible") refreshOnReturn();
+  }, 3000);
+}
+
+function stopPolling() {
+  if (!S.pollTimer) return;
+  clearInterval(S.pollTimer);
+  S.pollTimer = null;
+}
+
+function diffChangedEpisodes(prevEps, nextEps) {
+  const changed = new Set();
+  const keys = new Set([...Object.keys(prevEps || {}), ...Object.keys(nextEps || {})]);
+  for (const key of keys) {
+    if ((prevEps || {})[key] !== (nextEps || {})[key]) changed.add(key);
+  }
+  return changed;
+}
+
+/** Documents are written in the conversation, not here: poll lightweight revision fingerprints and update silently in place. */
 async function refreshOnReturn() {
-  if (!S.project || parseRoute(location.hash).page === "edit") return;
+  if (!S.project || S.refreshInFlight) return;
+  if (hasDocument && document.visibilityState === "hidden") return;
+  const projectId = S.project;
+  const sequence = S.projectSequence;
+  const route = parseRoute(location.hash);
+  const editPath = route.page === "edit" && S.edit?.path ? S.edit.path : null;
+  S.refreshInFlight = true;
   try {
-    const refreshed = await refreshProject();
-    if (!refreshed) return;
-  } catch (_error) { return; }
-  render();
+    const rev = await fetchRevision(editPath);
+    if (!rev || S.project !== projectId || sequence !== S.projectSequence) return;
+    if (!S.revision) {
+      S.revision = rev;
+      return;
+    }
+    const prev = S.revision;
+    const projectSame = prev.projectRevision === rev.projectRevision && prev.filesRevision === rev.filesRevision;
+    const editFileChanged = Boolean(editPath && rev.fileVersion && S.edit && rev.fileVersion !== S.edit.version);
+    if (projectSame && !editFileChanged) return;
+
+    const changedEps = diffChangedEpisodes(prev.episodes, rev.episodes);
+    S.revision = rev;
+
+    // Editor 4-state sync: never drop focus, move caret, or overwrite unsaved drafts.
+    if (route.page === "edit") {
+      if (editFileChanged && S.edit && rev.fileVersion !== S.edit.dismissedVersion) {
+        const editor = $("#editor");
+        const focused = Boolean(editor && document.activeElement === editor);
+        if (!S.edit.dirty && !focused) {
+          const reloaded = await reloadEditorFromDisk({ preserveScroll: true, silentLabel: "已同步磁盘最新版" });
+          if (reloaded) showSyncHint("已同步磁盘最新版");
+        } else {
+          showExternalUpdateBanner(rev.fileVersion, Boolean(S.edit.dirty));
+        }
+      }
+      // Keep background series/tree metadata fresh without touching editor DOM.
+      if (!projectSame) {
+        try {
+          const [series, tree] = await Promise.all([
+            api(`/api/series?${query({ project: projectId })}`),
+            api(`/api/tree?${query({ project: projectId })}`),
+          ]);
+          if (S.project === projectId && sequence === S.projectSequence) {
+            S.series = series;
+            S.tree = tree;
+            S.files = flatten(tree.tree);
+            for (const ep of changedEps) S.episodes.delete(ep);
+          }
+        } catch (_error) { /* non-fatal background metadata sync */ }
+      }
+      return;
+    }
+
+    const prevSeries = S.series;
+    const currentEp = route.page === "episode" ? route.ep : null;
+    const currentEpChanged = Boolean(currentEp && changedEps.has(currentEp));
+    const currentRowBefore = currentEp ? rowById(currentEp) : null;
+    const prevMetaJson = JSON.stringify({
+      title: prevSeries?.title,
+      format: prevSeries?.format,
+      rhythm: prevSeries?.rhythm,
+    });
+
+    // Background fetch everything needed BEFORE touching any DOM.
+    const fetches = [
+      api(`/api/series?${query({ project: projectId })}`),
+      api(`/api/tree?${query({ project: projectId })}`),
+    ];
+    if (currentEp && currentEpChanged) {
+      fetches.push(api(`/api/episode?${query({ project: projectId, ep: currentEp })}`).catch(() => null));
+    }
+    const [series, tree, freshEp] = await Promise.all(fetches);
+    if (S.project !== projectId || sequence !== S.projectSequence) return;
+    // If the user navigated while requests were in flight, let the new route render cleanly.
+    const activeRoute = parseRoute(location.hash);
+    if (activeRoute.page !== route.page || activeRoute.ep !== route.ep || activeRoute.view !== route.view) {
+      S.series = series;
+      S.tree = tree;
+      S.files = flatten(tree.tree);
+      for (const ep of changedEps) S.episodes.delete(ep);
+      if (currentEp && freshEp) S.episodes.set(currentEp, freshEp);
+      return;
+    }
+
+    S.series = series;
+    S.tree = tree;
+    S.files = flatten(tree.tree);
+    for (const ep of changedEps) S.episodes.delete(ep);
+    if (currentEp && freshEp) S.episodes.set(currentEp, freshEp);
+
+    if (route.page === "episode" && currentEp) {
+      const currentRowAfter = rowById(currentEp);
+      const nextMetaJson = JSON.stringify({
+        title: series?.title,
+        format: series?.format,
+        rhythm: series?.rhythm,
+      });
+      const rowChanged = JSON.stringify(currentRowBefore) !== JSON.stringify(currentRowAfter);
+      if (!currentEpChanged && !rowChanged && prevMetaJson === nextMetaJson) {
+        // Unrelated episode changed: zero DOM mutation on the active episode view.
+        showSyncHint("已同步");
+        return;
+      }
+      await render({ silent: true });
+      showSyncHint("已同步");
+      return;
+    }
+
+    if (route.page === "file") {
+      const filePath = route.q.get("path") || "";
+      const host = $("[data-raw]");
+      if (filePath && host && host.dataset.kind !== "media") {
+        try {
+          const savedScrollX = window.scrollX;
+          const savedScrollY = window.scrollY;
+          const data = await api(`/api/file?${query({ project: projectId, path: filePath })}`);
+          if (S.project !== projectId || sequence !== S.projectSequence) return;
+          host.replaceChildren(renderDocument(filePath, data.content));
+          window.scrollTo(savedScrollX, savedScrollY);
+          showSyncHint("已同步");
+        } catch (_error) { /* ignore transient file read error */ }
+      }
+      return;
+    }
+
+    // Overview or files view.
+    await render({ silent: true });
+    showSyncHint("已同步");
+  } catch (_error) {
+    /* keep existing view intact on transient network failure */
+  } finally {
+    S.refreshInFlight = false;
+  }
 }
 
 function start() {
@@ -2371,7 +2802,16 @@ function start() {
   document.addEventListener("mouseover", onHover);
   document.addEventListener("change", (event) => { if (event.target.id === "projectSelect") selectProject(event.target.value); });
   addEventListener("hashchange", onHashChange);
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refreshOnReturn(); });
+  addEventListener("resize", updateScrollFades);
+  addEventListener("focus", () => { if (document.visibilityState === "visible") refreshOnReturn(); });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") {
+      startPolling();
+      refreshOnReturn();
+    } else {
+      stopPolling();
+    }
+  });
   addEventListener("beforeunload", (event) => { if (S.edit?.dirty) { event.preventDefault(); event.returnValue = ""; } });
   if (typeof matchMedia === "function") matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { if (S.theme === "auto") renderTop(parseRoute(location.hash)); });
   boot();
@@ -2381,6 +2821,7 @@ if (hasDocument && typeof window !== "undefined" && !window.__DESK_NO_START__) s
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
     S,
+    abbreviateSearchWhere,
     aspectLabel,
     context,
     creatorEditable,
@@ -2388,15 +2829,19 @@ if (typeof module !== "undefined" && module.exports) {
     creatorSection,
     creatorStatus,
     creatorTitle,
+    diffChangedEpisodes,
     entryLocks,
+    episodeDisplayTitle,
     episodeName,
     fileLabel,
     findHeadingOffset,
     formatBytes,
+    formatRhythmForm,
     friendlyFailure,
     friendlyKey,
     highlight,
     hitHref,
+    isEpisodeEmpty,
     keyframeCopyUnits,
     lineShot,
     lineShots,
@@ -2410,6 +2855,7 @@ if (typeof module !== "undefined" && module.exports) {
     pips,
     presence,
     readJsonLines,
+    refreshOnReturn,
     refreshProject,
     renderMarkdown,
     reviewNeedsAttention,
@@ -2421,6 +2867,9 @@ if (typeof module !== "undefined" && module.exports) {
     settingKey,
     stageMeta,
     stageState,
+    startFrameState,
+    viewBoard,
+    viewEdit,
     viewEpisode,
     viewFilm,
     viewForPath,

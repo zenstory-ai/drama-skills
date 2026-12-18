@@ -1292,10 +1292,10 @@ def project_path_lifecycle(root: Path, relative: str) -> dict[str, str] | None:
 
 @contextlib.contextmanager
 def coordinated_project_text_edit(
-    root: Path, relative: str, expected_version: str
+    root: Path, relative: str, expected_version: str, *, force: bool = False
 ) -> Iterator[None]:
     normalized = _relative_path(relative)
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_version):
+    if not force and not re.fullmatch(r"[0-9a-f]{64}", expected_version):
         raise ValueError("expected version must be a SHA-256 digest")
     # The descriptor twin opens the operations directory with O_NOFOLLOW. Match
     # it: a lock taken through a redirected `.short-drama` would leave two
@@ -1308,7 +1308,7 @@ def coordinated_project_text_edit(
         raise OSError("project operations directory is unsafe")
     with _project_lock(root):
         current = sha256_bytes(_read_regular(root, normalized))
-        if current != expected_version:
+        if not force and current != expected_version:
             raise ProjectConflictError("file changed since it was opened")
         yield
 
@@ -2945,14 +2945,14 @@ def _lock_at(directory_fd: int) -> Any:
 
 @contextlib.contextmanager
 def coordinated_project_text_edit_at(
-    directory_fd: int, relative: str, expected_version: str
+    directory_fd: int, relative: str, expected_version: str, *, force: bool = False
 ) -> Iterator[None]:
     normalized = _relative_path(relative)
-    if not re.fullmatch(r"[0-9a-f]{64}", expected_version):
+    if not force and not re.fullmatch(r"[0-9a-f]{64}", expected_version):
         raise ValueError("expected version must be a SHA-256 digest")
     with _lock_at(directory_fd) as handle, _lock_handle(handle):
         current = sha256_bytes(_read_regular_at(directory_fd, normalized))
-        if current != expected_version:
+        if not force and current != expected_version:
             raise ProjectConflictError("file changed since it was opened")
         yield
 

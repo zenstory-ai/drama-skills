@@ -4065,6 +4065,169 @@ const okResp = (data) => ({ ok: true, status: 200, json: async () => data });
         self.assertFalse(result["stalePollutedNewCache"])
         self.assertFalse(result["refApplied"])
 
+    def test_revision_endpoint_and_force_save_with_conflict_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            project = workspace / "show"
+            make_creator_project(project)
+            server = create_server(workspace, port=0)
+            thread = threading.Thread(
+                target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            )
+            thread.start()
+            self.addCleanup(thread.join, 3)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            host, port = server.server_address[:2]
+            headers = {
+                "Host": f"{host}:{port}",
+                "X-Short-Drama-Token": server.access_token,
+            }
+
+            def req(method: str, path: str, body=None):
+                conn = http.client.HTTPConnection(host, port, timeout=5)
+                req_headers = dict(headers)
+                payload = None
+                if body is not None:
+                    payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                    req_headers["Content-Type"] = "application/json"
+                    req_headers["Content-Length"] = str(len(payload))
+                conn.request(method, path, body=payload, headers=req_headers)
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                return resp.status, data
+
+            status, projects = req("GET", "/api/projects")
+            self.assertEqual(status, 200)
+            pid = projects["projects"][0]["id"]
+
+            # 1. /api/revision tracks episodes independently and reports fileVersion.
+            from urllib.parse import quote as urlquote
+            script_rel = "剧集/EP001/剧本.md"
+            script_q = urlquote(script_rel, safe="")
+            status, rev1 = req(
+                "GET",
+                f"/api/revision?project={pid}&path={script_q}",
+            )
+            self.assertEqual(status, 200)
+            self.assertIn("projectRevision", rev1)
+            self.assertIn("filesRevision", rev1)
+            self.assertIn("EP001", rev1["episodes"])
+            self.assertIn("EP002", rev1["episodes"])
+            self.assertEqual(len(rev1["fileVersion"]), 64)
+
+            # Mutate EP002 only: EP001 revision stays identical, EP002 & projectRevision change.
+            ep2_script = project / "剧集/EP002/剧本.md"
+            ep2_script.write_text(ep2_script.read_text(encoding="utf-8") + "\n<!-- ping -->\n", encoding="utf-8")
+            status, rev2 = req("GET", f"/api/revision?project={pid}")
+            self.assertEqual(status, 200)
+            self.assertEqual(rev2["episodes"]["EP001"], rev1["episodes"]["EP001"])
+            self.assertNotEqual(rev2["episodes"]["EP002"], rev1["episodes"]["EP002"])
+            self.assertNotEqual(rev2["projectRevision"], rev1["projectRevision"])
+
+            # 2. 409 returns conflict metadata; force: true overwrites cleanly.
+            ep1_script = project / script_rel
+            status, opened = req("GET", f"/api/file?project={pid}&path={script_q}")
+            self.assertEqual(status, 200)
+            ep1_script.write_text(opened["content"] + "\n<!-- disk -->\n", encoding="utf-8")
+            status, conflict = req(
+                "PUT",
+                f"/api/file?project={pid}&path={script_q}",
+                {"content": opened["content"] + "\n<!-- local -->\n", "expectedVersion": opened["version"]},
+            )
+            self.assertEqual(status, 409)
+            self.assertEqual(
+                conflict["currentVersion"],
+                hashlib.sha256(ep1_script.read_bytes()).hexdigest(),
+            )
+            self.assertGreater(conflict["lines"], 0)
+            self.assertGreater(conflict["size"], 0)
+            self.assertIsInstance(conflict["mtimeMs"], int)
+
+            # Non-boolean force is refused with 400.
+            status, bad_force = req(
+                "PUT",
+                f"/api/file?project={pid}&path={script_q}",
+                {"content": "x", "expectedVersion": opened["version"], "force": "yes"},
+            )
+            self.assertEqual(status, 400)
+
+            # force: true succeeds and writes local content.
+            forced_text = opened["content"] + "\n<!-- forced -->\n"
+            status, saved = req(
+                "PUT",
+                f"/api/file?project={pid}&path={script_q}",
+                {"content": forced_text, "expectedVersion": opened["version"], "force": True},
+            )
+            self.assertEqual(status, 200)
+            self.assertTrue(saved["saved"])
+            self.assertEqual(ep1_script.read_text(encoding="utf-8"), forced_text)
+
+    def test_title_parsing_variants_and_redesign_helpers(self) -> None:
+        views = dashboard_server.views
+        self.assertEqual(
+            views.extract_screenplay_title("# EP003 剧本 · 评论区炸了\n\n## EP003-SC001 · 非标准头\n"),
+            "评论区炸了",
+        )
+        self.assertEqual(views.extract_screenplay_title("# EP003 剧本：评论区炸了\n"), "评论区炸了")
+        self.assertEqual(views.extract_screenplay_title("# EP003：评论区炸了\n"), "评论区炸了")
+        self.assertEqual(views.extract_screenplay_title("# 剧本杀\n"), "剧本杀")
+        self.assertEqual(views.extract_screenplay_title("# EP003 剧本\n"), "")
+        ep = views.read_episode(
+            "EP003",
+            {"剧本.md": "# EP003 剧本 · 评论区炸了\n\n## EP003-SC001 · 凌晨三点 · 内景 · 夜\n内容\n"},
+            None,
+        )
+        self.assertIsNone(ep["script"])
+        self.assertEqual(ep["title"], "评论区炸了")
+
+        result = self.run_app(
+            """
+const forms = ['motion_comic', 'anime_2d', 'live_action', 'stylized_3d', 'ink_wash', 'chibi', 'custom_style']
+  .map((f) => logic.formatRhythmForm(f));
+const emptyRow = { id: 'EP004', title: '', has: { script: false, settings: false, board: false, imgp: false, vidp: false, cut: false, film: false, review: false } };
+const untitledRow = { id: 'EP003', title: '', has: { script: true, settings: false, board: false, imgp: false, vidp: false, cut: false, film: false, review: false } };
+const titledRow = { id: 'EP001', title: '开局', has: { script: true } };
+const titles = [logic.episodeDisplayTitle(emptyRow), logic.episodeDisplayTitle(untitledRow), logic.episodeDisplayTitle(titledRow)];
+const abbr = [
+  logic.abbreviateSearchWhere({ g: '提示词', w: 'MOTION-EP001-010' }),
+  logic.abbreviateSearchWhere({ g: '镜头', w: '010 近景' }),
+  logic.abbreviateSearchWhere({ g: '提示词', w: 'IMG-EP001-001' }),
+  logic.abbreviateSearchWhere({ g: '配乐', w: 'MUSIC-EP001-01' }),
+  logic.abbreviateSearchWhere({ g: '提示词', w: 'GROUP-EP001-01' }),
+];
+const fakeC = { frame: (s) => (s.id === 'S1' ? 'a.png' : null) };
+const sf = [
+  logic.startFrameState(fakeC, { id: 'S1', refs: [{ kind: 'REF', use: '起始帧', path: 'a.png' }] }).state,
+  logic.startFrameState(fakeC, { id: 'S2', refs: [{ kind: 'REF', use: '起始帧', path: 'missing.png' }] }),
+  logic.startFrameState(fakeC, { id: 'S3', refs: [] }).state,
+];
+const meta = logic.stageMeta(
+  { id: 'EP001', has: { imgp: true, vidp: true, board: true, review: true }, shots: 2, review: { must: 1, should: 0, could: 1 } },
+  {
+    imagePrompts: [{ id: 'IMG-1' }],
+    videoPrompts: [{ id: 'MOTION-1' }, { id: 'MOTION-2' }],
+    videoGroups: [],
+    musicPrompts: [],
+    board: { shots: [{ id: 'SHOT-1', keyframe: 'kf1', closing_keyframe: '' }, { id: 'SHOT-2', keyframe: 'kf2', closing_keyframe: 'ckf2' }] },
+  }
+);
+process.stdout.write(JSON.stringify({ forms, titles, abbr, sf, meta }));
+"""
+        )
+        self.assertEqual(
+            result["forms"],
+            ["二维动态漫", "国漫二次元", "实拍", "风格化三维", "水墨笔触", "Q版表达", "custom_style"],
+        )
+        self.assertEqual(result["titles"], ["未开始", "未命名", "开局"])
+        self.assertEqual(result["abbr"], ["M010", "镜 010", "图 001", "配乐 01", "组 01"])
+        self.assertEqual(result["sf"][0], "bound_ok")
+        self.assertEqual(result["sf"][1]["state"], "bound_missing")
+        self.assertEqual(result["sf"][1]["missingPath"], "missing.png")
+        self.assertEqual(result["sf"][2], "unbound")
+        self.assertEqual(result["meta"]["prompts"], "6 条")
+
 
 if __name__ == "__main__":
     unittest.main()
