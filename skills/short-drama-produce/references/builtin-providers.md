@@ -63,6 +63,18 @@
 
 官方文档：[MiniMax 语音合成 API](https://platform.minimax.io/docs/api-reference/speech-t2a-http)。
 
+## Scenepond（统一异步图片与视频）
+
+```json
+{"command": ["python3", "<SKILL_DIR>/scripts/provider_adapters.py", "scenepond"], "timeout_seconds": 3600}
+```
+
+- **必填环境变量**：`SCENEPOND_API_KEY`；模型 ID 须由 `parameters.model` 或对应模态环境变量（视频 `SCENEPOND_VIDEO_MODEL`、图片 `SCENEPOND_IMAGE_MODEL` 或通用 `SCENEPOND_MODEL`）显式配置，代码不硬编码模型版本。
+- **可选环境变量**：`SCENEPOND_BASE_URL`（默认 `https://open.scenepond.ai/v1`）、`SCENEPOND_POLL_INTERVAL`（默认 `5` 秒）、`SCENEPOND_TIMEOUT_SECONDS`（默认 `1800` 秒）。
+- **任务与多模态参考**：同时支持 `image`（单次产出 1–16 张图片）与 `video`（单次产出 1 个 `.mp4`，`duration` 支持 `1–45` 秒，覆盖 HappyWan 45 秒整场多镜与 Seedance 2.5 音画同生）。本地参考图片通过 `POST /v1/media/images` 上传为账户隔离的 `scenepond-input://` 引用（免自建 OSS 图床），参考视频与参考音频编码为内联 `data:` URI；提交 `POST /v1/tasks` 后先将 `task_id` 写入 `handle_path`（支持中断后通过 `collect` 直接取回结果），再轮询 `GET /v1/tasks/{task_id}` 并从 `GET /v1/tasks/{task_id}/artifacts` 下载产物。
+
+官方文档：[Scenepond 异步任务接口](https://open.scenepond.ai/zh/docs)。
+
 ## MiniMax 国内站与海外站地址说明
 
 内置默认值面向海外站（`.minimax.io`）：`MINIMAX_BASE_URL` 默认 `https://api.minimax.io/v1`（音乐/语音），`MINIMAX_VIDEO_BASE_URL` 默认 `https://api.minimax.io/v2`（视频）。

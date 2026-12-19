@@ -20,6 +20,7 @@
 ### Added
 
 - `short-drama-video-prompts` 新增可灵 Kling 4.5 Preview 模型卡，说明如何用首尾帧控制构图、一次生成最长 45 秒的多镜头视频、从剪好的画面接着拍下一段，以及将样片转为正片。`short-drama-produce` 补充外置接口的首尾帧配置示例。
+- `short-drama-produce` 内置 `scenepond` 异步多模态生成适配器：支持图片（1–16 张）与最长 45 秒视频（兼容 HappyWan 与 Seedance 2.5 音画同生）、本地参考图直传及 `collect` 中断任务取回。
 
 ### Fixed
 
