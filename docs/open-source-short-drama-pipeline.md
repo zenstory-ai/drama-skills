@@ -79,4 +79,4 @@ A complete public example of one episode, from script to prompts, is in [`exampl
 
 - Repository: [zenstory-ai/drama-skills](https://github.com/zenstory-ai/drama-skills) (formerly `worldwonderer/drama-skills`; old links redirect)
 - Site guides: [Novel to short drama](https://zenstory.ai/drama-skills/novel-to-short-drama), [Character consistency](https://zenstory.ai/drama-skills/character-consistency)
-- Sibling projects: web-fiction writing (`oh-story-claudecode`), novel to game (`novel-to-game`), video recap (`video-recap-skills`), DeepSeek Harness plugin (`oh-story-dsh`), web workbench (`zenstory`)
+- Sibling projects: web-fiction writing (`oh-story`), novel to game (`novel-to-game`), video recap (`video-recap-skills`), DeepSeek Harness plugin (`oh-story-dsh`), web workbench (`zenstory`)
