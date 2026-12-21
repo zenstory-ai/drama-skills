@@ -339,6 +339,66 @@ class ProviderCompilerTests(unittest.TestCase):
         )
         self.assertEqual(len(payload["content"]), 3)
 
+    def test_seedance_26_specs_keep_endpoint_and_older_profiles_independent(self) -> None:
+        compile_job = provider_adapters.compile_seedance_payload
+        model = "doubao-seedance-2-6-261215"
+        for seconds, resolution in ((-1, "720p"), (4, "1080P"), (30, "4K")):
+            body = compile_job(self.video_job(duration=seconds, resolution=resolution), model=model)
+            self.assertEqual(body["resolution"], resolution.lower())
+            self.assertEqual(body["duration"], seconds)
+        self.assertNotIn("resolution", compile_job(self.video_job(), model=model))
+        for params in ({"duration": 3}, {"resolution": "480P"}, {"resolution": "8k"},
+                       {"resolution": 720}):
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                compile_job(self.video_job(**params), model=model, duration_range=(1, 30))
+        with self.assertRaisesRegex(ValueError, "configured model profile"):
+            compile_job(self.video_job(duration=30), model=model, duration_range=(4, 12))
+        for other in ("doubao-seedance-2-5-260628", "custom-endpoint"):
+            body = compile_job(self.video_job(resolution="480p"), model=other)
+            self.assertEqual(body["resolution"], "480p")
+
+    def test_seedance_26_frame_and_omni_inputs(self) -> None:
+        def compile_refs(roles, **parameters):
+            suffixes = {"reference_audio": "wav", "reference_video": "mp4"}
+            job = self.video_job(**parameters)
+            job["references"] = [f"{i}.{suffixes.get(role, 'png')}" for i, role in enumerate(roles)]
+            return provider_adapters.compile_seedance_payload(
+                job, model="doubao-seedance-2-6-261215", reference_roles=roles,
+                reference_urls=[f"asset://asset-{i}" for i in range(len(roles))],
+            )
+
+        start = ["first_frame"]
+        pair = [*start, "last_frame"]
+        self.assertNotIn("ratio", compile_refs(start))
+        self.assertEqual(compile_refs(pair, ratio="adaptive")["ratio"], "adaptive")
+        self.assertEqual(len(compile_refs(["reference_audio"] * 10)["content"]), 11)
+        for task, seconds in (("edit", -1), ("extend", 6)):
+            body = compile_refs(["reference_video"], ratio="adaptive", duration=seconds,
+                                omni_reference_task_type=task)
+            self.assertEqual(body["omni_reference_task_type"], task)
+        for roles, params in (
+            (["last_frame"], {}), (pair, {"ratio": "9:16"}),
+            ([*start, "reference_image"], {}), ([*start, "reference_audio"], {}),
+            (["reference_audio"] * 11, {}), (["reference_image"] * 31, {}),
+            (["reference_video"] * 11, {}),
+        ):
+            with self.subTest(roles=roles), self.assertRaises(ValueError):
+                compile_refs(roles, **params)
+
+    def test_seedance_26_reference_formats(self) -> None:
+        for role, path, url in (
+            ("reference_audio", "sample.flac", "asset://asset-audio"),
+            ("reference_video", "shot.webm", "asset://asset-video"),
+            ("reference_video", "shot.mp4", "data:video/mp4;base64,AAAA"),
+        ):
+            job = self.video_job()
+            job["references"] = [path]
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                provider_adapters.compile_seedance_payload(
+                    job, model="doubao-seedance-2-6-261215",
+                    reference_roles=[role], reference_urls=[url],
+                )
+
     def test_seedance_2_5_task_types_compile_their_distinct_contracts(self) -> None:
         video = self.video_job(
             duration=20,

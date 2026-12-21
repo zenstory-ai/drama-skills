@@ -25,7 +25,21 @@
 
 - **必填环境变量**：`ARK_API_KEY`、`SEEDANCE_MODEL`（账号已开通的模型或接入点 Endpoint ID）。
 - **可选环境变量**：`SEEDANCE_BASE_URL`（默认 `https://ark.cn-beijing.volces.com/api/v3`）、`SEEDANCE_POLL_INTERVAL`（默认 `5` 秒）、`SEEDANCE_TIMEOUT_SECONDS`（默认 `1800` 秒）；`SEEDANCE_ALLOWED_RATIOS`、`SEEDANCE_MIN_DURATION` 与 `SEEDANCE_MAX_DURATION` 用于按当前接入点收窄画幅与时长范围（须成对配置起止秒数；未配置时回退内置合法全集 `16:9,4:3,1:1,3:4,9:16,21:9,adaptive` 与 `1–30` 秒）。
-- **任务与多模态参考**：`modality` 为 `video`，单次产出 1 个 `.mp4`。可选传 `duration`（`duration: -1` 用于自适应时长或 2.5 `edit` 沿用原视频时长）、`ratio`、`generate_audio` 与 `omni_reference_task_type`（`reference|edit|extend|auto`）。当接口配置未显式填写 `reference_roles` 时，内置默认放行 `first_frame`、`last_frame`（各最多 1 张）、`reference_image`、`reference_video` 与 `reference_audio`；当提示词尚未逐项声明 `@图片N` / `@视频N` / `@音频N` 槽位时自动追加参考范围说明，已完整声明时不再重复追加尾巴。提交后轮询 `GET /contents/generations/tasks/{id}` 并下载 `content.video_url`。
+- **任务与多模态参考**：`modality` 为 `video`，单次产出 1 个 `.mp4`。可选传 `duration`（`duration: -1` 用于自适应时长或 2.5 / 2.6 `edit` 沿用原视频时长）、`ratio`、`resolution`、`generate_audio` 与 `omni_reference_task_type`（`reference|edit|extend|auto`）。当接口配置未显式填写 `reference_roles` 时，内置默认放行 `first_frame`、`last_frame`（各最多 1 张）、`reference_image`、`reference_video` 与 `reference_audio`；当提示词尚未逐项声明 `@图片N` / `@视频N` / `@音频N` 槽位时自动追加参考范围说明，已完整声明时不再重复追加尾巴。提交后轮询 `GET /contents/generations/tasks/{id}` 并下载 `content.video_url`。
+
+### Seedance 2.6
+
+项目里用 `seedance-2.6` 选择提示词写法。运行时另设 `SEEDANCE_MODEL=doubao-seedance-2-6-261215`，或填账号已开通的接入点 ID。脚本只对上述公开型号自动应用 2.6 限制。使用接入点 ID 时，按实际规格核对分辨率和参考方式，并将 `SEEDANCE_MIN_DURATION`、`SEEDANCE_MAX_DURATION` 分别设为 `4`、`30`。
+
+以下是角色图配音色参考时的任务 `parameters`，提交前连同参考素材一起预览确认。
+
+```json
+{"duration":8,"ratio":"9:16","resolution":"1080p","generate_audio":true,"omni_reference_task_type":"reference","prompt_language":"zh-CN"}
+```
+
+- 固定时长 4–30 整秒，分辨率选 `720p`、`1080p` 或 `4k`。省略分辨率时沿用接口默认值。1080p 和 4K 输出采用 10bit HEVC，剪辑前先核对解码支持。
+- 首帧或首尾帧任务省略 `ratio` 或填 `adaptive`，不混挂普通参考图、视频或音色。全模态参考用 `reference_image`、`reference_audio`（WAV、MP3）等角色，内置任务合计最多 16 份参考，其中音频最多 10 段。
+- 参考视频要求视频 URL 或素材 ID。内置命令只将项目文件转成 Base64，不代为上传视频。编辑、延长等依赖视频的任务走外部提交，续接路线选 `relay_external`。
 
 官方文档：[火山引擎视频生成 API](https://www.volcengine.com/docs/82379/1520757)。
 

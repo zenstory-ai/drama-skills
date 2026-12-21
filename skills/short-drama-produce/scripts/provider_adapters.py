@@ -40,6 +40,9 @@ MAX_MULTIPART_BYTES = 200 * 1024 * 1024
 MAX_ERROR_BODY_BYTES = 64 * 1024
 TERMINAL_FAILURES = {"failed", "cancelled", "canceled", "timeout", "expired"}
 SEEDANCE_RATIOS = {"adaptive", "1:1", "3:4", "4:3", "9:16", "16:9", "21:9"}
+SEEDANCE_RESOLUTIONS = {"480p", "720p", "1080p", "4k"}
+# Match only the documented release. Opaque endpoint IDs carry no version.
+SEEDANCE_26_MODEL = "doubao-seedance-2-6-261215"
 SEEDANCE_REFERENCE_ROLES = {
     "first_frame": "image_url",
     "last_frame": "image_url",
@@ -47,10 +50,7 @@ SEEDANCE_REFERENCE_ROLES = {
     "reference_video": "video_url",
     "reference_audio": "audio_url",
 }
-# One opening frame and one closing frame, because each names a single position
-# in the take. Note what is deliberately absent: the sibling adapter forbids
-# mixing frame conditioning with reference conditioning, and that rule belongs
-# to that provider's reference, not to this one. Do not carry it across.
+# One opening and one closing frame. Mixing rules depend on the release.
 SEEDANCE_SINGULAR_ROLES = {"first_frame", "last_frame"}
 MINIMAX_VIDEO_RATIOS = {"adaptive", "1:1", "3:4", "4:3", "9:16", "16:9", "21:9"}
 MINIMAX_VIDEO_RESOLUTIONS = {"480P", "768P", "2K"}
@@ -449,6 +449,8 @@ def compile_seedance_payload(
     prompt, parameters = _require_job(job, "video")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("Seedance model must be explicitly configured")
+    model = model.strip()
+    is_26 = model == SEEDANCE_26_MODEL
     references = job.get("references", [])
     if not isinstance(references, list) or len(reference_urls) != len(references):
         raise ValueError("Seedance reference URLs must match job references")
@@ -461,6 +463,7 @@ def compile_seedance_payload(
         {
             "duration",
             "ratio",
+            "resolution",
             "generate_audio",
             "omni_reference_task_type",
             "prompt_language",
@@ -478,6 +481,15 @@ def compile_seedance_payload(
         minimum, maximum = (1, 30) if duration_range is None else duration_range
         if not 1 <= minimum <= maximum <= 30 or not minimum <= duration <= maximum:
             raise ValueError("Seedance duration is outside the configured model profile")
+        if is_26 and duration < 4:
+            raise ValueError("Seedance 2.6 duration must be -1 or 4 to 30 seconds")
+    resolution = parameters.get("resolution")
+    if resolution is not None:
+        if not isinstance(resolution, str) or resolution.strip().lower() not in SEEDANCE_RESOLUTIONS:
+            raise ValueError("Seedance resolution is outside the supported profile")
+        resolution = resolution.strip().lower()
+        if is_26 and resolution == "480p":
+            raise ValueError("Seedance 2.6 resolution must be 720p, 1080p or 4k")
     ratio = parameters.get("ratio")
     if ratio is not None and (
         not isinstance(ratio, str) or ratio.strip() not in SEEDANCE_RATIOS
@@ -513,6 +525,16 @@ def compile_seedance_payload(
         # `@图片N` in the prose at the wrong picture.
         counters[field] += 1
         reference_tokens.append(f"@{labels[field]}{counters[field]}")
+    if is_26:
+        if singular_seen:
+            if "first_frame" not in singular_seen:
+                raise ValueError("Seedance 2.6 last_frame requires first_frame")
+            if len(singular_seen) != len(reference_roles):
+                raise ValueError("Seedance 2.6 cannot mix frames with omni references")
+            if ratio not in (None, "adaptive"):
+                raise ValueError("Seedance 2.6 frame input requires an adaptive ratio")
+        if counters["image_url"] > 30 or counters["video_url"] > 10 or counters["audio_url"] > 10:
+            raise ValueError("Seedance 2.6 accepts up to 30 images, 10 videos and 10 audio clips")
     if task_type in {"edit", "extend"} and "reference_video" not in reference_roles:
         raise ValueError(f"Seedance {task_type} requires a reference video")
     if task_type == "edit" and (ratio != "adaptive" or duration != -1):
@@ -543,6 +565,12 @@ def compile_seedance_payload(
             "video_url": {".mp4", ".mov", ".webm"},
             "audio_url": {".wav", ".mp3", ".m4a", ".aac", ".flac", ".opus"},
         }[field]
+        if is_26 and field == "audio_url":
+            expected = {".wav", ".mp3"}
+        if is_26 and field == "video_url":
+            expected = {".mp4", ".mov"}
+            if url.startswith("data:"):
+                raise ValueError("Seedance 2.6 video references require HTTPS or an asset ID")
         if suffix not in expected:
             raise ValueError(f"Seedance {role} does not match the reference file type")
         parsed = urllib.parse.urlparse(url)
@@ -559,9 +587,11 @@ def compile_seedance_payload(
                 "Seedance reference URL must use https, the asset scheme or a base64 data URI"
             )
         content.append({"type": field, field: {"url": url}, "role": role})
-    body: dict[str, Any] = {"model": model.strip(), "content": content}
+    body: dict[str, Any] = {"model": model, "content": content}
     if ratio is not None:
         body["ratio"] = ratio
+    if resolution is not None:
+        body["resolution"] = resolution
     if duration is not None:
         body["duration"] = duration
     if generate_audio is not None:

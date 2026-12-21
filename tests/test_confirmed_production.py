@@ -228,6 +228,64 @@ class ConfirmedProductionTests(unittest.TestCase):
         )
         return preview
 
+    def test_seedance_26_card_prepares_and_compiles_a_voiced_group(self) -> None:
+        card = (
+            SUITE / "skills/short-drama-video-prompts/references/seedance-2.6.md"
+        ).read_text(encoding="utf-8")
+        profile = json.loads(re.findall(r"```json\n(.*?)\n```", card, re.S)[0])
+        group = re.findall(r"```markdown\n(## GROUP-.*?)\n```", card, re.S)[0]
+        providers = (PRODUCTION_SCRIPT.parent.parent / "references/builtin-providers.md").read_text(
+            encoding="utf-8"
+        )
+        example = providers.split("### Seedance 2.6", 1)[1]
+        params = json.loads(re.findall(r"```json\n(.*?)\n```", example, re.S)[0])
+        model = re.findall(r"SEEDANCE_MODEL=([a-z0-9-]+)", example)[0]
+        adapter = load_module("seedance_adapter", PRODUCTION_SCRIPT.with_name("provider_adapters.py"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            project_tool.configure_project(root, production_profile=profile)
+            active = project_tool.project_status(root)["video_model_profile"]
+            self.assertEqual(active, profile)
+            self.assertEqual(active["target_video_model"], "seedance-2.6")
+            self.assertEqual(active["video_prompt_dialect"], active["target_video_model"])
+            self.assertEqual(active["native_duration_seconds"], {"min": 4, "max": 30})
+            self.assertTrue(active["multi_shot_containers"])
+            self.assertIn("reference", active["supported_generation_modes"])
+            self.assertEqual(params["generate_audio"], active["audio_generation"] == "same_pass")
+            self.assertEqual(params["prompt_language"], active["video_prompt_language"])
+            self.assertEqual(params["duration"], int(re.findall(r"^- 时长：(\d+)s$", group, re.M)[0]))
+
+            source = "剧集/EP001/视频提示词.md"
+            (root / source).write_text(group, encoding="utf-8")
+            for name in ("lin.png", "lin.wav"):
+                (root / "输入" / name).write_bytes(b"fixture")
+            job = root / "group.json"
+            job.write_text(json.dumps({
+                "schema_version": "1.0",
+                "job_id": "EP001-GROUP",
+                "modality": "video",
+                "adapter": "seedance",
+                "source": source,
+                "source_entry": group.split()[1],
+                "outputs": ["剧集/EP001/制作成果/video/group.mp4"],
+                "parameters": params,
+            }), encoding="utf-8")
+            preview = production_tool.prepare_job(root, job)
+            self.assertEqual(preview["state"], "needs_confirmation")
+            self.assertEqual(preview["references"], ["输入/lin.png", "输入/lin.wav"])
+            roles = [binding["role"] for binding in preview["reference_bindings"]]
+            body = adapter.compile_seedance_payload(
+                preview, model=model, reference_roles=roles,
+                reference_urls=["asset://asset-image", "asset://asset-voice"],
+            )
+            self.assertEqual(body["model"], adapter.SEEDANCE_26_MODEL)
+            self.assertEqual(body["resolution"], "1080p")
+            self.assertEqual(body["omni_reference_task_type"], "reference")
+            self.assertEqual([item["role"] for item in body["content"][1:]],
+                             ["reference_image", "reference_audio"])
+            self.assertEqual(body["content"][0]["text"].splitlines(), re.findall(r"^> (.+)$", group, re.M))
+
     def test_kling_preview_card_round_trips_and_prepares_its_text_group(self) -> None:
         card = (
             SUITE / "skills/short-drama-video-prompts/references/kling-4.5-preview.md"
