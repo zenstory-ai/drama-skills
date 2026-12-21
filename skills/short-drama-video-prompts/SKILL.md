@@ -60,6 +60,7 @@ license: MIT
 - 运镜防冲突、现场声衔接与跨镜连续动作末帧精修：[运镜、现场声与跨镜连戏](references/camera-audio-continuity.md)
 - MiniMax H3 三段/六段结构与首帧锁图权衡：[MiniMax H3 提示词写法](references/minimax-h3.md)
 - Seedance 2.0 标记语法与三种互斥起点：[Seedance 2.0 提示词写法](references/seedance-2.0.md)
+- Seedance 2.6 首帧与音色取舍、合生示例和输出规格：[Seedance 2.6 提示词写法](references/seedance-2.6.md)
 - Seedance 2.5 时间戳分段、`任务类型` 与合生注意项：[Seedance 2.5 提示词写法](references/seedance-2.5.md)
 - Wan 3.0 自然指令、`图N` 编号与扩写开关：[Wan 3.0 提示词写法](references/wan-3.0.md)
 - 可灵 Kling 4.5 Preview 如何设置首尾帧、一次生成多个镜头和把样片转为正片：[Kling 4.5 Preview 提示词写法](references/kling-4.5-preview.md)

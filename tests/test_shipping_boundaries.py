@@ -51,6 +51,10 @@ ALLOWED_PROVIDER_URLS = {
         "https://docs.volcengine.com/docs/82379/1520757",
         "https://docs.volcengine.com/docs/82379/2607689",
     },
+    "skills/short-drama-video-prompts/references/seedance-2.6.md": {
+        "https://docs.volcengine.com/docs/ark/seedance-2-5-and-2-6",
+        "https://docs.volcengine.com/docs/ark/create-video-generation-task-api",
+    },
     "skills/short-drama-video-prompts/references/kling-4.0.md": {
         "https://kling.ai/document-api/api/usage-guide/kling-4-0.md",
         "https://kling.ai/document-api/api/video/4-0/video-omni.md",
