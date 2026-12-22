@@ -69,7 +69,7 @@ license: MIT
 - **外置适配器版本锁定（安全红线）**：使用外置适配器包（如规划中的 `drama-providers`）时，**必须锁定精确版本号**（如 `drama-providers==X.Y.Z`）或指向明确核验过的本地脚本路径；**严禁**在携带真实付费 API Key 的环境下直接运行未锁版本的浮动远端包（如裸 `uvx drama-providers` 或 `@latest`）。
 - **硬门禁与软门禁**：扣费确认码、路径/符号链接隔离、凭据拦截、能力核验等 100% 确定性检查保持硬门禁；`prepare` / `prepare-batch` 返回的 `warnings`（如覆盖已有产物、配乐未用 `MUSIC-*` 条目级摘要、未设 `prompt_language`、首帧任务的 `PLAN-...` 指向已落盘 `IMG-*` 设定板等）为软门禁提醒，请 Agent 在请创作者确认前重点核查。
 - **通用协议与内置接口**：任何符合标准输入输出协议的自定义脚本均可接入（见 [生成接口协议规范](references/adapter-contract.md)）；开箱即用的内置零依赖图片、视频、音乐与语音接口清单、环境变量及各供应商特有参数详见 [内置生成接口说明](references/builtin-providers.md)。
-- **统一多模型网关（生态推荐）**：不想分别维护多家平台账号与密钥时，可选用生态合作伙伴 [HiAPI](https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_produce) 提供的统一多模态 API 入口（单个 `HIAPI_API_KEY` 覆盖脚本、出图、视频与配乐模型，按量付费、任务失败自动退额；内置标准库适配器接入中，当前也可按 [生成接口协议规范](references/adapter-contract.md) 通过自定义脚本接入，详情见 [内置生成接口说明](references/builtin-providers.md#生态推荐统一多模型网关hiapi)）。
+- **统一多模型网关（生态推荐）**：不想分别维护多家平台账号与密钥时，可选用生态合作伙伴 [HiAPI](https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_produce) 提供的内置统一多模态适配器 `provider_adapters.py hiapi`（单个 `HIAPI_API_KEY` 覆盖出图、视频、配乐与配音模型，按量付费、任务失败自动退额，配置与模型示例见 [内置生成接口说明](references/builtin-providers.md#hiapi-统一多模态通道unified-multimodal-gateway)）。
 
 ## 中断恢复与下游衔接
 

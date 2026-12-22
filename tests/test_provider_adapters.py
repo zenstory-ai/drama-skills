@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import io
 import importlib.util
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -3205,6 +3208,97 @@ class HiAPIAdapterTests(unittest.TestCase):
                 prod_mod.job_status(proj, job_id="EP001-HIAPI-001")["state"],
                 "confirmed",
             )
+
+    def test_hiapi_sends_explicit_user_agent_and_upload_http_error_preserves_submitted_false(
+        self,
+    ) -> None:
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ref = root / "ref.png"
+            ref.write_bytes(png)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            handle_path = root / "handle.json"
+
+            # 1. HTTP error during free /v1/uploads pre-upload must keep submitted=False.
+            def fail_upload(request, timeout=None):  # type: ignore[no-untyped-def]
+                headers = {k.casefold(): v for k, v in request.header_items()}
+                self.assertEqual(headers.get("user-agent"), provider_adapters.ADAPTER_USER_AGENT)
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    429,
+                    "Too Many Requests",
+                    hdrs={},  # type: ignore[arg-type]
+                    fp=io.BytesIO(b'{"error_code":"RATE_LIMITED"}'),
+                )
+
+            job = self.make_job(
+                "image",
+                references=["ref.png"],
+                parameters={"model": "seedream-5.5"},
+                project_root=str(root),
+                output_root=str(out_dir),
+                handle_path=str(handle_path),
+            )
+            env = {
+                "HIAPI_API_KEY": "sk-test",
+                "HIAPI_POLL_INTERVAL": "0.1",
+                "HIAPI_TIMEOUT_SECONDS": "30",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                provider_adapters.urllib.request, "urlopen", fail_upload
+            ):
+                with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
+                    provider_adapters._run_hiapi(job)
+            self.assertFalse(ctx.exception.submitted)
+            self.assertEqual(ctx.exception.http_status, 429)
+            self.assertFalse(handle_path.exists())
+
+            # 2. All outbound requests (upload, create task, poll, CDN download) send explicit User-Agent.
+            seen_user_agents: list[tuple[str, str | None]] = []
+
+            class FakeResp:
+                def __init__(self, payload: bytes) -> None:
+                    self._payload = payload
+                    self.headers: dict[str, str] = {}
+
+                def __enter__(self) -> "FakeResp":
+                    return self
+
+                def __exit__(self, *_: object) -> None:
+                    return None
+
+                def read(self, *_: object) -> bytes:
+                    data, self._payload = self._payload, b""
+                    return data
+
+            def ok_urlopen(request, timeout=None):  # type: ignore[no-untyped-def]
+                self.assertIsInstance(request, urllib.request.Request)
+                headers = {k.casefold(): v for k, v in request.header_items()}
+                seen_user_agents.append((request.full_url, headers.get("user-agent")))
+                if request.full_url.endswith("/v1/uploads"):
+                    return FakeResp(b'{"url":"https://cdn.hiapi.sh/u/1.png"}')
+                if request.full_url.endswith("/v1/tasks"):
+                    return FakeResp(b'{"code":200,"data":{"taskId":"tk-hiapi-01UA0001"}}')
+                if "/v1/tasks/tk-hiapi-01UA0001" in request.full_url:
+                    return FakeResp(
+                        b'{"code":200,"data":{"status":"success","output":[{"type":"image","url":"https://cdn.hiapi.sh/o/1.png"}]}}'
+                    )
+                if request.full_url == "https://cdn.hiapi.sh/o/1.png":
+                    return FakeResp(png)
+                raise AssertionError(f"unexpected URL: {request.full_url}")
+
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                provider_adapters.urllib.request, "urlopen", ok_urlopen
+            ):
+                path, task_id = provider_adapters._run_hiapi(job)
+            self.assertEqual(task_id, "tk-hiapi-01UA0001")
+            assert isinstance(path, Path)
+            self.assertEqual(path.read_bytes(), png)
+            self.assertEqual(len(seen_user_agents), 4)
+            for url, ua in seen_user_agents:
+                self.assertEqual(ua, provider_adapters.ADAPTER_USER_AGENT, f"missing User-Agent on {url}")
 
 
 if __name__ == "__main__":

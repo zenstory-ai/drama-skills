@@ -33,6 +33,7 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 SEEDANCE_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 MINIMAX_BASE_URL = "https://api.minimax.io/v1"
 MINIMAX_VIDEO_BASE_URL = "https://api.minimax.io/v2"
+ADAPTER_USER_AGENT = "drama-skills-provider-adapter/1.0"
 HIAPI_BASE_URL = "https://api.hiapi.sh"
 HIAPI_MODALITIES = frozenset({"image", "video", "music", "tts"})
 HIAPI_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -284,7 +285,12 @@ def _provider_code(document: object) -> str | None:
     return _safe_token(document.get("code"))
 
 
-def _http_failure(provider: str, error: urllib.error.HTTPError) -> AdapterFailure:
+def _http_failure(
+    provider: str,
+    error: urllib.error.HTTPError,
+    *,
+    submitted: bool = True,
+) -> AdapterFailure:
     status = error.code
     try:
         raw = error.read(MAX_ERROR_BODY_BYTES + 1)
@@ -312,6 +318,7 @@ def _http_failure(provider: str, error: urllib.error.HTTPError) -> AdapterFailur
             dict(error.headers.items()) if error.headers is not None else {}
         ),
         retryable=status == 429 or 500 <= status <= 599,
+        submitted=submitted,
     )
 
 
@@ -1594,6 +1601,7 @@ def _request_json(
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(url, data=data, method=method)  # noqa: S310  # HTTPS enforced by _base_url
     request.add_header("Authorization", f"Bearer {token}")
+    request.add_header("User-Agent", ADAPTER_USER_AGENT)
     if body is not None:
         request.add_header("Content-Type", "application/json")
     if extra_headers:
@@ -1964,7 +1972,10 @@ def _download(
     path = _output_root(job) / (stem + Path(target).suffix.casefold())
     size = 0
     try:
-        with urllib.request.urlopen(url, timeout=180) as response, path.open("xb") as handle:  # noqa: S310  # HTTPS checked above
+        download_request = urllib.request.Request(  # noqa: S310  # HTTPS checked above
+            url, headers={"User-Agent": ADAPTER_USER_AGENT}, method="GET"
+        )
+        with urllib.request.urlopen(download_request, timeout=180) as response, path.open("xb") as handle:  # noqa: S310  # HTTPS checked above
             while chunk := response.read(1024 * 1024):
                 size += len(chunk)
                 if size > MAX_OUTPUT_BYTES:
@@ -2567,12 +2578,13 @@ def _upload_hiapi_media(
         f"{base}/v1/uploads", data=encoded, method="POST"
     )
     request.add_header("Authorization", f"Bearer {token}")
+    request.add_header("User-Agent", ADAPTER_USER_AGENT)
     request.add_header("Content-Type", content_type)
     try:
         with urllib.request.urlopen(request, timeout=180) as response:  # noqa: S310  # HTTPS enforced by _base_url
             raw = response.read(MAX_JSON_RESPONSE + 1)
     except urllib.error.HTTPError as exc:
-        raise _http_failure("hiapi", exc) from exc
+        raise _http_failure("hiapi", exc, submitted=False) from exc
     except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as exc:
         if _is_timeout_error(exc):
             raise AdapterFailure(
