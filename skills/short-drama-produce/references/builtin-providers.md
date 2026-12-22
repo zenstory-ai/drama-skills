@@ -85,6 +85,36 @@
 - `MINIMAX_BASE_URL`：指向国内站主机 `api.minimaxi.com` 的 `/v1` 接口
 - `MINIMAX_VIDEO_BASE_URL`：指向国内站主机 `api.minimaxi.com` 的 `/v2` 接口
 
+## HiAPI 统一多模态通道（Unified Multimodal Gateway）
+
+HiAPI 提供单一 API Key 与统一的 `/v1/tasks` 异步任务协议，一套配置即可路由图片、视频、配乐与语音模型（One API key, unified `/v1/tasks` async API for image, video, music, and TTS models）。
+
+```json
+{"command": ["python3", "<SKILL_DIR>/scripts/provider_adapters.py", "hiapi"], "timeout_seconds": 3600}
+```
+
+当视频任务需要使用音色参考（`reference_audio`）或限定特定参考角色时，按 [生成接口协议规范](adapter-contract.md) 在接口配置中显式声明能力（例如面向全模态视频模型时声明 `"audio_capable": true` 与 `"reference_roles"`）：
+
+```json
+{
+  "command": ["python3", "<SKILL_DIR>/scripts/provider_adapters.py", "hiapi"],
+  "timeout_seconds": 3600,
+  "audio_capable": true,
+  "reference_roles": ["first_frame", "last_frame", "reference_image", "reference_video", "reference_audio"]
+}
+```
+
+- **获取 API Key（Get an API Key）**：通过 [HiAPI × drama-skills 专属通道](https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_doc) 注册账号并在控制台创建 Key，写入环境变量 `HIAPI_API_KEY`（严禁写入项目目录或接口配置文件）。
+- **必填环境变量**：`HIAPI_API_KEY`；模型 ID 须显式配置（代码不硬编码任何模型版本），解析优先级为 `parameters.model` > 按模态环境变量（`HIAPI_IMAGE_MODEL` / `HIAPI_VIDEO_MODEL` / `HIAPI_MUSIC_MODEL` / `HIAPI_TTS_MODEL`）> `HIAPI_MODEL`，均缺失时在发包前安全失败（`submitted: false`，不核销确认码）。
+- **可选环境变量**：`HIAPI_BASE_URL`（HTTPS 地址覆盖，默认 `https://api.hiapi.sh`）、`HIAPI_POLL_INTERVAL`（轮询间隔秒数，默认 `5` 秒）、`HIAPI_TIMEOUT_SECONDS`（轮询超时秒数，默认 `1800` 秒）。
+- **任务、参考素材与轮询**：支持 `image`（单次 1–16 张，`.png`/`.jpg`/`.jpeg`/`.webp`）、`video`（`.mp4`/`.mov`/`.webm`）、`music` 与 `tts`（`.mp3`/`.wav`/`.flac`/`.m4a`/`.aac`/`.opus`）。带本地参考素材时，先经 `POST /v1/uploads` 免费上传为 24 小时临时 HTTPS URL，再按目标模型字段规范写入 `input`（如图片模型 `image_urls` / `image_input`、首尾帧 `first_frame_url` / `last_frame_url` 或 Kling `start_image_url` / `end_image_url`、全模态参考 `reference_image_urls` / `reference_video_urls` / `reference_audio_urls`），自动把 `ratio` 映射为 `aspect_ratio`、`format` 映射为 `audio_format`/`output_format`，并支持可选顶层 `route`、`storage`（`temp`/`persistent`）及透传模型专属字段的 `parameters.input`。提交 `POST /v1/tasks`（自动将 `run_id` 作为 `Idempotency-Key` 防重扣费）后立即落盘 `handle_path` 以便 `collect` 断连恢复，轮询 `GET /v1/tasks/{taskId}`（`queued` / `handling` / `archiving` → `success` / `fail`）并按模态类型筛出主产物下载至临时中转目录。
+- **常用模型 ID 示例（以在线目录为准，请通过配置显式指定）**：
+  - 图片（`image`）：`seedream-5.5`、`nano-banana-3`、`gpt-image-2.6-flare/text-to-image`、`gpt-image-2.6-flare/image-to-image`
+  - 视频（`video`）：`seedance-2.6/text-to-video`、`seedance-2.6/image-to-video`、`seedance-2.6/reference-to-video`、`kling-4.5-preview/image-to-video`、`veo-3.1/image-to-video`、`happywan-prime/reference-to-video`
+  - 音乐 / 语音（`music` / `tts`）：`minimax-music-2.6`、`minimax-music-1.5`、`eleven-v4`、`qwen-audio-3.1-tts-flash`
+
+官方文档：[HiAPI 媒体生成异步 API 指南](https://hiapi.ai/en/docs/api-guides/media-generation)、[创建任务接口](https://hiapi.ai/en/docs/api-references/media-generation/create-task)、[在线模型目录 JSON](https://hiapi.ai/docs/models.json)。
+
 ## v2.0 适配器外置路线图（Externalization Roadmap）
 
 - **v1.x（当前）**：`provider_adapters.py` 继续随技能内置，保持零第三方依赖与开箱即用；同时 `production_tool.py` 已优先读取配置文件中的 `reference_roles` / `audio_capable` 能力声明，不再把能力判断绑定在 `provider_adapters.py` 文件名上。

@@ -17,6 +17,7 @@ ALLOWED_PROVIDER_URLS = {
         "https://ark.cn-beijing.volces.com/api/v3",
         "https://api.minimax.io/v1",
         "https://api.minimax.io/v2",
+        "https://api.hiapi.sh",
     },
     "skills/short-drama-produce/references/builtin-providers.md": {
         "https://ark.cn-beijing.volces.com/api/v3",
@@ -29,6 +30,11 @@ ALLOWED_PROVIDER_URLS = {
         "https://platform.minimax.io/docs/api-reference/speech-t2a-http",
         "https://api.minimax.io/v2",
         "https://platform.minimax.io/docs/api-reference/video-generation-v2-create",
+        "https://api.hiapi.sh",
+        "https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_doc",
+        "https://hiapi.ai/en/docs/api-guides/media-generation",
+        "https://hiapi.ai/en/docs/api-references/media-generation/create-task",
+        "https://hiapi.ai/docs/models.json",
     },
     # The optional Remotion subtitle route names its own project so the licence
     # question has somewhere to be answered. It is documentation, not an endpoint
