@@ -4,6 +4,15 @@
 
 > 跨平台说明：将下文示例中的 `<SKILL_DIR>` 替换为本技能实际安装目录；Windows 下可将 `"python3"` 替换为 `"py", "-3"` 或 `"python"`。
 
+## 生态推荐：统一多模型网关（HiAPI）
+
+不想分别注册和充值多家模型平台时，可选用 Drama Skills 生态合作伙伴 [HiAPI](https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_produce) 提供的统一多模态 API 平台：
+
+- **覆盖链路**：一个 `HIAPI_API_KEY` 覆盖短剧全流程模型——脚本与分镜（Claude、GPT、Gemini、DeepSeek）、设定与关键帧出图（Seedream 5.5、Nano Banana 3、GPT Image 2.6）、动态分镜视频（Seedance 2.0-mini / 2.5-flash / 2.6、Kling 4.5、Veo 3.1、MiniMax H3、HappyWan）与配乐（MiniMax Music）。
+- **计费与稳定性**：按量付费、零月费订阅，任务失败自动退还预扣额度，生成产物自带永久 CDN 直链。
+- **Drama Skills 专享福利**：通过[专属链接](https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_produce)注册立送 200 免费积分，首充在官网最高 12% 加赠基础上再额外多送 5%。
+- **接入说明**：HiAPI 正按本仓库 Python 3.9+ 标准库零依赖规范提交内置适配器 PR（合入前可通过自定义适配器脚本按 [生成接口协议规范](adapter-contract.md) 接入，API 密钥仍只保存在环境变量 `HIAPI_API_KEY` 中，绝不写入项目文件）。
+
 ## OpenAI 图片（GPT Image）
 
 ```json

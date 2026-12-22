@@ -27,9 +27,25 @@
   <a href="./LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/License-MIT-1F6FEB?style=flat-square"></a>
 </p>
 
-<p align="center">
-  <a href="https://t.me/+CZmsmvWIhb4zZTNl"><img alt="Telegram 交流群" src="https://img.shields.io/badge/Telegram%20%E4%BA%A4%E6%B5%81%E7%BE%A4-26A5E4?style=for-the-badge&logo=telegram&logoColor=white"></a>
-</p>
+<table>
+  <tr>
+    <td align="center" width="168">
+      <a href="https://hiapi.ai/invite/drama-skills?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=drama-skills&amp;utm_content=readme_zh">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hiapi-logo-dark.png" />
+          <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hiapi-logo-light.png" />
+          <img src="./docs/assets/hiapi-logo-light.png" alt="HiAPI" width="140" />
+        </picture>
+      </a><br />
+      <sub>官方赞助商</sub>
+    </td>
+    <td align="left">
+      <strong>HiAPI｜AI 短剧全链路模型 API：一个 Key 搞定写剧本、出图、生视频与配乐</strong><br />
+      写剧本/拆分镜覆盖 Claude、GPT、Gemini、DeepSeek；定妆出图有 Seedream 5.5（低至 &#36;0.0156/张）、Nano Banana 3（低至 &#36;0.0286/张）；动态视频覆盖 Seedance 2.0-mini（低至 &#36;0.0177/秒）、Seedance 2.6、Kling 4.5、Veo 3.1、MiniMax H3 与 HappyWan，另含 MiniMax 配乐。按量付费无月费，<strong>任务失败自动退额</strong>，自带永久 CDN 直链。<br />
+      🎁 <strong>Drama Skills 专享</strong>：通过<a href="https://hiapi.ai/invite/drama-skills?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=drama-skills&amp;utm_content=readme_zh">专属链接</a>注册立送 <strong>200 免费积分</strong>，首充在官网最高 12% 加赠基础上<strong>再多送 5%</strong>！
+    </td>
+  </tr>
+</table>
 
 ## 这是什么
 

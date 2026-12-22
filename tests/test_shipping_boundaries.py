@@ -19,7 +19,11 @@ ALLOWED_PROVIDER_URLS = {
         "https://api.minimax.io/v2",
         "https://api.hiapi.sh",
     },
+    "skills/short-drama-produce/SKILL.md": {
+        "https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_produce",
+    },
     "skills/short-drama-produce/references/builtin-providers.md": {
+        "https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_produce",
         "https://ark.cn-beijing.volces.com/api/v3",
         "https://www.volcengine.com/docs/82379/1520757",
         "https://api.openai.com/v1",

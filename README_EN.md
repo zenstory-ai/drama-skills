@@ -1,4 +1,4 @@
-<!-- Last synced with README.md: 2026-11-24 -->
+<!-- Last synced with README.md: 2026-12-22 -->
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/zenstory-ai/zenstory/main/apps/web/public/brand/zenstory-ai-mark.svg" alt="" width="76" height="76">
@@ -29,9 +29,25 @@
   <a href="./LICENSE"><img alt="License MIT" src="https://img.shields.io/badge/License-MIT-1F6FEB?style=flat-square"></a>
 </p>
 
-<p align="center">
-  <a href="https://t.me/+CZmsmvWIhb4zZTNl"><img alt="Telegram group" src="https://img.shields.io/badge/Telegram%20Group-26A5E4?style=for-the-badge&logo=telegram&logoColor=white"></a>
-</p>
+<table>
+  <tr>
+    <td align="center" width="168">
+      <a href="https://hiapi.ai/invite/drama-skills?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=drama-skills&amp;utm_content=readme_en">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/hiapi-logo-dark.png" />
+          <source media="(prefers-color-scheme: light)" srcset="./docs/assets/hiapi-logo-light.png" />
+          <img src="./docs/assets/hiapi-logo-light.png" alt="HiAPI" width="140" />
+        </picture>
+      </a><br />
+      <sub>Sponsor</sub>
+    </td>
+    <td align="left">
+      <strong>HiAPI | One API Key for the Entire AI Short-Drama Pipeline — Scripts, Images, Video &amp; Music</strong><br />
+      Power scripts with Claude, GPT, Gemini &amp; DeepSeek; keyframes with Seedream 5.5 (from &#36;0.0156/img) &amp; Nano Banana 3 (from &#36;0.0286/img); video with Seedance 2.0-mini (from &#36;0.0177/s), Seedance 2.6, Kling 4.5, Veo 3.1, MiniMax H3 &amp; HappyWan; plus MiniMax Music. Pay as you go with zero subscriptions, <strong>auto-refunds on failed tasks</strong>, and permanent CDN links.<br />
+      🎁 <strong>Drama Skills Exclusive</strong>: Sign up via <a href="https://hiapi.ai/invite/drama-skills?utm_source=github&amp;utm_medium=sponsor&amp;utm_campaign=drama-skills&amp;utm_content=readme_en">this link</a> for <strong>200 free credits</strong> + an <strong>extra 5% first-top-up bonus</strong> (on top of up to 12% standard bonus).
+    </td>
+  </tr>
+</table>
 
 ## What it is
 
