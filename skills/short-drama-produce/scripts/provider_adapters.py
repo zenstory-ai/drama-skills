@@ -33,6 +33,60 @@ OPENAI_BASE_URL = "https://api.openai.com/v1"
 SEEDANCE_BASE_URL = "https://ark.cn-beijing.volces.com/api/v3"
 MINIMAX_BASE_URL = "https://api.minimax.io/v1"
 MINIMAX_VIDEO_BASE_URL = "https://api.minimax.io/v2"
+ADAPTER_USER_AGENT = "drama-skills-provider-adapter/1.0"
+HIAPI_BASE_URL = "https://api.hiapi.sh"
+HIAPI_MODALITIES = frozenset({"image", "video", "music", "tts"})
+HIAPI_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+HIAPI_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".webm"})
+HIAPI_AUDIO_EXTENSIONS = frozenset({".mp3", ".wav", ".flac", ".m4a", ".aac", ".opus"})
+HIAPI_OUTPUT_EXTENSIONS: dict[str, frozenset[str]] = {
+    "image": HIAPI_IMAGE_EXTENSIONS,
+    "video": HIAPI_VIDEO_EXTENSIONS,
+    "music": HIAPI_AUDIO_EXTENSIONS,
+    "tts": HIAPI_AUDIO_EXTENSIONS,
+}
+HIAPI_OUTPUT_TYPES: dict[str, str] = {
+    "image": "image",
+    "video": "video",
+    "music": "audio",
+    "tts": "audio",
+}
+HIAPI_AUXILIARY_OUTPUT_TYPES = frozenset({"first_frame", "last_frame", "thumbnail"})
+HIAPI_POLL_PENDING = frozenset({"queued", "handling", "archiving"})
+HIAPI_RETRYABLE_ERROR_CODES = frozenset(
+    {
+        "RATE_LIMITED",
+        "TEMPORARILY_UNAVAILABLE",
+        "TASK_TIMEOUT",
+        "STORAGE_UNAVAILABLE",
+    }
+)
+HIAPI_FORBIDDEN_INPUT_KEYS = frozenset(
+    {
+        "callback",
+        "callback_url",
+        "webhook",
+        "webhook_url",
+        "notify",
+        "notify_url",
+    }
+)
+HIAPI_MODALITY_MODEL_ENVS: dict[str, str] = {
+    "image": "HIAPI_IMAGE_MODEL",
+    "video": "HIAPI_VIDEO_MODEL",
+    "music": "HIAPI_MUSIC_MODEL",
+    "tts": "HIAPI_TTS_MODEL",
+}
+HIAPI_UPLOAD_LIMITS: dict[str, int] = {
+    "image": 10 * 1024 * 1024,
+    "audio": 20 * 1024 * 1024,
+    "video": 50 * 1024 * 1024,
+}
+HIAPI_VIDEO_FIRST_FRAME_ROLES = frozenset({"first_frame", "start_frame"})
+HIAPI_VIDEO_LAST_FRAME_ROLES = frozenset({"last_frame", "end_frame"})
+HIAPI_VIDEO_REF_ROLES = frozenset({"reference_video", "continuity_video"})
+HIAPI_AUDIO_REF_ROLES = frozenset({"reference_audio"})
+HIAPI_FIELD_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}")
 MAX_JSON_RESPONSE = 128 * 1024 * 1024
 MAX_OUTPUT_BYTES = 512 * 1024 * 1024
 MAX_REFERENCE_BYTES = 50 * 1024 * 1024
@@ -199,7 +253,13 @@ def _safe_token(value: object) -> str | None:
 
 def _request_id(headers: Mapping[str, Any]) -> str | None:
     folded = {str(key).casefold(): value for key, value in headers.items()}
-    for name in ("x-request-id", "x-tt-logid", "x-trace-id", "trace-id"):
+    for name in (
+        "x-request-id",
+        "x-oneapi-request-id",
+        "x-tt-logid",
+        "x-trace-id",
+        "trace-id",
+    ):
         value = _safe_token(folded.get(name))
         if value is not None:
             return value
@@ -219,10 +279,18 @@ def _provider_code(document: object) -> str | None:
         value = _safe_token(base_resp.get("status_code"))
         if value not in {None, "0"}:
             return value
+    error_code = _safe_token(document.get("error_code"))
+    if error_code is not None:
+        return error_code
     return _safe_token(document.get("code"))
 
 
-def _http_failure(provider: str, error: urllib.error.HTTPError) -> AdapterFailure:
+def _http_failure(
+    provider: str,
+    error: urllib.error.HTTPError,
+    *,
+    submitted: bool = True,
+) -> AdapterFailure:
     status = error.code
     try:
         raw = error.read(MAX_ERROR_BODY_BYTES + 1)
@@ -250,6 +318,7 @@ def _http_failure(provider: str, error: urllib.error.HTTPError) -> AdapterFailur
             dict(error.headers.items()) if error.headers is not None else {}
         ),
         retryable=status == 429 or 500 <= status <= 599,
+        submitted=submitted,
     )
 
 
@@ -1165,6 +1234,327 @@ def compile_minimax_music_payload(
     return body
 
 
+def _resolve_hiapi_model(
+    parameters: dict[str, Any],
+    *,
+    modality: str,
+    explicit: str | None = None,
+) -> str:
+    """Resolve HiAPI model ID: parameters.model > explicit > HIAPI_<MODALITY>_MODEL > HIAPI_MODEL."""
+    raw_param = parameters.pop("model", None)
+    if raw_param is not None:
+        if not isinstance(raw_param, str) or not raw_param.strip():
+            raise ValueError("HiAPI model must be a non-empty string")
+        return raw_param.strip()
+    if explicit is not None:
+        if not isinstance(explicit, str) or not explicit.strip():
+            raise ValueError("HiAPI model must be a non-empty string")
+        return explicit.strip()
+    modality_env = HIAPI_MODALITY_MODEL_ENVS[modality]
+    for env_name in (modality_env, "HIAPI_MODEL"):
+        env_value = (os.environ.get(env_name) or "").strip()
+        if env_value:
+            return env_value
+    raise ValueError(
+        "HiAPI model must be explicitly configured via "
+        f"parameters.model, {modality_env}, or HIAPI_MODEL"
+    )
+
+
+def _hiapi_validate_reference_url(url: str) -> None:
+    if not isinstance(url, str) or not url:
+        raise ValueError("HiAPI reference URL must be non-empty")
+    parsed = urllib.parse.urlparse(url)
+    if (parsed.scheme == "https" and parsed.netloc) or (
+        parsed.scheme == "asset" and parsed.netloc.startswith("asset-") and not parsed.path
+    ):
+        return
+    raise ValueError("HiAPI reference URL must use https or the asset scheme")
+
+
+def _hiapi_reference_roles(
+    job: Mapping[str, Any],
+    *,
+    modality: str,
+    reference_roles: Sequence[str],
+) -> list[str]:
+    references = job.get("references", [])
+    if not references:
+        if reference_roles:
+            raise ValueError("HiAPI reference roles must match job references")
+        return []
+    if reference_roles:
+        if len(reference_roles) != len(references):
+            raise ValueError("HiAPI reference roles must match job references")
+        return [str(role).strip() for role in reference_roles]
+    bindings = job.get("reference_bindings", [])
+    if isinstance(bindings, list) and len(bindings) == len(references):
+        roles: list[str] = []
+        for binding in bindings:
+            role = binding.get("role") if isinstance(binding, Mapping) else None
+            if not isinstance(role, str) or not role.strip():
+                raise ValueError("HiAPI reference binding role must be non-empty")
+            roles.append(role.strip())
+        return roles
+    if modality == "image":
+        return ["reference_image"] * len(references)
+    if modality in {"music", "tts"}:
+        return ["reference_audio"] * len(references)
+    raise ValueError(
+        "HiAPI video references require matching reference_bindings or explicit reference_roles"
+    )
+
+
+def _hiapi_media_kind_for_role(role: str, *, modality: str) -> str:
+    if role in HIAPI_AUDIO_REF_ROLES:
+        return "audio"
+    if role in HIAPI_VIDEO_REF_ROLES:
+        return "video"
+    if modality in {"music", "tts"}:
+        return "audio"
+    return "image"
+
+
+def compile_hiapi_payload(
+    job: Mapping[str, Any],
+    *,
+    model: str | None = None,
+    reference_urls: Sequence[str] = (),
+    reference_roles: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Compile an image, video, music, or tts job into HiAPI's ``POST /v1/tasks`` body.
+
+    No model version is hardcoded: callers must specify the target model via
+    ``parameters.model``, the ``model`` argument, ``HIAPI_<MODALITY>_MODEL``,
+    or ``HIAPI_MODEL``.
+    """
+    if not isinstance(job, Mapping):
+        raise ValueError("adapter input must be an object")
+    modality = job.get("modality")
+    if not isinstance(modality, str) or modality not in HIAPI_MODALITIES:
+        raise ValueError(
+            "HiAPI adapter requires an image, video, music, or tts job"
+        )
+    max_outputs = 16 if modality == "image" else 1
+    prompt, parameters = _require_job(job, modality, max_outputs=max_outputs)
+
+    allowed_exts = HIAPI_OUTPUT_EXTENSIONS[modality]
+    for target in job["outputs"]:
+        if Path(target).suffix.casefold() not in allowed_exts:
+            raise ValueError(
+                f"unsupported HiAPI {modality} output extension: {Path(target).suffix or '(none)'}"
+            )
+
+    resolved_model = _resolve_hiapi_model(
+        parameters, modality=modality, explicit=model
+    )
+    prompt_language = _pop_prompt_language(parameters)
+
+    route = parameters.pop("route", None)
+    if route is not None:
+        if not isinstance(route, str) or not route.strip():
+            raise ValueError("HiAPI route must be a non-empty string")
+        route = route.strip()
+        if route == "default":
+            route = None
+
+    storage = parameters.pop("storage", None)
+    if storage is not None and storage not in {"temp", "persistent"}:
+        raise ValueError("HiAPI storage must be 'temp' or 'persistent'")
+
+    reference_field = parameters.pop("reference_field", None)
+    if reference_field is not None and (
+        not isinstance(reference_field, str)
+        or HIAPI_FIELD_NAME_RE.fullmatch(reference_field) is None
+    ):
+        raise ValueError("HiAPI reference_field must be a valid field identifier")
+
+    raw_extra_input = parameters.pop("input", None)
+    extra_input: dict[str, Any] = {}
+    if raw_extra_input is not None:
+        if not isinstance(raw_extra_input, Mapping):
+            raise ValueError("HiAPI parameters.input must be an object")
+        for key, value in raw_extra_input.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("HiAPI input keys must be non-empty strings")
+            if key.casefold() in HIAPI_FORBIDDEN_INPUT_KEYS:
+                raise ValueError(
+                    f"HiAPI input must not contain callback/webhook field: {key}"
+                )
+            extra_input[key] = value
+
+    for key in list(parameters):
+        if key.casefold() in HIAPI_FORBIDDEN_INPUT_KEYS:
+            raise ValueError(
+                f"HiAPI parameters must not contain callback/webhook field: {key}"
+            )
+
+    if parameters.get("lyrics_optimizer") or extra_input.get("lyrics_optimizer"):
+        raise ValueError("HiAPI lyrics_optimizer is forbidden for confirmed production")
+
+    references = job.get("references", [])
+    if not isinstance(references, list) or len(reference_urls) != len(references):
+        raise ValueError("HiAPI reference URLs must match job references")
+    roles = _hiapi_reference_roles(
+        job, modality=modality, reference_roles=reference_roles
+    )
+    for url in reference_urls:
+        _hiapi_validate_reference_url(url)
+
+    task_input: dict[str, Any] = {}
+
+    ratio = parameters.pop("ratio", None)
+    if ratio is not None:
+        if "aspect_ratio" in parameters or "aspect_ratio" in extra_input:
+            raise ValueError("use either ratio or aspect_ratio")
+        if not isinstance(ratio, str) or not ratio.strip():
+            raise ValueError("HiAPI ratio must be a non-empty string")
+        task_input["aspect_ratio"] = ratio.strip()
+
+    width = parameters.pop("width", None)
+    height = parameters.pop("height", None)
+    if (width is None) != (height is None):
+        raise ValueError("use both width and height together")
+    if width is not None:
+        if "size" in parameters or "size" in extra_input:
+            raise ValueError("use either width/height or size")
+        if (
+            isinstance(width, bool)
+            or isinstance(height, bool)
+            or not isinstance(width, int)
+            or not isinstance(height, int)
+            or width <= 0
+            or height <= 0
+        ):
+            raise ValueError("HiAPI width and height must be positive integers")
+        task_input["size"] = f"{width}x{height}"
+
+    fmt = parameters.pop("format", None)
+    if fmt is not None:
+        if not isinstance(fmt, str) or not fmt.strip():
+            raise ValueError("HiAPI format must be a non-empty string")
+        if modality in {"music", "tts"}:
+            if "audio_format" not in parameters and "audio_format" not in extra_input:
+                task_input["audio_format"] = fmt.strip()
+        elif "output_format" not in parameters and "output_format" not in extra_input:
+            task_input["output_format"] = fmt.strip()
+
+    for key, value in parameters.items():
+        task_input[key] = value
+    task_input.update(extra_input)
+
+    model_lower = resolved_model.casefold()
+    reference_tokens: list[str] = []
+    if modality == "video" and model_lower.startswith("seedance") and roles:
+        counters = {"image": 0, "video": 0, "audio": 0}
+        labels = {"image": "图片", "video": "视频", "audio": "音频"}
+        for role in roles:
+            kind = _hiapi_media_kind_for_role(role, modality=modality)
+            counters[kind] += 1
+            reference_tokens.append(f"@{labels[kind]}{counters[kind]}")
+
+    compiled_prompt = _prompt_with_reference_contract(
+        prompt,
+        job,
+        prompt_language=prompt_language,
+        reference_tokens=reference_tokens,
+    )
+    if modality == "tts":
+        if "dialogue_turns" not in task_input:
+            task_input.setdefault("text", compiled_prompt)
+    else:
+        task_input.setdefault("prompt", compiled_prompt)
+
+    if reference_urls:
+        if modality == "image":
+            for ref in references:
+                if Path(str(ref)).suffix.casefold() not in HIAPI_IMAGE_EXTENSIONS:
+                    raise ValueError(
+                        "HiAPI image references must be supported image files"
+                    )
+            target_field = reference_field or (
+                "image_input" if model_lower.startswith("nano-banana") else "image_urls"
+            )
+            if target_field == "image_url":
+                if len(reference_urls) != 1:
+                    raise ValueError("HiAPI image_url accepts exactly one reference image")
+                task_input.setdefault(target_field, reference_urls[0])
+            else:
+                task_input.setdefault(target_field, list(reference_urls))
+        elif modality == "video":
+            first_frame_url: str | None = None
+            last_frame_url: str | None = None
+            ref_images: list[str] = []
+            ref_videos: list[str] = []
+            ref_audios: list[str] = []
+            for ref, url, role in zip(references, reference_urls, roles):
+                suffix = Path(str(ref)).suffix.casefold()
+                if role in HIAPI_VIDEO_FIRST_FRAME_ROLES:
+                    if first_frame_url is not None:
+                        raise ValueError("HiAPI accepts at most one first_frame reference")
+                    if suffix not in HIAPI_IMAGE_EXTENSIONS:
+                        raise ValueError("HiAPI first_frame reference must be an image file")
+                    first_frame_url = url
+                elif role in HIAPI_VIDEO_LAST_FRAME_ROLES:
+                    if last_frame_url is not None:
+                        raise ValueError("HiAPI accepts at most one last_frame reference")
+                    if suffix not in HIAPI_IMAGE_EXTENSIONS:
+                        raise ValueError("HiAPI last_frame reference must be an image file")
+                    last_frame_url = url
+                elif role in HIAPI_VIDEO_REF_ROLES:
+                    if suffix not in HIAPI_VIDEO_EXTENSIONS:
+                        raise ValueError("HiAPI reference_video must be a supported video file")
+                    ref_videos.append(url)
+                elif role in HIAPI_AUDIO_REF_ROLES:
+                    if suffix not in HIAPI_AUDIO_EXTENSIONS:
+                        raise ValueError("HiAPI reference_audio must be a supported audio file")
+                    ref_audios.append(url)
+                else:
+                    if suffix not in HIAPI_IMAGE_EXTENSIONS:
+                        raise ValueError(
+                            f"HiAPI {role} reference must be a supported image file"
+                        )
+                    ref_images.append(url)
+
+            if last_frame_url is not None and first_frame_url is None:
+                raise ValueError("HiAPI last_frame requires first_frame")
+            if first_frame_url is not None:
+                if model_lower.startswith("kling"):
+                    first_key, last_key = "start_image_url", "end_image_url"
+                elif model_lower.startswith("veo"):
+                    first_key, last_key = "image_url", "last_frame_url"
+                else:
+                    first_key, last_key = "first_frame_url", "last_frame_url"
+                task_input.setdefault(first_key, first_frame_url)
+                if last_frame_url is not None:
+                    task_input.setdefault(last_key, last_frame_url)
+            if ref_images:
+                task_input.setdefault(reference_field or "reference_image_urls", ref_images)
+            if ref_videos:
+                task_input.setdefault("reference_video_urls", ref_videos)
+            if ref_audios:
+                task_input.setdefault("reference_audio_urls", ref_audios)
+        else:
+            for ref in references:
+                if (
+                    reference_field is None
+                    and Path(str(ref)).suffix.casefold() not in HIAPI_AUDIO_EXTENSIONS
+                ):
+                    raise ValueError(
+                        f"HiAPI {modality} references must be supported audio files"
+                    )
+            task_input.setdefault(
+                reference_field or "reference_audio_urls", list(reference_urls)
+            )
+
+    body: dict[str, Any] = {"model": resolved_model, "input": task_input}
+    if route is not None:
+        body["route"] = route
+    if storage is not None:
+        body["storage"] = storage
+    return body
+
+
 def _base_url(env_name: str, default: str) -> str:
     value = os.environ.get(env_name, default).rstrip("/")
     parsed = urllib.parse.urlparse(value)
@@ -1206,12 +1596,17 @@ def _request_json(
     method: str = "POST",
     body: Mapping[str, Any] | None = None,
     token: str,
+    extra_headers: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], Mapping[str, str]]:
     data = None if body is None else json.dumps(body, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(url, data=data, method=method)  # noqa: S310  # HTTPS enforced by _base_url
     request.add_header("Authorization", f"Bearer {token}")
+    request.add_header("User-Agent", ADAPTER_USER_AGENT)
     if body is not None:
         request.add_header("Content-Type", "application/json")
+    if extra_headers:
+        for name, value in extra_headers.items():
+            request.add_header(name, value)
     try:
         with urllib.request.urlopen(request, timeout=180) as response:  # noqa: S310  # HTTPS enforced by _base_url
             raw = response.read(MAX_JSON_RESPONSE + 1)
@@ -1568,14 +1963,19 @@ def _download(
     target: str,
     *,
     provider: str = "seedance",
+    index: int | None = None,
 ) -> Path:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.netloc:
         raise AdapterFailure("provider output URL is invalid")
-    path = _output_root(job) / ("result" + Path(target).suffix.casefold())
+    stem = "result" if index is None else f"result-{index}"
+    path = _output_root(job) / (stem + Path(target).suffix.casefold())
     size = 0
     try:
-        with urllib.request.urlopen(url, timeout=180) as response, path.open("xb") as handle:  # noqa: S310  # HTTPS checked above
+        download_request = urllib.request.Request(  # noqa: S310  # HTTPS checked above
+            url, headers={"User-Agent": ADAPTER_USER_AGENT}, method="GET"
+        )
+        with urllib.request.urlopen(download_request, timeout=180) as response, path.open("xb") as handle:  # noqa: S310  # HTTPS checked above
             while chunk := response.read(1024 * 1024):
                 size += len(chunk)
                 if size > MAX_OUTPUT_BYTES:
@@ -2110,6 +2510,388 @@ def _poll_minimax_video(
     )
 
 
+def _multipart_upload_file(
+    path: Path,
+    *,
+    field_name: str = "file",
+    size_limit: int,
+    provider: str,
+) -> tuple[bytes, str]:
+    content = _read_reference(path)
+    if not content:
+        raise AdapterFailure(
+            f"{provider} reference file is empty",
+            category="invalid_request",
+            code="empty_reference",
+            submitted=False,
+            detail="reference file is empty",
+        )
+    if len(content) > size_limit:
+        raise AdapterFailure(
+            f"{provider} reference exceeds the {size_limit // (1024 * 1024)}MB upload limit",
+            category="invalid_request",
+            code="reference_too_large",
+            submitted=False,
+            detail=f"reference file exceeds the {size_limit // (1024 * 1024)}MB upload limit",
+        )
+    try:
+        _validate_media_content(path.name, content)
+    except AdapterFailure as exc:
+        raise AdapterFailure(
+            str(exc),
+            category="invalid_request",
+            code="invalid_reference_media",
+            submitted=False,
+            detail="reference file bytes do not match its file extension",
+        ) from exc
+    media_type = (
+        INLINE_REFERENCE_MIME.get(path.suffix.casefold())
+        or mimetypes.guess_type(path.name)[0]
+        or "application/octet-stream"
+    )
+    safe_filename = re.sub(r'[\x00-\x1f\x7f"\\]', "_", path.name) or "reference"
+    boundary = "short-drama-" + secrets.token_hex(16)
+    encoded = b"".join(
+        [
+            f"--{boundary}\r\n".encode(),
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{safe_filename}"\r\n'.encode(),
+            f"Content-Type: {media_type}\r\n\r\n".encode(),
+            content,
+            f"\r\n--{boundary}--\r\n".encode(),
+        ]
+    )
+    return encoded, f"multipart/form-data; boundary={boundary}"
+
+
+def _upload_hiapi_media(
+    path: Path,
+    *,
+    base: str,
+    token: str,
+    media_kind: str,
+) -> str:
+    size_limit = HIAPI_UPLOAD_LIMITS[media_kind]
+    encoded, content_type = _multipart_upload_file(
+        path, field_name="file", size_limit=size_limit, provider="HiAPI"
+    )
+    request = urllib.request.Request(  # noqa: S310  # HTTPS enforced by _base_url
+        f"{base}/v1/uploads", data=encoded, method="POST"
+    )
+    request.add_header("Authorization", f"Bearer {token}")
+    request.add_header("User-Agent", ADAPTER_USER_AGENT)
+    request.add_header("Content-Type", content_type)
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:  # noqa: S310  # HTTPS enforced by _base_url
+            raw = response.read(MAX_JSON_RESPONSE + 1)
+    except urllib.error.HTTPError as exc:
+        raise _http_failure("hiapi", exc, submitted=False) from exc
+    except (TimeoutError, socket.timeout, urllib.error.URLError, OSError) as exc:
+        if _is_timeout_error(exc):
+            raise AdapterFailure(
+                "HiAPI media upload timed out",
+                category="timeout",
+                code="upload_timeout",
+                retryable=True,
+                submitted=False,
+            ) from exc
+        raise AdapterFailure(
+            "HiAPI media upload failed",
+            category="network",
+            code="upload_failed",
+            retryable=True,
+            submitted=False,
+        ) from exc
+    if len(raw) > MAX_JSON_RESPONSE:
+        raise AdapterFailure(
+            "HiAPI upload response is too large",
+            code="response_too_large",
+            submitted=False,
+        )
+    try:
+        document = json.loads(raw)
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise AdapterFailure(
+            "HiAPI upload returned invalid JSON",
+            code="invalid_json",
+            submitted=False,
+        ) from exc
+    if not isinstance(document, Mapping):
+        raise AdapterFailure(
+            "HiAPI upload returned an invalid response",
+            code="invalid_response",
+            submitted=False,
+        )
+    uploaded_url = document.get("url")
+    if not isinstance(uploaded_url, str):
+        data = document.get("data")
+        uploaded_url = data.get("url") if isinstance(data, Mapping) else None
+    if not isinstance(uploaded_url, str):
+        raise AdapterFailure(
+            "HiAPI upload did not return a valid HTTPS URL",
+            code=_provider_code(document) or "missing_upload_url",
+            submitted=False,
+        )
+    parsed = urllib.parse.urlparse(uploaded_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise AdapterFailure(
+            "HiAPI upload did not return a valid HTTPS URL",
+            code=_provider_code(document) or "missing_upload_url",
+            submitted=False,
+        )
+    return uploaded_url
+
+
+def _hiapi_idempotency_key(job: Mapping[str, Any]) -> str | None:
+    run_id = job.get("run_id")
+    if not isinstance(run_id, str):
+        return None
+    cleaned = run_id.strip()
+    if (
+        not cleaned
+        or len(cleaned.encode("utf-8")) > 255
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned)
+    ):
+        return None
+    return cleaned
+
+
+def _select_hiapi_output_urls(
+    output: object,
+    *,
+    modality: str,
+    expected_count: int,
+    task_id: str,
+) -> list[str]:
+    if not isinstance(output, list) or not output:
+        raise AdapterFailure(
+            "HiAPI succeeded without task outputs",
+            code="missing_output",
+            request_id=task_id,
+        )
+    expected_type = HIAPI_OUTPUT_TYPES[modality]
+    primary: list[str] = []
+    fallback: list[str] = []
+    for item in output:
+        if not isinstance(item, Mapping):
+            continue
+        url = item.get("url")
+        if not isinstance(url, str) or not url:
+            continue
+        item_type = item.get("type")
+        if isinstance(item_type, str) and item_type.casefold() == expected_type:
+            primary.append(url)
+        elif not (
+            isinstance(item_type, str)
+            and item_type.casefold() in HIAPI_AUXILIARY_OUTPUT_TYPES
+        ):
+            fallback.append(url)
+    chosen = primary if len(primary) >= expected_count else fallback
+    if len(chosen) < expected_count:
+        raise AdapterFailure(
+            "HiAPI did not return enough matching outputs",
+            code="missing_output",
+            request_id=task_id,
+        )
+    return chosen[:expected_count]
+
+
+def _run_hiapi(job: Mapping[str, Any]) -> tuple[Path | list[Path], str]:
+    token = _credential("HIAPI_API_KEY")
+    base = _base_url("HIAPI_BASE_URL", HIAPI_BASE_URL)
+    interval, timeout_seconds = _polling_config(
+        "HIAPI_POLL_INTERVAL",
+        "HIAPI_TIMEOUT_SECONDS",
+        provider="HiAPI",
+    )
+    collecting = _collect_target(job)
+    if collecting is not None:
+        return _poll_hiapi(
+            job,
+            base=base,
+            token=token,
+            task_id=collecting,
+            interval=interval,
+            timeout_seconds=timeout_seconds,
+        )
+
+    modality = job.get("modality")
+    if not isinstance(modality, str) or modality not in HIAPI_MODALITIES:
+        raise ValueError(
+            "HiAPI adapter requires an image, video, music, or tts job"
+        )
+    raw_references = job.get("references", [])
+    if not isinstance(raw_references, list):
+        raise ValueError("HiAPI references must be a list")
+    reference_roles = (
+        _hiapi_reference_roles(job, modality=modality, reference_roles=())
+        if raw_references
+        else []
+    )
+    # Dry-validate payload before resolving or uploading local references so
+    # missing model / bad parameters always fail closed with zero network calls.
+    placeholder_urls = [
+        f"{base}/v1/uploads/preflight-{index}"
+        for index in range(1, len(raw_references) + 1)
+    ]
+    compile_hiapi_payload(
+        job, reference_urls=placeholder_urls, reference_roles=reference_roles
+    )
+    references = _reference_paths(job) if raw_references else []
+    media_kinds = [
+        _hiapi_media_kind_for_role(role, modality=modality)
+        for role in reference_roles
+    ]
+    for path, media_kind in zip(references, media_kinds):
+        _multipart_upload_file(
+            path,
+            field_name="file",
+            size_limit=HIAPI_UPLOAD_LIMITS[media_kind],
+            provider="HiAPI",
+        )
+
+    reference_urls = [
+        _upload_hiapi_media(path, base=base, token=token, media_kind=media_kind)
+        for path, media_kind in zip(references, media_kinds)
+    ]
+    body = compile_hiapi_payload(
+        job, reference_urls=reference_urls, reference_roles=reference_roles
+    )
+    idem_key = _hiapi_idempotency_key(job)
+    extra_headers = {"Idempotency-Key": idem_key} if idem_key is not None else None
+    created, headers = _request_json(
+        f"{base}/v1/tasks",
+        provider="hiapi",
+        body=body,
+        token=token,
+        extra_headers=extra_headers,
+    )
+    resp_code = created.get("code")
+    if resp_code is not None and resp_code != 200:
+        err_code = _provider_code(created) or "task_create_failed"
+        raise AdapterFailure(
+            "HiAPI rejected task creation",
+            category="invalid_request" if isinstance(resp_code, int) and 400 <= resp_code < 500 else "provider_response",
+            code=err_code,
+            http_status=resp_code if isinstance(resp_code, int) and 100 <= resp_code <= 599 else None,
+            request_id=_request_id(headers),
+            retryable=err_code in HIAPI_RETRYABLE_ERROR_CODES,
+            detail=_safe_detail(created.get("message")),
+        )
+    data = created.get("data")
+    task_id = _safe_public_id(data.get("taskId") if isinstance(data, Mapping) else None)
+    if task_id is None:
+        raise AdapterFailure(
+            "HiAPI did not return a taskId",
+            code=_provider_code(created) or "missing_task_id",
+            request_id=_request_id(headers),
+        )
+    # Billed from here on. Record the taskId before the first poll so `collect` can recover it.
+    _record_handle(job, task_id)
+    return _poll_hiapi(
+        job,
+        base=base,
+        token=token,
+        task_id=task_id,
+        interval=interval,
+        timeout_seconds=timeout_seconds,
+    )
+
+
+def _poll_hiapi(
+    job: Mapping[str, Any],
+    *,
+    base: str,
+    token: str,
+    task_id: str,
+    interval: float | None = None,
+    timeout_seconds: float | None = None,
+) -> tuple[Path | list[Path], str]:
+    if interval is None or timeout_seconds is None:
+        interval, timeout_seconds = _polling_config(
+            "HIAPI_POLL_INTERVAL",
+            "HIAPI_TIMEOUT_SECONDS",
+            provider="HiAPI",
+        )
+    modality = job.get("modality")
+    if not isinstance(modality, str) or modality not in HIAPI_MODALITIES:
+        raise ValueError(
+            "HiAPI adapter requires an image, video, music, or tts job"
+        )
+    targets = job.get("outputs")
+    if not isinstance(targets, list) or not targets or any(
+        not isinstance(item, str) for item in targets
+    ):
+        raise ValueError("provider adapter requires at least one output")
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        document, _ = _request_json(
+            f"{base}/v1/tasks/{urllib.parse.quote(task_id, safe='')}",
+            provider="hiapi",
+            method="GET",
+            token=token,
+        )
+        resp_code = document.get("code")
+        if resp_code is not None and resp_code != 200:
+            err_code = _provider_code(document) or "task_poll_failed"
+            raise AdapterFailure(
+                "HiAPI task query failed",
+                code=err_code,
+                http_status=resp_code if isinstance(resp_code, int) and 100 <= resp_code <= 599 else None,
+                request_id=task_id,
+                retryable=err_code in HIAPI_RETRYABLE_ERROR_CODES,
+                detail=_safe_detail(document.get("message")),
+            )
+        data = document.get("data")
+        status = data.get("status") if isinstance(data, Mapping) else None
+        if status == "success":
+            urls = _select_hiapi_output_urls(
+                data.get("output") if isinstance(data, Mapping) else None,
+                modality=modality,
+                expected_count=len(targets),
+                task_id=task_id,
+            )
+            if len(targets) == 1:
+                return _download(job, urls[0], targets[0], provider="hiapi"), task_id
+            paths = [
+                _download(job, url, target, provider="hiapi", index=idx)
+                for idx, (url, target) in enumerate(zip(urls, targets), 1)
+            ]
+            return paths, task_id
+        if status == "fail":
+            err = data.get("error") if isinstance(data, Mapping) else None
+            err_code = (
+                _safe_token(err.get("code"))
+                if isinstance(err, Mapping)
+                else None
+            ) or "task_failed"
+            err_detail = (
+                _safe_detail(err.get("message"))
+                if isinstance(err, Mapping)
+                else None
+            )
+            raise AdapterFailure(
+                "HiAPI task failed",
+                code=err_code,
+                request_id=task_id,
+                retryable=err_code in HIAPI_RETRYABLE_ERROR_CODES,
+                detail=err_detail,
+            )
+        if status not in HIAPI_POLL_PENDING:
+            raise AdapterFailure(
+                "HiAPI returned an unknown task status",
+                code="unknown_task_status",
+                request_id=task_id,
+            )
+        time.sleep(interval)
+    raise AdapterFailure(
+        "HiAPI task polling timed out",
+        category="timeout",
+        code="task_poll_timeout",
+        request_id=task_id,
+        retryable=True,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2121,6 +2903,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "minimax-music",
             "minimax-h3",
             "minimax-speech",
+            "hiapi",
         ),
     )
     args = parser.parse_args(argv)
@@ -2146,6 +2929,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "minimax-music": _run_minimax,
             "minimax-h3": _run_minimax_video,
             "minimax-speech": _run_minimax_speech,
+            "hiapi": _run_hiapi,
         }
         result_paths, provider_job_id = runners[args.provider](job)
         paths = result_paths if isinstance(result_paths, list) else [result_paths]

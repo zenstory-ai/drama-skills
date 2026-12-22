@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import base64
 import io
 import importlib.util
@@ -10,6 +12,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -2381,6 +2384,921 @@ class ProviderRuntimeTests(unittest.TestCase):
             provider_adapters.compile_minimax_music_payload(
                 {**base_music_job, "parameters": {"is_instrumental": True, "model": ""}}
             )
+
+
+class HiAPIAdapterTests(unittest.TestCase):
+    def reference_binding(self, **overrides: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "slot_id": "REF-HERO",
+            "order": 1,
+            "path": "输入/hero.png",
+            "label": "女主定妆照",
+            "role": "reference_image",
+            "may_control": ["外貌", "发型"],
+            "must_not_control": ["构图", "动作"],
+        }
+        base.update(overrides)
+        return base
+
+    def make_job(
+        self,
+        modality: str = "video",
+        *,
+        prompt: str = "slow push in on rain-soaked neon street",
+        outputs: list[str] | None = None,
+        references: list[str] | None = None,
+        reference_bindings: list[dict[str, object]] | None = None,
+        parameters: dict[str, object] | None = None,
+        **extra: object,
+    ) -> dict[str, object]:
+        default_outputs = {
+            "image": ["剧集/EP001/制作成果/images/frame.png"],
+            "video": ["剧集/EP001/制作成果/video/shot.mp4"],
+            "music": ["剧集/EP001/制作成果/music/cue.mp3"],
+            "tts": ["剧集/EP001/制作成果/voice/line.mp3"],
+        }
+        job: dict[str, object] = {
+            "modality": modality,
+            "prompt": prompt,
+            "references": [] if references is None else references,
+            "outputs": default_outputs[modality] if outputs is None else outputs,
+            "parameters": {} if parameters is None else parameters,
+        }
+        if reference_bindings is not None:
+            job["reference_bindings"] = reference_bindings
+        job.update(extra)
+        return job
+
+    def test_compile_hiapi_model_resolution_precedence_and_fail_closed(self) -> None:
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith("HIAPI_")
+        }
+        job = self.make_job("video", parameters={"duration": 5, "ratio": "9:16"})
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            with self.assertRaisesRegex(ValueError, "HIAPI_VIDEO_MODEL, or HIAPI_MODEL"):
+                provider_adapters.compile_hiapi_payload(job)
+
+        # Fallback to HIAPI_MODEL.
+        with mock.patch.dict(
+            os.environ, {**clean_env, "HIAPI_MODEL": "seedance-2.6/text-to-video"}, clear=True
+        ):
+            payload = provider_adapters.compile_hiapi_payload(job)
+            self.assertEqual(payload["model"], "seedance-2.6/text-to-video")
+            self.assertEqual(payload["input"]["aspect_ratio"], "9:16")
+            self.assertEqual(payload["input"]["duration"], 5)
+
+        # Modality-specific env overrides HIAPI_MODEL.
+        with mock.patch.dict(
+            os.environ,
+            {
+                **clean_env,
+                "HIAPI_MODEL": "generic-fallback",
+                "HIAPI_IMAGE_MODEL": "seedream-5.5",
+                "HIAPI_VIDEO_MODEL": "seedance-2.6/text-to-video",
+                "HIAPI_MUSIC_MODEL": "minimax-music-2.6",
+                "HIAPI_TTS_MODEL": "eleven-v4",
+            },
+            clear=True,
+        ):
+            self.assertEqual(
+                provider_adapters.compile_hiapi_payload(self.make_job("image"))["model"],
+                "seedream-5.5",
+            )
+            self.assertEqual(
+                provider_adapters.compile_hiapi_payload(self.make_job("video"))["model"],
+                "seedance-2.6/text-to-video",
+            )
+            self.assertEqual(
+                provider_adapters.compile_hiapi_payload(self.make_job("music"))["model"],
+                "minimax-music-2.6",
+            )
+            self.assertEqual(
+                provider_adapters.compile_hiapi_payload(self.make_job("tts"))["model"],
+                "eleven-v4",
+            )
+            # Explicit parameters.model wins over modality env and generic env.
+            override = provider_adapters.compile_hiapi_payload(
+                self.make_job("image", parameters={"model": "nano-banana-3"})
+            )
+            self.assertEqual(override["model"], "nano-banana-3")
+
+        # Blank parameters.model or blank env fails closed.
+        with mock.patch.dict(
+            os.environ, {**clean_env, "HIAPI_MODEL": "   "}, clear=True
+        ):
+            with self.assertRaisesRegex(ValueError, "explicitly configured"):
+                provider_adapters.compile_hiapi_payload(self.make_job("image"))
+        with self.assertRaisesRegex(ValueError, "non-empty string"):
+            provider_adapters.compile_hiapi_payload(
+                self.make_job("image", parameters={"model": "  "})
+            )
+
+    def test_compile_hiapi_payload_across_modalities_and_reference_mappings(self) -> None:
+        # 1. Seedream 5.5 image-to-image uses image_urls; top-level route/storage lifted.
+        img_job = self.make_job(
+            "image",
+            references=["输入/hero.png"],
+            reference_bindings=[self.reference_binding(role="identity")],
+            parameters={
+                "model": "seedream-5.5",
+                "ratio": "9:16",
+                "size": "2K",
+                "route": "default",
+                "storage": "persistent",
+                "prompt_language": "zh-CN",
+            },
+        )
+        img_payload = provider_adapters.compile_hiapi_payload(
+            img_job, reference_urls=["https://temp.hiapi.sh/uploads/hero.png"]
+        )
+        self.assertEqual(img_payload["model"], "seedream-5.5")
+        self.assertNotIn("route", img_payload)
+        self.assertEqual(img_payload["storage"], "persistent")
+        self.assertEqual(
+            img_payload["input"]["image_urls"],
+            ["https://temp.hiapi.sh/uploads/hero.png"],
+        )
+        self.assertEqual(img_payload["input"]["aspect_ratio"], "9:16")
+        self.assertNotIn("prompt_language", img_payload["input"])
+        self.assertIn("参考约束：", img_payload["input"]["prompt"])
+
+        # 2. Nano Banana 3 image references map to image_input; non-default route preserved.
+        nb_payload = provider_adapters.compile_hiapi_payload(
+            self.make_job(
+                "image",
+                references=["输入/hero.png"],
+                parameters={"model": "nano-banana-3", "route": "ext", "resolution": "2K"},
+            ),
+            reference_urls=["https://temp.hiapi.sh/uploads/hero.png"],
+        )
+        self.assertEqual(nb_payload["route"], "ext")
+        self.assertEqual(
+            nb_payload["input"]["image_input"],
+            ["https://temp.hiapi.sh/uploads/hero.png"],
+        )
+
+        # 3. Seedance 2.6 I2V uses first_frame_url / last_frame_url.
+        s_i2v = provider_adapters.compile_hiapi_payload(
+            self.make_job(
+                "video",
+                references=["输入/start.png", "输入/end.png"],
+                reference_bindings=[
+                    self.reference_binding(path="输入/start.png", role="first_frame"),
+                    self.reference_binding(
+                        slot_id="REF-END", order=2, path="输入/end.png", role="last_frame"
+                    ),
+                ],
+                parameters={"model": "seedance-2.6/image-to-video", "duration": 6, "resolution": "1080p"},
+            ),
+            reference_urls=[
+                "https://temp.hiapi.sh/uploads/start.png",
+                "https://temp.hiapi.sh/uploads/end.png",
+            ],
+        )
+        self.assertEqual(
+            s_i2v["input"]["first_frame_url"], "https://temp.hiapi.sh/uploads/start.png"
+        )
+        self.assertEqual(
+            s_i2v["input"]["last_frame_url"], "https://temp.hiapi.sh/uploads/end.png"
+        )
+
+        # 4. Kling 4.5 Preview I2V uses start_image_url / end_image_url.
+        kling_i2v = provider_adapters.compile_hiapi_payload(
+            self.make_job(
+                "video",
+                references=["输入/start.png", "输入/end.png"],
+                reference_bindings=[
+                    self.reference_binding(path="输入/start.png", role="first_frame"),
+                    self.reference_binding(
+                        slot_id="REF-END", order=2, path="输入/end.png", role="last_frame"
+                    ),
+                ],
+                parameters={"model": "kling-4.5-preview/image-to-video", "duration": 10},
+            ),
+            reference_urls=[
+                "https://temp.hiapi.sh/uploads/start.png",
+                "https://temp.hiapi.sh/uploads/end.png",
+            ],
+        )
+        self.assertEqual(
+            kling_i2v["input"]["start_image_url"], "https://temp.hiapi.sh/uploads/start.png"
+        )
+        self.assertEqual(
+            kling_i2v["input"]["end_image_url"], "https://temp.hiapi.sh/uploads/end.png"
+        )
+
+        # 5. Veo 3.1 I2V uses image_url.
+        veo_i2v = provider_adapters.compile_hiapi_payload(
+            self.make_job(
+                "video",
+                references=["输入/start.png"],
+                reference_bindings=[
+                    self.reference_binding(path="输入/start.png", role="first_frame")
+                ],
+                parameters={"model": "veo-3.1/image-to-video", "duration": 8, "resolution": "720p"},
+            ),
+            reference_urls=["https://temp.hiapi.sh/uploads/start.png"],
+        )
+        self.assertEqual(
+            veo_i2v["input"]["image_url"], "https://temp.hiapi.sh/uploads/start.png"
+        )
+
+        # 6. Seedance 2.6 R2V maps image/video/audio refs and avoids duplicate tail when tokens exist.
+        r2v_prompt = "@图片1 女主沿走廊推进，动作参考 @视频1，采用 @音频1 声线低声开口。"
+        r2v = provider_adapters.compile_hiapi_payload(
+            self.make_job(
+                "video",
+                prompt=r2v_prompt,
+                references=["输入/hero.png", "输入/motion.mp4", "输入/voice.wav"],
+                reference_bindings=[
+                    self.reference_binding(path="输入/hero.png", role="reference_image"),
+                    self.reference_binding(
+                        slot_id="REF-VID", order=2, path="输入/motion.mp4", role="reference_video"
+                    ),
+                    self.reference_binding(
+                        slot_id="REF-AUD",
+                        order=3,
+                        path="输入/voice.wav",
+                        role="reference_audio",
+                        character="女主",
+                    ),
+                ],
+                parameters={
+                    "model": "seedance-2.6/reference-to-video",
+                    "duration": 8,
+                    "generate_audio": True,
+                    "prompt_language": "zh-CN",
+                },
+            ),
+            reference_urls=[
+                "https://temp.hiapi.sh/uploads/hero.png",
+                "https://temp.hiapi.sh/uploads/motion.mp4",
+                "https://temp.hiapi.sh/uploads/voice.wav",
+            ],
+        )
+        self.assertEqual(r2v["input"]["prompt"], r2v_prompt)
+        self.assertEqual(
+            r2v["input"]["reference_image_urls"], ["https://temp.hiapi.sh/uploads/hero.png"]
+        )
+        self.assertEqual(
+            r2v["input"]["reference_video_urls"], ["https://temp.hiapi.sh/uploads/motion.mp4"]
+        )
+        self.assertEqual(
+            r2v["input"]["reference_audio_urls"], ["https://temp.hiapi.sh/uploads/voice.wav"]
+        )
+
+        # 7. Music & TTS modalities.
+        music = provider_adapters.compile_hiapi_payload(
+            self.make_job(
+                "music",
+                prompt="restrained urban suspense piano score",
+                parameters={
+                    "model": "minimax-music-2.6",
+                    "is_instrumental": True,
+                    "format": "mp3",
+                    "bitrate": 256000,
+                },
+            )
+        )
+        self.assertEqual(
+            music,
+            {
+                "model": "minimax-music-2.6",
+                "input": {
+                    "prompt": "restrained urban suspense piano score",
+                    "audio_format": "mp3",
+                    "is_instrumental": True,
+                    "bitrate": 256000,
+                },
+            },
+        )
+        tts = provider_adapters.compile_hiapi_payload(
+            self.make_job(
+                "tts",
+                prompt="你确定这份合同是真的吗？",
+                parameters={"model": "eleven-v4", "voice": "Rachel", "input": {"stability": 0.6}},
+            )
+        )
+        self.assertEqual(tts["input"]["text"], "你确定这份合同是真的吗？")
+        self.assertEqual(tts["input"]["voice"], "Rachel")
+        self.assertEqual(tts["input"]["stability"], 0.6)
+        self.assertNotIn("prompt", tts["input"])
+
+    def test_compile_hiapi_rejects_unsafe_or_invalid_inputs(self) -> None:
+        # Callback/webhook fields inside parameters or parameters.input are forbidden.
+        for bad_params in (
+            {"model": "seedream-5.5", "callback": {"url": "https://evil.example"}},
+            {"model": "seedream-5.5", "input": {"webhook_url": "https://evil.example"}},
+            {"model": "minimax-music-2.6", "lyrics_optimizer": True},
+            {"model": "seedream-5.5", "storage": "glacier"},
+            {"model": "seedream-5.5", "ratio": "9:16", "aspect_ratio": "16:9"},
+            {"model": "seedream-5.5", "width": 1024},
+        ):
+            with self.subTest(bad_params=bad_params), self.assertRaises(ValueError):
+                provider_adapters.compile_hiapi_payload(
+                    self.make_job("image", parameters=bad_params)
+                )
+
+        # last_frame without first_frame fails closed.
+        with self.assertRaisesRegex(ValueError, "last_frame requires first_frame"):
+            provider_adapters.compile_hiapi_payload(
+                self.make_job(
+                    "video",
+                    references=["输入/end.png"],
+                    reference_bindings=[
+                        self.reference_binding(path="输入/end.png", role="last_frame")
+                    ],
+                    parameters={"model": "seedance-2.6/image-to-video"},
+                ),
+                reference_urls=["https://temp.hiapi.sh/uploads/end.png"],
+            )
+
+        # Non-HTTPS / non-asset reference URLs fail closed.
+        for bad_url in ("file:///etc/passwd", "http://insecure.example/a.png", "data:image/png;base64,AA=="):
+            with self.subTest(bad_url=bad_url), self.assertRaisesRegex(
+                ValueError, "https or the asset scheme"
+            ):
+                provider_adapters.compile_hiapi_payload(
+                    self.make_job(
+                        "image",
+                        references=["输入/hero.png"],
+                        parameters={"model": "seedream-5.5"},
+                    ),
+                    reference_urls=[bad_url],
+                )
+
+        # Unsupported output extension fails closed.
+        with self.assertRaisesRegex(ValueError, "unsupported HiAPI video output extension"):
+            provider_adapters.compile_hiapi_payload(
+                self.make_job(
+                    "video",
+                    outputs=["剧集/EP001/制作成果/video/shot.png"],
+                    parameters={"model": "seedance-2.6/text-to-video"},
+                )
+            )
+
+    def test_hiapi_runtime_submit_upload_poll_handle_and_download_offline(self) -> None:
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
+        mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 16
+        requests_log: list[tuple[str, str, dict[str, str], bytes | None]] = []
+        handle_seen_at_first_poll: list[dict[str, str] | None] = []
+        poll_count = 0
+
+        class FakeResponse:
+            def __init__(self, payload: bytes, headers: dict[str, str] | None = None) -> None:
+                self._payload = payload
+                self.headers = headers or {}
+
+            def __enter__(self):  # type: ignore[no-untyped-def]
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def read(self, *_: object) -> bytes:
+                data, self._payload = self._payload, b""
+                return data
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "start.png").write_bytes(png)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            handle_path = root / "handle.json"
+
+            def fake_urlopen(request, timeout=None):  # type: ignore[no-untyped-def]
+                nonlocal poll_count
+                url = request if isinstance(request, str) else request.full_url
+                method = "GET" if isinstance(request, str) else request.method
+                headers = {} if isinstance(request, str) else dict(request.header_items())
+                data = None if isinstance(request, str) else request.data
+                requests_log.append((method, url, headers, data))
+                if url == "https://api.hiapi.sh/v1/uploads" and method == "POST":
+                    return FakeResponse(
+                        json.dumps(
+                            {
+                                "url": "https://temp.hiapi.sh/uploads/start.png",
+                                "media_type": "image",
+                                "content_type": "image/png",
+                                "size": len(png),
+                                "expires_at": 1799999999,
+                            }
+                        ).encode("utf-8")
+                    )
+                if url == "https://api.hiapi.sh/v1/tasks" and method == "POST":
+                    return FakeResponse(
+                        json.dumps(
+                            {
+                                "code": 200,
+                                "message": "success",
+                                "data": {"taskId": "tk-hiapi-01TESTTASK0000000000000001"},
+                            }
+                        ).encode("utf-8")
+                    )
+                if url == "https://api.hiapi.sh/v1/tasks/tk-hiapi-01TESTTASK0000000000000001" and method == "GET":
+                    if poll_count == 0:
+                        handle_seen_at_first_poll.append(
+                            json.loads(handle_path.read_text(encoding="utf-8"))
+                            if handle_path.is_file()
+                            else None
+                        )
+                    poll_count += 1
+                    if poll_count == 1:
+                        status_doc = {
+                            "code": 200,
+                            "message": "success",
+                            "data": {"taskId": "tk-hiapi-01TESTTASK0000000000000001", "status": "queued"},
+                        }
+                    elif poll_count == 2:
+                        status_doc = {
+                            "code": 200,
+                            "message": "success",
+                            "data": {"taskId": "tk-hiapi-01TESTTASK0000000000000001", "status": "archiving"},
+                        }
+                    else:
+                        # Auxiliary first_frame appears before primary video; adapter must pick video.
+                        status_doc = {
+                            "code": 200,
+                            "message": "success",
+                            "data": {
+                                "taskId": "tk-hiapi-01TESTTASK0000000000000001",
+                                "status": "success",
+                                "output": [
+                                    {
+                                        "url": "https://cdn.hiapi.ai/tasks/1/first_frame.jpg",
+                                        "type": "first_frame",
+                                        "expireAt": 1799999999,
+                                    },
+                                    {
+                                        "url": "https://cdn.hiapi.ai/tasks/1/video.mp4",
+                                        "type": "video",
+                                        "expireAt": 1799999999,
+                                    },
+                                ],
+                            },
+                        }
+                    return FakeResponse(json.dumps(status_doc).encode("utf-8"))
+                if url == "https://cdn.hiapi.ai/tasks/1/video.mp4" and method == "GET":
+                    return FakeResponse(mp4)
+                raise AssertionError(f"unexpected request: {method} {url}")
+
+            job = self.make_job(
+                "video",
+                run_id="run-ep001-shot001",
+                references=["start.png"],
+                reference_bindings=[
+                    self.reference_binding(path="start.png", role="first_frame")
+                ],
+                parameters={"duration": 5, "resolution": "720p"},
+                project_root=str(root),
+                output_root=str(out_dir),
+                handle_path=str(handle_path),
+            )
+            env = {
+                "HIAPI_API_KEY": "sk-hiapi-test-secret",
+                "HIAPI_VIDEO_MODEL": "seedance-2.6/image-to-video",
+                "HIAPI_POLL_INTERVAL": "0.1",
+                "HIAPI_TIMEOUT_SECONDS": "30",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                provider_adapters.urllib.request, "urlopen", fake_urlopen
+            ), mock.patch.object(provider_adapters.time, "sleep") as sleep_mock:
+                path, task_id = provider_adapters._run_hiapi(job)
+
+            self.assertEqual(task_id, "tk-hiapi-01TESTTASK0000000000000001")
+            assert isinstance(path, Path)
+            self.assertEqual(path.read_bytes(), mp4)
+            # Handle must have been written atomically before the very first poll.
+            self.assertEqual(
+                handle_seen_at_first_poll,
+                [{"provider_job_id": "tk-hiapi-01TESTTASK0000000000000001"}],
+            )
+            self.assertEqual(sleep_mock.call_count, 2)
+            # Check upload, submit headers/body, poll, and download.
+            upload_req = requests_log[0]
+            self.assertEqual(upload_req[0:2], ("POST", "https://api.hiapi.sh/v1/uploads"))
+            self.assertIn(b'name="file"; filename="start.png"', upload_req[3] or b"")
+            submit_req = requests_log[1]
+            self.assertEqual(submit_req[0:2], ("POST", "https://api.hiapi.sh/v1/tasks"))
+            folded_headers = {k.lower(): v for k, v in submit_req[2].items()}
+            self.assertEqual(folded_headers["authorization"], "Bearer sk-hiapi-test-secret")
+            self.assertEqual(folded_headers["idempotency-key"], "run-ep001-shot001")
+            submit_body = json.loads((submit_req[3] or b"").decode("utf-8"))
+            self.assertEqual(submit_body["model"], "seedance-2.6/image-to-video")
+            self.assertEqual(
+                submit_body["input"]["first_frame_url"],
+                "https://temp.hiapi.sh/uploads/start.png",
+            )
+
+    def test_hiapi_runtime_multi_image_and_collect_and_failure_paths(self) -> None:
+        png_a = b"\x89PNG\r\n\x1a\nfirst-img"
+        png_b = b"\x89PNG\r\n\x1a\nsecond-img"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            # 1. Multi-output image download via collect (zero POST calls).
+            out_dir = root / "multi"
+            out_dir.mkdir()
+            collect_job = self.make_job(
+                "image",
+                outputs=["制作成果/a.png", "制作成果/b.png"],
+                collect_provider_job_id="tk-hiapi-01COLLECT0000000000000001",
+                project_root=str(root),
+                output_root=str(out_dir),
+            )
+            with mock.patch.dict(
+                os.environ, {"HIAPI_API_KEY": "sk-test"}, clear=False
+            ), mock.patch.object(
+                provider_adapters,
+                "_request_json",
+                return_value=(
+                    {
+                        "code": 200,
+                        "message": "success",
+                        "data": {
+                            "taskId": "tk-hiapi-01COLLECT0000000000000001",
+                            "status": "success",
+                            "output": [
+                                {"url": "https://cdn.hiapi.ai/tasks/a.png", "type": "image"},
+                                {"url": "https://cdn.hiapi.ai/tasks/b.png", "type": "image"},
+                            ],
+                        },
+                    },
+                    {},
+                ),
+            ) as req_mock, mock.patch.object(
+                provider_adapters,
+                "_download",
+                side_effect=lambda job, url, target, provider="hiapi", index=None: (
+                    (out_dir / f"result-{index}.png").write_bytes(
+                        png_a if index == 1 else png_b
+                    )
+                    and None
+                )
+                or (out_dir / f"result-{index}.png"),
+            ):
+                paths, tid = provider_adapters._run_hiapi(collect_job)
+            self.assertEqual(tid, "tk-hiapi-01COLLECT0000000000000001")
+            assert isinstance(paths, list)
+            self.assertEqual([p.read_bytes() for p in paths], [png_a, png_b])
+            self.assertEqual(req_mock.call_count, 1)
+            self.assertEqual(req_mock.call_args.kwargs["method"], "GET")
+
+            # 2. Task status=fail surfaces sanitized business error_code & retryability.
+            for err_code, err_msg, expect_retryable, expect_detail in (
+                ("CONTENT_POLICY_VIOLATION", "prompt blocked by safety filter", False, "prompt blocked by safety filter"),
+                ("TASK_TIMEOUT", "upstream timed out at https://internal.secret/x", True, None),
+            ):
+                with self.subTest(err_code=err_code):
+                    with mock.patch.dict(
+                        os.environ,
+                        {"HIAPI_API_KEY": "sk-test", "HIAPI_MODEL": "seedream-5.5"},
+                        clear=False,
+                    ), mock.patch.object(
+                        provider_adapters,
+                        "_request_json",
+                        side_effect=[
+                            (
+                                {
+                                    "code": 200,
+                                    "message": "success",
+                                    "data": {"taskId": "tk-hiapi-01FAIL000000000000000001"},
+                                },
+                                {},
+                            ),
+                            (
+                                {
+                                    "code": 200,
+                                    "message": "success",
+                                    "data": {
+                                        "taskId": "tk-hiapi-01FAIL000000000000000001",
+                                        "status": "fail",
+                                        "error": {"code": err_code, "message": err_msg},
+                                    },
+                                },
+                                {},
+                            ),
+                        ],
+                    ):
+                        with self.assertRaises(provider_adapters.AdapterFailure) as raised:
+                            provider_adapters._run_hiapi(
+                                self.make_job(
+                                    "image", project_root=str(root), output_root=str(out_dir)
+                                )
+                            )
+                    pub = raised.exception.public("hiapi")
+                    self.assertEqual(pub["code"], err_code)
+                    self.assertEqual(pub["retryable"], expect_retryable)
+                    self.assertEqual(pub["request_id"], "tk-hiapi-01FAIL000000000000000001")
+                    self.assertEqual(pub.get("detail"), expect_detail)
+
+            # 3. HTTP error envelope preserves HiAPI business error_code (e.g. INSUFFICIENT_QUOTA).
+            http_402 = urllib.error.HTTPError(
+                "https://api.hiapi.sh/v1/tasks",
+                402,
+                "Payment Required",
+                {"x-oneapi-request-id": "req-hiapi-402"},
+                io.BytesIO(
+                    json.dumps(
+                        {
+                            "code": 402,
+                            "message": "insufficient balance",
+                            "data": None,
+                            "error_code": "INSUFFICIENT_QUOTA",
+                        }
+                    ).encode("utf-8")
+                ),
+            )
+            pub_402 = provider_adapters._http_failure("hiapi", http_402).public("hiapi")
+            http_402.close()
+            self.assertEqual(pub_402["http_status"], 402)
+            self.assertEqual(pub_402["code"], "INSUFFICIENT_QUOTA")
+            self.assertEqual(pub_402["request_id"], "req-hiapi-402")
+            self.assertFalse(pub_402["retryable"])
+
+            # 4. Polling timeout raises retryable timeout error with taskId.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HIAPI_API_KEY": "sk-test",
+                    "HIAPI_POLL_INTERVAL": "0.1",
+                    "HIAPI_TIMEOUT_SECONDS": "0.5",
+                },
+                clear=False,
+            ), mock.patch.object(
+                provider_adapters,
+                "_request_json",
+                return_value=(
+                    {
+                        "code": 200,
+                        "message": "success",
+                        "data": {"taskId": "tk-hiapi-01SLOW000000000000000001", "status": "handling"},
+                    },
+                    {},
+                ),
+            ), mock.patch.object(
+                provider_adapters.time, "monotonic", side_effect=[0.0, 0.1, 1.0]
+            ), mock.patch.object(provider_adapters.time, "sleep"):
+                with self.assertRaises(provider_adapters.AdapterFailure) as timed_out:
+                    provider_adapters._poll_hiapi(
+                        self.make_job("video", project_root=str(root), output_root=str(out_dir)),
+                        base="https://api.hiapi.sh",
+                        token="sk-test",
+                        task_id="tk-hiapi-01SLOW000000000000000001",
+                    )
+            self.assertEqual(timed_out.exception.category, "timeout")
+            self.assertEqual(timed_out.exception.code, "task_poll_timeout")
+            self.assertTrue(timed_out.exception.retryable)
+
+    def test_hiapi_preflight_failures_make_zero_http_requests_and_preserve_confirmation(
+        self,
+    ) -> None:
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("HIAPI_")
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bad_png = root / "corrupt.png"
+            bad_png.write_bytes(b"not-really-png")
+
+            # Missing HIAPI_API_KEY fails preflight with submitted=False.
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch(
+                "urllib.request.urlopen"
+            ) as urlopen:
+                with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
+                    provider_adapters._run_hiapi(
+                        self.make_job(
+                            "image",
+                            parameters={"model": "seedream-5.5"},
+                            project_root=str(root),
+                            output_root=str(root),
+                        )
+                    )
+                self.assertEqual(ctx.exception.code, "missing_credential")
+                self.assertFalse(ctx.exception.submitted)
+                self.assertEqual(urlopen.call_count, 0)
+
+            # Invalid HIAPI_BASE_URL or polling config fails preflight with 0 requests.
+            for env_patch, expected_code in (
+                ({"HIAPI_API_KEY": "sk-t", "HIAPI_BASE_URL": "http://api.hiapi.sh"}, "invalid_base_url"),
+                ({"HIAPI_API_KEY": "sk-t", "HIAPI_POLL_INTERVAL": "0"}, "invalid_polling_config"),
+                ({"HIAPI_API_KEY": "sk-t", "HIAPI_TIMEOUT_SECONDS": "-5"}, "invalid_polling_config"),
+            ):
+                with self.subTest(expected_code=expected_code), mock.patch.dict(
+                    os.environ, {**clean_env, **env_patch}, clear=True
+                ), mock.patch("urllib.request.urlopen") as urlopen:
+                    with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
+                        provider_adapters._run_hiapi(
+                            self.make_job(
+                                "image",
+                                parameters={"model": "seedream-5.5"},
+                                project_root=str(root),
+                                output_root=str(root),
+                            )
+                        )
+                    self.assertEqual(ctx.exception.code, expected_code)
+                    self.assertFalse(ctx.exception.submitted)
+                    self.assertEqual(urlopen.call_count, 0)
+
+            # Corrupt local reference file fails preflight before /v1/uploads or /v1/tasks.
+            with mock.patch.dict(
+                os.environ,
+                {**clean_env, "HIAPI_API_KEY": "sk-t", "HIAPI_IMAGE_MODEL": "seedream-5.5"},
+                clear=True,
+            ), mock.patch("urllib.request.urlopen") as urlopen:
+                with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
+                    provider_adapters._run_hiapi(
+                        self.make_job(
+                            "image",
+                            references=["corrupt.png"],
+                            project_root=str(root),
+                            output_root=str(root),
+                        )
+                    )
+                self.assertEqual(ctx.exception.code, "invalid_reference_media")
+                self.assertFalse(ctx.exception.submitted)
+                self.assertEqual(urlopen.call_count, 0)
+
+            # CLI subprocess check: missing key and missing model never leak secrets.
+            secret = "sk-hiapi-secret-must-not-leak"
+            missing_key_proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "hiapi"],
+                input=json.dumps(self.make_job("image", parameters={"model": "seedream-5.5"})),
+                env=clean_env,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(missing_key_proc.returncode, 1)
+            err_missing_key = json.loads(missing_key_proc.stdout)["error"]
+            self.assertEqual(err_missing_key["provider"], "hiapi")
+            self.assertEqual(err_missing_key["code"], "missing_credential")
+            self.assertFalse(err_missing_key["submitted"])
+
+            missing_model_proc = subprocess.run(
+                [sys.executable, str(SCRIPT), "hiapi"],
+                input=json.dumps(self.make_job("video")),
+                env={**clean_env, "HIAPI_API_KEY": secret},
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(missing_model_proc.returncode, 1)
+            err_missing_model = json.loads(missing_model_proc.stdout)["error"]
+            self.assertEqual(err_missing_model["provider"], "hiapi")
+            self.assertFalse(err_missing_model["submitted"])
+            self.assertIn("HIAPI_MODEL", err_missing_model["detail"])
+            self.assertNotIn(secret, missing_model_proc.stdout)
+            self.assertNotIn(secret, missing_model_proc.stderr)
+
+            # End-to-end check with production_tool: missing HIAPI_API_KEY preserves confirmation.
+            prod_spec = importlib.util.spec_from_file_location(
+                "production_tool_for_hiapi_preflight",
+                SUITE / "skills/short-drama-produce/scripts/production_tool.py",
+            )
+            assert prod_spec and prod_spec.loader
+            prod_mod = importlib.util.module_from_spec(prod_spec)
+            prod_spec.loader.exec_module(prod_mod)
+
+            proj = root / "proj"
+            (proj / "剧集/EP001/制作成果/video").mkdir(parents=True)
+            (proj / "short-drama.json").write_text("{}", encoding="utf-8")
+            job_path = proj / "hiapi-shot.json"
+            job_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "job_id": "EP001-HIAPI-001",
+                        "modality": "video",
+                        "adapter": "studio-video",
+                        "prompt": "Slow push in.",
+                        "references": [],
+                        "outputs": ["剧集/EP001/制作成果/video/shot.mp4"],
+                        "parameters": {"model": "seedance-2.6/text-to-video", "duration": 5, "ratio": "9:16"},
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            prepared = prod_mod.prepare_job(proj, job_path)
+            prod_mod.confirm_job(
+                proj,
+                job_id="EP001-HIAPI-001",
+                confirmation=prepared["confirmation"],
+            )
+            cfg = root / "hiapi-adapter.json"
+            cfg.write_text(
+                json.dumps(
+                    {
+                        "adapters": {
+                            "studio-video": {
+                                "command": [sys.executable, str(SCRIPT), "hiapi"],
+                                "timeout_seconds": 30,
+                            }
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                with self.assertRaisesRegex(prod_mod.AdapterError, "HIAPI_API_KEY"):
+                    prod_mod.run_job(proj, job_id="EP001-HIAPI-001", adapter_config=cfg)
+            self.assertEqual(
+                prod_mod.job_status(proj, job_id="EP001-HIAPI-001")["state"],
+                "confirmed",
+            )
+
+    def test_hiapi_sends_explicit_user_agent_and_upload_http_error_preserves_submitted_false(
+        self,
+    ) -> None:
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ref = root / "ref.png"
+            ref.write_bytes(png)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            handle_path = root / "handle.json"
+
+            # 1. HTTP error during free /v1/uploads pre-upload must keep submitted=False.
+            def fail_upload(request, timeout=None):  # type: ignore[no-untyped-def]
+                headers = {k.casefold(): v for k, v in request.header_items()}
+                self.assertEqual(headers.get("user-agent"), provider_adapters.ADAPTER_USER_AGENT)
+                raise urllib.error.HTTPError(
+                    request.full_url,
+                    429,
+                    "Too Many Requests",
+                    hdrs={},  # type: ignore[arg-type]
+                    fp=io.BytesIO(b'{"error_code":"RATE_LIMITED"}'),
+                )
+
+            job = self.make_job(
+                "image",
+                references=["ref.png"],
+                parameters={"model": "seedream-5.5"},
+                project_root=str(root),
+                output_root=str(out_dir),
+                handle_path=str(handle_path),
+            )
+            env = {
+                "HIAPI_API_KEY": "sk-test",
+                "HIAPI_POLL_INTERVAL": "0.1",
+                "HIAPI_TIMEOUT_SECONDS": "30",
+            }
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                provider_adapters.urllib.request, "urlopen", fail_upload
+            ):
+                with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
+                    provider_adapters._run_hiapi(job)
+            self.assertFalse(ctx.exception.submitted)
+            self.assertEqual(ctx.exception.http_status, 429)
+            self.assertFalse(handle_path.exists())
+
+            # 2. All outbound requests (upload, create task, poll, CDN download) send explicit User-Agent.
+            seen_user_agents: list[tuple[str, str | None]] = []
+
+            class FakeResp:
+                def __init__(self, payload: bytes) -> None:
+                    self._payload = payload
+                    self.headers: dict[str, str] = {}
+
+                def __enter__(self) -> "FakeResp":
+                    return self
+
+                def __exit__(self, *_: object) -> None:
+                    return None
+
+                def read(self, *_: object) -> bytes:
+                    data, self._payload = self._payload, b""
+                    return data
+
+            def ok_urlopen(request, timeout=None):  # type: ignore[no-untyped-def]
+                self.assertIsInstance(request, urllib.request.Request)
+                headers = {k.casefold(): v for k, v in request.header_items()}
+                seen_user_agents.append((request.full_url, headers.get("user-agent")))
+                if request.full_url.endswith("/v1/uploads"):
+                    return FakeResp(b'{"url":"https://cdn.hiapi.sh/u/1.png"}')
+                if request.full_url.endswith("/v1/tasks"):
+                    return FakeResp(b'{"code":200,"data":{"taskId":"tk-hiapi-01UA0001"}}')
+                if "/v1/tasks/tk-hiapi-01UA0001" in request.full_url:
+                    return FakeResp(
+                        b'{"code":200,"data":{"status":"success","output":[{"type":"image","url":"https://cdn.hiapi.sh/o/1.png"}]}}'
+                    )
+                if request.full_url == "https://cdn.hiapi.sh/o/1.png":
+                    return FakeResp(png)
+                raise AssertionError(f"unexpected URL: {request.full_url}")
+
+            with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                provider_adapters.urllib.request, "urlopen", ok_urlopen
+            ):
+                path, task_id = provider_adapters._run_hiapi(job)
+            self.assertEqual(task_id, "tk-hiapi-01UA0001")
+            assert isinstance(path, Path)
+            self.assertEqual(path.read_bytes(), png)
+            self.assertEqual(len(seen_user_agents), 4)
+            for url, ua in seen_user_agents:
+                self.assertEqual(ua, provider_adapters.ADAPTER_USER_AGENT, f"missing User-Agent on {url}")
 
 
 if __name__ == "__main__":

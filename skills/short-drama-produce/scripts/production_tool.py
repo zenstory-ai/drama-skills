@@ -2451,6 +2451,7 @@ BUILTIN_PROVIDER_SUBCOMMANDS = frozenset(
         "minimax-music",
         "minimax-h3",
         "minimax-speech",
+        "hiapi",
     }
 )
 
