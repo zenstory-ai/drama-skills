@@ -3457,5 +3457,116 @@ class HiAPIAdapterTests(unittest.TestCase):
             self.assertEqual(sleep_mock.call_count, 0)
 
 
+class ImagineArtAdapterTests(unittest.TestCase):
+    def job(self, modality="image", **parameters):
+        ext = "png" if modality == "image" else "mp4"
+        return {
+            "modality": modality,
+            "prompt": "a lighthouse at dusk",
+            "references": [],
+            "outputs": [f"out/result.{ext}"],
+            "parameters": parameters,
+        }
+
+    def test_compile_maps_shared_fields_and_input_passthrough(self) -> None:
+        payload = provider_adapters.compile_imagineart_payload(
+            self.job(
+                "video",
+                model="seedance-2.5",
+                ratio="9:16",
+                duration=5,
+                resolution="720P",
+                input={"image_url": "https://example.com/frame.png"},
+            )
+        )
+        self.assertEqual(
+            payload,
+            {
+                "model": "seedance-2.5",
+                "input": {
+                    "prompt": "a lighthouse at dusk",
+                    "aspect_ratio": "9:16",
+                    "duration": 5,
+                    "resolution": "720P",
+                    "image_url": "https://example.com/frame.png",
+                },
+            },
+        )
+
+    def test_compile_model_env_precedence_and_fail_closed(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "explicitly configured"):
+                provider_adapters.compile_imagineart_payload(self.job())
+        with mock.patch.dict(
+            os.environ,
+            {"IMAGINEART_MODEL": "fallback", "IMAGINEART_IMAGE_MODEL": "img-model"},
+            clear=True,
+        ):
+            self.assertEqual(
+                provider_adapters.compile_imagineart_payload(self.job())["model"],
+                "img-model",
+            )
+            self.assertEqual(
+                provider_adapters.compile_imagineart_payload(
+                    self.job(model="explicit")
+                )["model"],
+                "explicit",
+            )
+
+    def test_compile_rejects_references_unknown_and_bad_output(self) -> None:
+        job = self.job(model="imagineart-2.0")
+        job["references"] = ["ref.png"]
+        with self.assertRaisesRegex(ValueError, "does not upload"):
+            provider_adapters.compile_imagineart_payload(job)
+        with self.assertRaisesRegex(ValueError, "unsupported provider parameters"):
+            provider_adapters.compile_imagineart_payload(
+                self.job(model="imagineart-2.0", bogus=1)
+            )
+        bad = self.job(model="imagineart-2.0")
+        bad["outputs"] = ["out/result.gif"]
+        with self.assertRaisesRegex(ValueError, "unsupported ImagineArt"):
+            provider_adapters.compile_imagineart_payload(bad)
+
+    def test_runtime_submit_poll_download_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            job = self.job(model="imagineart-2.0", ratio="16:9")
+            job["output_root"] = tmp
+            calls = []
+
+            def fake_request(url, **kwargs):
+                calls.append((url, kwargs))
+                if url.endswith("/image/generate"):
+                    return {"status": "success", "data": {"id": "gen-123", "status": "pending", "images": []}}, {}
+                return {"status": "success", "data": {"id": "gen-123", "status": "completed", "images": [{"url": "https://example.com/a.png"}]}}, {}
+
+            png = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+            with mock.patch.dict(os.environ, {"IMAGINE_API_KEY": "test-key"}, clear=True), \
+                mock.patch.object(provider_adapters, "_request_json", side_effect=fake_request), \
+                mock.patch.object(provider_adapters, "_download", return_value=Path(tmp) / "result.png") as dl:
+                path, task_id = provider_adapters._run_imagineart(job)
+            self.assertEqual(task_id, "gen-123")
+            self.assertEqual(calls[0][1]["body"]["input"]["aspect_ratio"], "16:9")
+            self.assertTrue(calls[1][0].endswith("/generations/gen-123/status"))
+            dl.assert_called_once()
+
+    def test_poll_failed_status_raises(self) -> None:
+        job = self.job("video", model="seedance-2.5")
+        with mock.patch.object(
+            provider_adapters,
+            "_request_json",
+            return_value=({"data": {"status": "failed"}}, {}),
+        ):
+            with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
+                provider_adapters._poll_imagineart(
+                    job,
+                    base="https://api.imagine.art/v1",
+                    token="t",
+                    task_id="gen-9",
+                    interval=0.01,
+                    timeout_seconds=5,
+                )
+        self.assertEqual(ctx.exception.code, "task_failed")
+
+
 if __name__ == "__main__":
     unittest.main()

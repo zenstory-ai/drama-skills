@@ -35,6 +35,17 @@ MINIMAX_BASE_URL = "https://api.minimax.io/v1"
 MINIMAX_VIDEO_BASE_URL = "https://api.minimax.io/v2"
 ADAPTER_USER_AGENT = "drama-skills-provider-adapter/1.0"
 HIAPI_BASE_URL = "https://api.hiapi.sh"
+IMAGINEART_BASE_URL = "https://api.imagine.art/v1"
+IMAGINEART_MODALITIES = frozenset({"image", "video"})
+IMAGINEART_OUTPUT_EXTENSIONS: dict[str, frozenset[str]] = {
+    "image": frozenset({".png", ".jpg", ".jpeg", ".webp"}),
+    "video": frozenset({".mp4", ".mov", ".webm"}),
+}
+IMAGINEART_MODALITY_MODEL_ENVS: dict[str, str] = {
+    "image": "IMAGINEART_IMAGE_MODEL",
+    "video": "IMAGINEART_VIDEO_MODEL",
+}
+IMAGINEART_POLL_PENDING = frozenset({"pending", "processing"})
 HIAPI_MODALITIES = frozenset({"image", "video", "music", "tts"})
 HIAPI_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 HIAPI_VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".webm"})
@@ -1556,6 +1567,86 @@ def compile_hiapi_payload(
     return body
 
 
+def _resolve_imagineart_model(
+    parameters: dict[str, Any], *, modality: str, explicit: str | None = None
+) -> str:
+    raw = parameters.pop("model", None)
+    for value in (raw, explicit):
+        if value is not None:
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("ImagineArt model must be a non-empty string")
+            return value.strip()
+    modality_env = IMAGINEART_MODALITY_MODEL_ENVS[modality]
+    for env_name in (modality_env, "IMAGINEART_MODEL"):
+        env_value = (os.environ.get(env_name) or "").strip()
+        if env_value:
+            return env_value
+    raise ValueError(
+        "ImagineArt model must be explicitly configured via "
+        f"parameters.model, {modality_env}, or IMAGINEART_MODEL"
+    )
+
+
+def compile_imagineart_payload(
+    job: Mapping[str, Any], *, model: str | None = None
+) -> dict[str, Any]:
+    """Compile an image or video job into ImagineArt's generate body.
+
+    Model input fields differ per model and unknown fields are rejected by
+    the API, so only the shared fields are mapped here; model-specific
+    fields (for example an ``image_url`` start frame) go through
+    ``parameters.input``. Local reference files are not uploaded by this
+    adapter: bind a hosted HTTPS URL through ``parameters.input`` instead.
+    """
+    if not isinstance(job, Mapping):
+        raise ValueError("adapter input must be an object")
+    modality = job.get("modality")
+    if not isinstance(modality, str) or modality not in IMAGINEART_MODALITIES:
+        raise ValueError("ImagineArt adapter requires an image or video job")
+    prompt, parameters = _require_job(job, modality)
+    for target in job["outputs"]:
+        if Path(target).suffix.casefold() not in IMAGINEART_OUTPUT_EXTENSIONS[modality]:
+            raise ValueError(
+                f"unsupported ImagineArt {modality} output extension: "
+                f"{Path(target).suffix or '(none)'}"
+            )
+    references = job.get("references", [])
+    if references:
+        raise ValueError(
+            "ImagineArt adapter does not upload local references; "
+            "pass a hosted HTTPS URL via parameters.input"
+        )
+    resolved_model = _resolve_imagineart_model(
+        parameters, modality=modality, explicit=model
+    )
+    _pop_prompt_language(parameters)
+    raw_extra = parameters.pop("input", None)
+    extra: dict[str, Any] = {}
+    if raw_extra is not None:
+        if not isinstance(raw_extra, Mapping):
+            raise ValueError("ImagineArt parameters.input must be an object")
+        for key, value in raw_extra.items():
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("ImagineArt input keys must be non-empty strings")
+            extra[key] = value
+    ratio = parameters.pop("ratio", None)
+    if ratio is not None:
+        if "aspect_ratio" in parameters or "aspect_ratio" in extra:
+            raise ValueError("use either ratio or aspect_ratio")
+        if not isinstance(ratio, str) or not ratio.strip():
+            raise ValueError("ImagineArt ratio must be a non-empty string")
+        parameters["aspect_ratio"] = ratio.strip()
+    _take(
+        parameters,
+        {"aspect_ratio", "duration", "resolution", "style", "generate_audio"},
+    )
+    task_input: dict[str, Any] = {"prompt": prompt}
+    task_input.update(parameters)
+    task_input.update(extra)
+    task_input["prompt"] = prompt
+    return {"model": resolved_model, "input": task_input}
+
+
 def _base_url(env_name: str, default: str) -> str:
     value = os.environ.get(env_name, default).rstrip("/")
     parsed = urllib.parse.urlparse(value)
@@ -2912,6 +3003,119 @@ def _poll_hiapi(
     )
 
 
+def _imagineart_output_url(data: Mapping[str, Any], *, modality: str) -> str:
+    items = data.get("images" if modality == "image" else "videos")
+    if isinstance(items, list):
+        for item in items:
+            url = item.get("url") if isinstance(item, Mapping) else item
+            if isinstance(url, str) and url:
+                return url
+    raise AdapterFailure(
+        "ImagineArt did not return an output URL", code="missing_output"
+    )
+
+
+def _poll_imagineart(
+    job: Mapping[str, Any],
+    *,
+    base: str,
+    token: str,
+    task_id: str,
+    interval: float,
+    timeout_seconds: float,
+) -> tuple[Path, str]:
+    modality = job.get("modality")
+    if not isinstance(modality, str) or modality not in IMAGINEART_MODALITIES:
+        raise ValueError("ImagineArt adapter requires an image or video job")
+    targets = job.get("outputs")
+    if not isinstance(targets, list) or len(targets) != 1:
+        raise ValueError("provider adapter requires exactly one output")
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        document, _ = _request_json(
+            f"{base}/generations/{urllib.parse.quote(task_id, safe='')}/status",
+            provider="imagineart",
+            method="GET",
+            token=token,
+        )
+        data = document.get("data")
+        if not isinstance(data, Mapping):
+            raise AdapterFailure(
+                "ImagineArt returned an invalid response",
+                code="invalid_response",
+                request_id=task_id,
+            )
+        status = data.get("status")
+        if status == "completed":
+            url = _imagineart_output_url(data, modality=modality)
+            return _download(job, url, targets[0], provider="imagineart"), task_id
+        if status == "failed":
+            raise AdapterFailure(
+                "ImagineArt generation failed",
+                code="task_failed",
+                request_id=task_id,
+            )
+        if status not in IMAGINEART_POLL_PENDING:
+            raise AdapterFailure(
+                "ImagineArt returned an unknown generation status",
+                code="unknown_task_status",
+                request_id=task_id,
+            )
+        time.sleep(interval)
+    raise AdapterFailure(
+        "ImagineArt polling timed out",
+        category="timeout",
+        code="task_poll_timeout",
+        request_id=task_id,
+        retryable=True,
+    )
+
+
+def _run_imagineart(job: Mapping[str, Any]) -> tuple[Path, str]:
+    token = _credential("IMAGINE_API_KEY")
+    base = _base_url("IMAGINEART_BASE_URL", IMAGINEART_BASE_URL)
+    interval, timeout_seconds = _polling_config(
+        "IMAGINEART_POLL_INTERVAL",
+        "IMAGINEART_TIMEOUT_SECONDS",
+        provider="ImagineArt",
+    )
+    collecting = _collect_target(job)
+    if collecting is not None:
+        return _poll_imagineart(
+            job,
+            base=base,
+            token=token,
+            task_id=collecting,
+            interval=interval,
+            timeout_seconds=timeout_seconds,
+        )
+    body = compile_imagineart_payload(job)
+    modality = str(job.get("modality"))
+    created, headers = _request_json(
+        f"{base}/{modality}/generate",
+        provider="imagineart",
+        body=body,
+        token=token,
+    )
+    data = created.get("data")
+    task_id = _safe_public_id(data.get("id") if isinstance(data, Mapping) else None)
+    if task_id is None:
+        raise AdapterFailure(
+            "ImagineArt did not return a generation id",
+            code=_provider_code(created) or "missing_task_id",
+            request_id=_request_id(headers),
+        )
+    _record_handle(job, task_id)
+    return _poll_imagineart(
+        job,
+        base=base,
+        token=token,
+        task_id=task_id,
+        interval=interval,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -2924,6 +3128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "minimax-h3",
             "minimax-speech",
             "hiapi",
+            "imagineart",
         ),
     )
     args = parser.parse_args(argv)
@@ -2950,6 +3155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "minimax-h3": _run_minimax_video,
             "minimax-speech": _run_minimax_speech,
             "hiapi": _run_hiapi,
+            "imagineart": _run_imagineart,
         }
         result_paths, provider_job_id = runners[args.provider](job)
         paths = result_paths if isinstance(result_paths, list) else [result_paths]

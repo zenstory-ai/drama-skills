@@ -15,6 +15,7 @@
 
 ### Added
 
+- `short-drama-produce` 新增内置 ImagineArt 图片与视频接口（`provider_adapters.py imagineart`），模型 ID 显式配置，模型专属字段经 `parameters.input` 透传。
 - 新增 Seedance 2.6 视频提示词模型卡，说明如何选择首尾帧、角色图与音色参考，并提供两镜合生示例。内置 Seedance 接口支持指定输出分辨率。
 
 ### Changed

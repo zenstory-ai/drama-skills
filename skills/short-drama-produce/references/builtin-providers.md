@@ -115,6 +115,18 @@ HiAPI 提供单一 API Key 与统一的 `/v1/tasks` 异步任务协议，一套�
 
 官方文档：[HiAPI 媒体生成异步 API 指南](https://hiapi.ai/en/docs/api-guides/media-generation)、[创建任务接口](https://hiapi.ai/en/docs/api-references/media-generation/create-task)、[在线模型目录 JSON](https://hiapi.ai/docs/models.json)。
 
+## ImagineArt 图片与视频
+
+```json
+{"command": ["python3", "<SKILL_DIR>/scripts/provider_adapters.py", "imagineart"], "timeout_seconds": 3600}
+```
+
+- **必填环境变量**：`IMAGINE_API_KEY`；模型 ID 须显式配置（代码不硬编码模型版本），解析优先级为 `parameters.model` > 按模态环境变量（`IMAGINEART_IMAGE_MODEL` / `IMAGINEART_VIDEO_MODEL`）> `IMAGINEART_MODEL`，均缺失时在发包前安全失败。
+- **可选环境变量**：`IMAGINEART_BASE_URL`（HTTPS 地址覆盖，默认 `https://api.imagine.art/v1`）、`IMAGINEART_POLL_INTERVAL`（默认 `5` 秒）、`IMAGINEART_TIMEOUT_SECONDS`（默认 `1800` 秒）。
+- **任务与轮询**：支持 `image`（单次 1 张，`.png`/`.jpg`/`.jpeg`/`.webp`）与 `video`（单次 1 个，`.mp4`/`.mov`/`.webm`）。共享参数 `ratio` 自动映射为 `aspect_ratio`，另支持 `duration`、`resolution`、`style`、`generate_audio`；各模型专属字段（例如首帧 `image_url`）经 `parameters.input` 透传，本地参考文件不由本适配器上传，请绑定已托管的 HTTPS URL。提交 `POST /image/generate` 或 `POST /video/generate` 后立即落盘 `handle_path`，轮询 `GET /generations/{id}/status`（`pending` / `processing` → `completed` / `failed`）并下载 `images` / `videos` 中的产物 URL（签名链接有时效，落盘后以本地文件为准）。
+
+官方文档：[ImagineArt API](https://platform.imagine.art/docs)。
+
 ## v2.0 适配器外置路线图（Externalization Roadmap）
 
 - **v1.x（当前）**：`provider_adapters.py` 继续随技能内置，保持零第三方依赖与开箱即用；同时 `production_tool.py` 已优先读取配置文件中的 `reference_roles` / `audio_capable` 能力声明，不再把能力判断绑定在 `provider_adapters.py` 文件名上。
