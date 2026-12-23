@@ -53,6 +53,7 @@ HIAPI_OUTPUT_TYPES: dict[str, str] = {
 }
 HIAPI_AUXILIARY_OUTPUT_TYPES = frozenset({"first_frame", "last_frame", "thumbnail"})
 HIAPI_POLL_PENDING = frozenset({"queued", "handling", "archiving"})
+HIAPI_POLL_MAX_TRANSIENT_ERRORS = 3
 HIAPI_RETRYABLE_ERROR_CODES = frozenset(
     {
         "RATE_LIMITED",
@@ -2823,24 +2824,43 @@ def _poll_hiapi(
     ):
         raise ValueError("provider adapter requires at least one output")
     deadline = time.monotonic() + timeout_seconds
+    consecutive_transient_errors = 0
     while time.monotonic() < deadline:
-        document, _ = _request_json(
-            f"{base}/v1/tasks/{urllib.parse.quote(task_id, safe='')}",
-            provider="hiapi",
-            method="GET",
-            token=token,
-        )
-        resp_code = document.get("code")
-        if resp_code is not None and resp_code != 200:
-            err_code = _provider_code(document) or "task_poll_failed"
-            raise AdapterFailure(
-                "HiAPI task query failed",
-                code=err_code,
-                http_status=resp_code if isinstance(resp_code, int) and 100 <= resp_code <= 599 else None,
-                request_id=task_id,
-                retryable=err_code in HIAPI_RETRYABLE_ERROR_CODES,
-                detail=_safe_detail(document.get("message")),
+        try:
+            document, _ = _request_json(
+                f"{base}/v1/tasks/{urllib.parse.quote(task_id, safe='')}",
+                provider="hiapi",
+                method="GET",
+                token=token,
             )
+            resp_code = document.get("code")
+            if resp_code is not None and resp_code != 200:
+                err_code = _provider_code(document) or "task_poll_failed"
+                raise AdapterFailure(
+                    "HiAPI task query failed",
+                    code=err_code,
+                    http_status=(
+                        resp_code
+                        if isinstance(resp_code, int) and 100 <= resp_code <= 599
+                        else None
+                    ),
+                    request_id=task_id,
+                    retryable=err_code in HIAPI_RETRYABLE_ERROR_CODES,
+                    detail=_safe_detail(document.get("message")),
+                )
+        except AdapterFailure as exc:
+            if not exc.retryable:
+                raise
+            consecutive_transient_errors += 1
+            now = time.monotonic()
+            if (
+                consecutive_transient_errors > HIAPI_POLL_MAX_TRANSIENT_ERRORS
+                or now >= deadline
+            ):
+                raise
+            time.sleep(min(interval, max(0.0, deadline - now)))
+            continue
+        consecutive_transient_errors = 0
         data = document.get("data")
         status = data.get("status") if isinstance(data, Mapping) else None
         if status == "success":

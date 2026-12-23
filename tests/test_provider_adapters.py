@@ -3300,6 +3300,162 @@ class HiAPIAdapterTests(unittest.TestCase):
             for url, ua in seen_user_agents:
                 self.assertEqual(ua, provider_adapters.ADAPTER_USER_AGENT, f"missing User-Agent on {url}")
 
+    def test_hiapi_poll_tolerates_transient_errors_and_fails_fast_on_terminal_errors(
+        self,
+    ) -> None:
+        mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            out_dir = root / "out"
+            out_dir.mkdir()
+            job = self.make_job(
+                "video",
+                project_root=str(root),
+                output_root=str(out_dir),
+            )
+
+            # 1. Three consecutive transient poll errors, a healthy 'handling' poll
+            # (which resets the counter), two more transient errors, then 'success'.
+            poll_sequence: list[object] = [
+                provider_adapters.AdapterFailure(
+                    "hiapi HTTP request failed",
+                    category="network",
+                    code="network_error",
+                    retryable=True,
+                ),
+                provider_adapters.AdapterFailure(
+                    "hiapi HTTP request failed",
+                    category="server",
+                    code="http_502",
+                    http_status=502,
+                    retryable=True,
+                ),
+                provider_adapters.AdapterFailure(
+                    "hiapi HTTP request timed out",
+                    category="timeout",
+                    code="request_timeout",
+                    retryable=True,
+                ),
+                ({"code": 200, "data": {"status": "handling"}}, {}),
+                provider_adapters.AdapterFailure(
+                    "hiapi HTTP request failed",
+                    category="rate_limit",
+                    code="http_429",
+                    http_status=429,
+                    retryable=True,
+                ),
+                provider_adapters.AdapterFailure(
+                    "hiapi HTTP request failed",
+                    category="network",
+                    code="network_error",
+                    retryable=True,
+                ),
+                (
+                    {
+                        "code": 200,
+                        "data": {
+                            "status": "success",
+                            "output": [
+                                {"type": "video", "url": "https://cdn.hiapi.sh/v/ok.mp4"}
+                            ],
+                        },
+                    },
+                    {},
+                ),
+            ]
+            poll_calls = 0
+
+            def flaky_request_json(*args: object, **kwargs: object) -> tuple[dict[str, object], dict[str, str]]:
+                nonlocal poll_calls
+                item = poll_sequence[poll_calls]
+                poll_calls += 1
+                if isinstance(item, Exception):
+                    raise item
+                return item  # type: ignore[return-value]
+
+            class FakeVideoResp:
+                def __init__(self, payload: bytes) -> None:
+                    self._payload = payload
+
+                def __enter__(self) -> "FakeVideoResp":
+                    return self
+
+                def __exit__(self, *_: object) -> None:
+                    return None
+
+                def read(self, *_: object) -> bytes:
+                    data, self._payload = self._payload, b""
+                    return data
+
+            with mock.patch.object(
+                provider_adapters, "_request_json", side_effect=flaky_request_json
+            ), mock.patch.object(
+                provider_adapters.urllib.request,
+                "urlopen",
+                return_value=FakeVideoResp(mp4),
+            ), mock.patch.object(provider_adapters.time, "sleep") as sleep_mock:
+                path, task_id = provider_adapters._poll_hiapi(
+                    job,
+                    base="https://api.hiapi.sh",
+                    token="sk-test",
+                    task_id="tk-hiapi-01FLAKY001",
+                    interval=1.0,
+                    timeout_seconds=120.0,
+                )
+            self.assertEqual(task_id, "tk-hiapi-01FLAKY001")
+            assert isinstance(path, Path)
+            self.assertEqual(path.read_bytes(), mp4)
+            self.assertEqual(poll_calls, len(poll_sequence))
+            self.assertEqual(sleep_mock.call_count, 6)
+
+            # 2. Exceeding 3 consecutive transient errors raises the 4th error.
+            four_errors = [
+                provider_adapters.AdapterFailure(
+                    "hiapi HTTP request failed",
+                    category="network",
+                    code="network_error",
+                    retryable=True,
+                )
+                for _ in range(4)
+            ]
+            with mock.patch.object(
+                provider_adapters, "_request_json", side_effect=four_errors
+            ), mock.patch.object(provider_adapters.time, "sleep") as sleep_mock:
+                with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
+                    provider_adapters._poll_hiapi(
+                        job,
+                        base="https://api.hiapi.sh",
+                        token="sk-test",
+                        task_id="tk-hiapi-01FLAKY002",
+                        interval=1.0,
+                        timeout_seconds=120.0,
+                    )
+            self.assertEqual(ctx.exception.code, "network_error")
+            self.assertEqual(sleep_mock.call_count, 3)
+
+            # 3. Non-retryable error (e.g. 401 auth) fails immediately without sleeping.
+            auth_err = provider_adapters.AdapterFailure(
+                "hiapi HTTP request failed",
+                category="authentication",
+                code="http_401",
+                http_status=401,
+                retryable=False,
+            )
+            with mock.patch.object(
+                provider_adapters, "_request_json", side_effect=[auth_err]
+            ), mock.patch.object(provider_adapters.time, "sleep") as sleep_mock:
+                with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
+                    provider_adapters._poll_hiapi(
+                        job,
+                        base="https://api.hiapi.sh",
+                        token="sk-test",
+                        task_id="tk-hiapi-01FLAKY003",
+                        interval=1.0,
+                        timeout_seconds=120.0,
+                    )
+            self.assertEqual(ctx.exception.http_status, 401)
+            self.assertEqual(sleep_mock.call_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
