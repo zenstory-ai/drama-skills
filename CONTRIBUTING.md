@@ -38,33 +38,17 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 ```
 
 文件缺失或只有注释时，测试必须失败；词表内容、扫描命中和私有来源指纹不得提交或写入
-公共日志。精确词表扫描只抓字面泄漏，不能证明已脱离原样照搬。从非公开材料提炼经验时，须按
-维护者专用的 `short-drama-knowhow` 流程完成脱敏改写、确保不复现原作表达，再按规则等级验证：
+公共日志。精确词表扫描只抓字面泄漏，不能证明已脱离原样照搬。从非公开材料提炼经验时，
+按 [AGENTS.md](AGENTS.md)「从非公开材料提炼经验」完成隔离、脱敏改写与反查，再按规则等级验证：
 只有新增或收紧硬性规则（`structural_invariant` / `reviewed_invariant`）时，才需用
 全新子会话跑匿名样本并做独立盲评；新增或修改 `craft_default` / `taste_option` 只需完成脱敏、
 核查反例边界并通过仓库回归测试；放宽、收窄或废止过严、过时的旧规则，凭明确反例或模型
 更新事实即可直接修改并通过现有测试，免跑双盲评测。
 
-该维护技能故意不放在公共 `skills/*` 目录中，并在其 `SKILL.md` 与 `agents/openai.yaml`
-中均明确限定仅由维护者显式触发。维护者需在受控工作副本中手动建好软链到所用 Agent 宿主的技能目录，普通创作者无需安装：
-
-```bash
-# 按所用宿主设置技能目录，例如：
-#   Claude Code: "$HOME/.claude/skills"
-#   Codex:       "${CODEX_HOME:-$HOME/.codex}/skills"
-#   Antigravity: "$HOME/.gemini/config/skills"
-#   其他支持 Agent Skill 规范的宿主：对应全局或项目级 skills 目录
-SKILLS_DIR="${SKILLS_DIR:-$HOME/.claude/skills}"
-mkdir -p "$SKILLS_DIR"
-ln -s "$PWD/maintainers/skills/short-drama-knowhow" \
-  "$SKILLS_DIR/short-drama-knowhow"
-```
-
-已存在同名路径时先核对并移除旧链接；不要把此目录移动到公共 `skills/`。
-内部研究记录与盲测过程材料保存在仓库外的工作区，或放在已被 Git 忽略的 `.omx/evals/`、
-`maintainers/evals/` 目录中，公开测试不得依赖这些本地材料；受保护 CI 需要检查外部
-文件时直接传入外部路径，不要把它们拷回公开目录。重要规则增删与跨文件格式变更统一
-记入仓库 `.agents/notes/` 决策笔记，版本演进与回退直接查 Git 提交历史。
+内部研究记录与盲测过程材料保存在仓库外的工作区，或放在已被 Git 忽略的 `.omx/evals/`
+目录中，公开测试不得依赖这些本地材料；受保护 CI 需要检查外部文件时直接传入外部路径，
+不要把它们拷回公开目录。重要规则增删与跨文件格式变更统一记入仓库 `.agents/notes/`
+决策笔记，版本演进与回退直接查 Git 提交历史。
 
 ## 修改后必跑
 

@@ -10,6 +10,7 @@ tests/local-terms.txt
 .github/agents/
 .github/hooks/
 .github/skills/
+# 旧检出里可能还留着私有盲测材料，目录已移除但继续忽略，避免误提交。
 maintainers/evals/
 .coverage
 # Scratch space for local showcase workspaces: real creator projects, opened in

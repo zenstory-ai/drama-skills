@@ -207,7 +207,6 @@ class InstallationResolutionTests(unittest.TestCase):
                 discovered.add(child.name)
 
         self.assertEqual(discovered, EXPECTED_SKILLS)
-        self.assertNotIn("short-drama-knowhow", discovered)
 
     def test_core_cli_initializes_from_antigravity_skill_layouts(self) -> None:
         for label, rel_target in (

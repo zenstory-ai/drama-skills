@@ -181,7 +181,7 @@ def release_facing_text_files() -> list[Path]:
     # swept in whatever a maintainer kept locally — a showcase project under an
     # ignored path carried real provider responses through this scan, while the
     # published example project was never covered at all.
-    roots = ("skills/", "maintainers/", "examples/", "docs/", "evaluations/")
+    roots = ("skills/", "examples/", "docs/", "evaluations/")
     tracked = tracked_paths()
     selected = [
         name
@@ -210,9 +210,10 @@ def local_forbidden_terms() -> frozenset[str]:
 class ShippingBoundaryTests(unittest.TestCase):
     def test_maintainer_private_artifacts_are_local_only(self) -> None:
         ignored = (SUITE / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn(".omx/", ignored)
         self.assertIn("maintainers/evals/", ignored)
         self.assertIn("tests/local-terms.txt", ignored)
-        private = {"maintainers/evals", "tests/local-terms.txt"}
+        private = {".omx/", "maintainers/evals", "tests/local-terms.txt"}
         self.assertEqual(
             [name for name in tracked_paths() if name.startswith(tuple(private))],
             [],
@@ -298,40 +299,6 @@ class ShippingBoundaryTests(unittest.TestCase):
             findings,
             [],
             "maintainer-local release vocabulary found in: " + ", ".join(findings),
-        )
-
-    def test_maintainer_tree_has_no_credentials_or_private_locators(self) -> None:
-        patterns = {
-            "IPv4 address": re.compile(
-                r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?(?!\d)"
-            ),
-            "network URI": re.compile(
-                r"\b(?:https?|mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis)://",
-                re.IGNORECASE,
-            ),
-            "machine path": re.compile(
-                r"(?<![\w.])/(?:Users|home|private|var|tmp)/|\b[A-Za-z]:[\\/]"
-            ),
-            "credential assignment": re.compile(
-                r"\b(?:password|passwd|secret|api[_-]?key|access[_-]?token)"
-                r"\s*[:=]\s*[^\s<]+",
-                re.IGNORECASE,
-            ),
-            "private key": re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-        }
-        maintainer_root = SUITE / "maintainers"
-        findings: list[str] = []
-        for path in release_facing_text_files():
-            if maintainer_root not in path.parents:
-                continue
-            text = path.read_text(encoding="utf-8")
-            for label, pattern in patterns.items():
-                if pattern.search(text):
-                    findings.append(f"{path.relative_to(SUITE)}: {label}")
-        self.assertEqual(
-            findings,
-            [],
-            "private locator or credential material found:\n" + "\n".join(findings),
         )
 
     def test_shipping_tree_has_no_machine_absolute_paths(self) -> None:
