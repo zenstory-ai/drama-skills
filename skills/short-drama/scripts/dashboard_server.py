@@ -91,6 +91,7 @@ REQUEST_OVERHEAD_BYTES = 64 * 1024
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 SESSION_SCHEMA = "1.0"
 SESSION_RELATIVE = PurePosixPath(".short-drama/dashboard.json")
+WINDOWS = os.name == "nt"
 SESSION_LOCK_SUFFIX = ".lock"
 DEFAULT_PORT = 8765
 DETACH_TIMEOUT_SECONDS = 20.0
@@ -795,6 +796,9 @@ class ProjectStore:
             not raw
             or pure.is_absolute()
             or any(part in ("", ".", "..") for part in pure.parts)
+            # There "C:" names a drive, and joining it leaves the project; "a:b" is a
+            # stream of a. No Windows file name holds a colon, so nothing real is refused.
+            or (WINDOWS and ":" in raw)
         ):
             raise DashboardError(HTTPStatus.BAD_REQUEST, "unsafe project-relative path")
         # Run state and the dashboard session live here; no document may point the page at them.

@@ -1262,11 +1262,9 @@ class DashboardSessionTests(unittest.TestCase):
             session_path = workspace / ".short-drama/dashboard.json"
             installed = self.install(directory)
             script = installed / "scripts/dashboard_server.py"
-            current = script.read_text(encoding="utf-8")
-            script.write_text(
-                current.replace('"/api/projects"', '"/api/projects-before"'),
-                encoding="utf-8",
-            )
+            # Bytes: text mode would change the line endings on Windows, and so the code.
+            current = script.read_bytes()
+            script.write_bytes(current.replace(b'"/api/projects"', b'"/api/projects-before"'))
             start = ("--workspace", str(workspace), "--port", "0", "--detach")
             first = self.run_installed(installed, *start)
             self.addCleanup(self.run_dashboard, "--workspace", str(workspace), "--stop")
@@ -1275,7 +1273,7 @@ class DashboardSessionTests(unittest.TestCase):
             assert old is not None
             self.assertEqual(self.get_status(old, "/api/projects"), 404)
 
-            script.write_text(current, encoding="utf-8")
+            script.write_bytes(current)
             second = self.run_installed(installed, *start)
             self.assertEqual(second.returncode, 0, second.stderr)
             new = dashboard_server.read_session(session_path)
@@ -4217,6 +4215,18 @@ class DashboardViewEndpointTests(unittest.TestCase):
         self.assertEqual(self.film()["match"], "source")
         os.utime(clip, ns=(3_000_000_000, 3_000_000_000))
         self.assertEqual(self.film()["match"], "current")
+
+    def test_a_drive_or_stream_name_is_not_a_project_path_on_windows(self) -> None:
+        store = self.server.store
+        for path in ("C:/Users/me/take.mp4", "C:take.mp4", "剧集/D:/take.mp4", "剧集/EP001/剧本.md:hidden"):
+            with self.subTest(path):
+                with patch.object(dashboard_server, "WINDOWS", True):
+                    with self.assertRaises(dashboard_server.DashboardError) as refused:
+                        store._safe_relative(path)
+                    self.assertEqual(refused.exception.status, 400)
+                # Elsewhere a colon is an ordinary character in a file name.
+                with patch.object(dashboard_server, "WINDOWS", False):
+                    self.assertEqual(store._safe_relative(path).as_posix(), path)
 
     def test_render_sources_outside_the_project_are_never_read(self) -> None:
         outside = self.workspace / "outside"
