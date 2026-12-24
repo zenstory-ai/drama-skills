@@ -13,6 +13,10 @@
 
 ## [Unreleased]
 
+## [0.14.3] - 2026-12-24
+
+本版让剪辑保住表演的停顿和素材原声，付过费的生成任务断线后能放心取回，并重做创作台的首页与分集各页；另新增 Seedance 2.6 视频提示词模型卡。
+
 *升级*：剪过的剧集先跑一次 `edit_tool.py check`。以下写法现在会报错：`环境声 1` 这类给只写一条的字段加编号，去掉编号即可；`接镜匹配` 只写 `开` 或 `无`；`原声`、`片尾淡出` 若写过别的备注，改写到 `声音` 或 `取舍`。旧成片重新渲染一次，创作台才能确认它是不是当前版。
 
 ### Added
@@ -2281,7 +2285,8 @@ image-prompts / storyboard / video-prompts / review。
 fresh-agent 双臂盲测、独立 reviewer verdict 与 protected-release gate 三项未完成，
 由维护者知情后放行；相应记录以 `hold` 而非 `promotion` 留在仓库外的受控工作区。
 
-[Unreleased]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.2...HEAD
+[Unreleased]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.3...HEAD
+[0.14.3]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.2...v0.14.3
 [0.14.2]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.1...v0.14.2
 [0.14.1]: https://github.com/zenstory-ai/drama-skills/compare/v0.14.0...v0.14.1
 [0.14.0]: https://github.com/zenstory-ai/drama-skills/compare/v0.13.0...v0.14.0
