@@ -10,7 +10,7 @@ Status: implemented
 
 - 删除 `maintainers/` 整个目录。`AGENTS.md` 新增「从非公开材料提炼经验」一节，保留只读隔离、脱敏改写、反查与阻断级规则盲评；`CLAUDE.md` 引用 `AGENTS.md`，各宿主读到同一份。
 - `CONTRIBUTING.md` 改为指向该节，去掉软链安装说明；按规则等级验证的要求不变。
-- 测试不再扫描 `maintainers/`，只针对该目录的凭据扫描一并删除；`.omx/` 加入「私有材料必须被忽略且未入库」的断言。`.gitignore` 继续忽略 `maintainers/evals/`，防止旧检出里的私有材料被误提交。
+- 测试不再扫描 `maintainers/`，只针对该目录的凭据扫描一并删除；`.omx/` 加入「私有材料必须被忽略且未入库」的断言。`.gitignore` 与测试里的 `maintainers/evals/` 一并删除，私有盲测材料只放仓库外或 `.omx/evals/`。
 - 受保护发布门禁（`tests/private_release_gate.py`）不变。
 
 本篇推翻 [私有 knowhow 技能与受保护发布门禁留在公共树之外](../process/2026-07-21-private-knowhow-and-protected-release-gate.md) 中保留独立维护者技能的部分，门禁部分仍然有效。

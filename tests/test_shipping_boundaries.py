@@ -211,9 +211,8 @@ class ShippingBoundaryTests(unittest.TestCase):
     def test_maintainer_private_artifacts_are_local_only(self) -> None:
         ignored = (SUITE / ".gitignore").read_text(encoding="utf-8").splitlines()
         self.assertIn(".omx/", ignored)
-        self.assertIn("maintainers/evals/", ignored)
         self.assertIn("tests/local-terms.txt", ignored)
-        private = {".omx/", "maintainers/evals", "tests/local-terms.txt"}
+        private = {".omx/", "tests/local-terms.txt"}
         self.assertEqual(
             [name for name in tracked_paths() if name.startswith(tuple(private))],
             [],
