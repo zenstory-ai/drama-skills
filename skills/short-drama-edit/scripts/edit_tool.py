@@ -4846,7 +4846,7 @@ def _build_screen_text_ass(
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
         "Effect, Text\n"
     )
-    lines: list[str] = []
+    portrait_lines: list[str] = []
     for layer in layers:
         items = [str(item["text"]) for item in layer.get("items", ())]
         if not items:
@@ -4857,11 +4857,11 @@ def _build_screen_text_ass(
                 f"{{\\fs{sub_size}\\b0\\1a&H33&}}{_ass_text(secondary)}"
             )
         joined_text = "\\N".join(rendered)
-        lines.append(
+        portrait_lines.append(
             f"Dialogue: 0,{_ass_time(layer['start'])},{_ass_time(layer['end'])},"
             f"字卡,,0,0,0,,{joined_text}"
         )
-    return header + "\n".join(lines) + "\n"
+    return header + "\n".join(portrait_lines) + "\n"
 
 
 def _ass_text(text: str) -> str:
