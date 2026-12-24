@@ -255,6 +255,10 @@ export const formatCountdown = (/** @type {number} */ seconds) => {
 export const subtitleBottomU = (/** @type {number} */ width, /** @type {number} */ height) =>
   width > height ? 9 : 24;
 
+/** A subtitle simply appears; only a line with highlighted words grows into place. */
+export const subtitleTransform = (/** @type {string[]} */ keys, /** @type {number} */ pop) =>
+  keys.length ? `scale(${0.94 + 0.06 * pop})` : "none";
+
 /** Adaptive overlay width cap: preserves portrait ratios while keeping landscape panels compact. */
 export const panelWidth = (
   /** @type {number} */ width,

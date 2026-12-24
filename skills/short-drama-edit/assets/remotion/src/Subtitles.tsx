@@ -2,7 +2,7 @@ import React from "react";
 import { AbsoluteFill, spring, useCurrentFrame, useVideoConfig } from "remotion";
 import { Cue } from "./schema";
 import { assertFamilyResolves } from "./font";
-import { lineEms, subtitleBottomU } from "./rules.mjs";
+import { lineEms, subtitleBottomU, subtitleTransform } from "./rules.mjs";
 import { SANS, SUBTITLE } from "./screen/tokens";
 
 /** Splits a line into plain and highlighted runs, earliest (then longest) keyword first. */
@@ -74,7 +74,7 @@ export const Subtitles: React.FC<{ cues: Cue[] }> = ({ cues }) => {
           paintOrder: "stroke fill",
           textShadow: `0 ${u * 0.25}px ${u * 0.6}px rgba(0,0,0,0.55)`,
           opacity: Math.min(1, age / 0.06),
-          transform: `scale(${0.94 + 0.06 * pop})`,
+          transform: subtitleTransform(cue.keys, pop),
         }}
       >
         {runs(cue.text, cue.keys).map((run, index) =>

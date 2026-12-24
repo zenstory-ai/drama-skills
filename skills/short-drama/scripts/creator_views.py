@@ -57,6 +57,12 @@ CUT_LIST = "剪辑单.md"
 CREATOR_DOCUMENTS = (SCREENPLAY, SETTINGS, STORYBOARD, IMAGE_PROMPTS, VIDEO_PROMPTS)
 # Where the edit stage writes the finished film, relative to the episode.
 FILM = "制作成果/成片/成片.mp4"
+# Written by the edit tool's render beside the film: which cut list, which
+# sources, and whether it was a partial or subtitle-free render.
+RENDER_RECORD = "制作成果/成片/渲染记录.json"
+# The film the latest render replaced, with the record it had; either may be absent.
+PREVIOUS_FILM = "制作成果/成片/上一版成片.mp4"
+PREVIOUS_RECORD = "制作成果/成片/上一版渲染记录.json"
 
 # ------------------------------------------------------------------ shot size
 
@@ -750,15 +756,22 @@ def usable_groups(
 # the edit tool is the one that refuses a malformed cut list.
 CUT_HEADING_RE = re.compile(r"^##[ \t\u3000]+(CUT-[^\s·]+)[ \t\u3000]*(?:·[ \t\u3000]*(.*))?\r?$")
 CUT_FIELD_RE = re.compile(
-    rf"^[ \t\u3000]*[-*+][ \t\u3000]*({_FIELD_KEY_HEAD})[ \t\u3000]*(.*)$"
+    rf"^[ \t\u3000]*[-*+][ \t\u3000]+({_FIELD_KEY_HEAD})[ \t\u3000]*(.*)$"
 )
 PICTURE_KEYS = {"亮度": "brightness", "饱和": "saturation", "色温": "warmth"}
 PICTURE_TERM_RE = re.compile(r"(亮度|饱和|色温)\s*([+-]?[0-9]*\.?[0-9]+)")
+PICTURE_RANGES = {"brightness": (-0.25, 0.25), "saturation": (0.0, 2.0), "warmth": (-30.0, 30.0)}
+STILL_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
 SOURCE_RE = re.compile(r"^((?:GROUP|MOTION|SHOT|IMG)-\S+)\s*·\s*(.+?)\s*$")
 MOVE_RE = re.compile(r"^(推近|拉远|左移|右移|上移|下移)\s*([0-9]+)\s*[%％]$")
 MOVE_RATE_RE = re.compile(r"^(推近|拉远|左移|右移|上移|下移)\s*([0-9]+(?:\.[0-9]+)?)\s*[%％]\s*[/／]\s*秒$")
+MOVE_RANGE_PERCENT = (1, 30)
+MOVE_RANGE_RATE = (0.1, 10.0)
 BED_RE = re.compile(r"^\s*(?:(-?[0-9]+(?:\.[0-9]+)?)\s+)?(.+?)\s*$")
 VOICE_RE = re.compile(r"^\s*(-?[0-9]+(?:\.[0-9]+)?)\s+(.+?)\s*$")
+CLIP_SOUND_RE = re.compile(r"^(增益|提前|延后)\s*[：:]?\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*(dB|秒|s)?$", re.I)
+CLIP_GAIN_RANGE_DB = (-40.0, 6.0)
+BED_FADE = 0.3
 # BEGIN SHARED: time_range
 # A time range in 剪辑单.md: any dash an input method produces (`-–—－−~～`)
 # separates the two seconds, and each side is one plain decimal -- `2`, `0.5`
@@ -785,16 +798,23 @@ _SECONDS = rf"({SECONDS})"
 WINDOW_RE = re.compile(rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s*$")
 CUE_RE = re.compile(rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s+(.+?)\s*$")
 KEYWORDS_RE = re.compile(r"[（(]重点[：:]\s*(.+?)\s*[）)]\s*$")
-SCREEN_TEXT_STYLES = ("卡片", "系统面板", "任务面板", "角标", "字卡")
+SCREEN_TEXT_STYLES = ("卡片", "系统面板", "任务面板", "角标", "字卡", "字卡左", "字卡右")
 SCREEN_TEXT_RE = re.compile(
     rf"^\s*{_SECONDS}\s*{RANGE_DASH}\s*{_SECONDS}\s+(" + "|".join(SCREEN_TEXT_STYLES) + r")\s+(.+?)\s*$"
 )
 COUNTDOWN_RE = re.compile(r"[（(]倒计时[：:]\s*([0-9]+(?:\.[0-9]+)?|接续)\s*[）)]\s*$")
 RARITY_RE = re.compile(r"[（(](传说|史诗|稀有)[）)]$")
+COUNTDOWN_STYLES = ("任务面板", "角标")
+RARITY_STYLES = ("系统面板", "任务面板")
+CUE_OVERLAP = 0.005
 OPTIONS_RE = re.compile(
-    r"[（(]\s*((?:(?:起点|增益)[：:]|叠音(?=\s*(?:[；;）)]|$)))[^（）()]*)[）)]\s*$"
+    r"[（(]\s*((?:(?:起点|增益|淡入|淡出)[：:]|叠音(?=\s*(?:[；;）)]|$)))[^（）()]*)[）)]\s*$"
 )
-OPTION_RE = re.compile(r"^(起点|增益)[：:]\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*(?:dB)?$", re.I)
+OPTION_RE = re.compile(r"^(起点|增益|淡入|淡出)[：:]\s*([+-]?[0-9]+(?:\.[0-9]+)?)\s*(dB)?$", re.I)
+# Fields a cut writes once, so without a number.
+SINGLE_FIELD_NUMBERED_RE = re.compile(
+    r"^(?:来源|入点|出点|时长|取舍|重放|声音|原声|画面|字幕时间|运镜|环境声)\s*\d+$"
+)
 NUMBERED_RE = {
     "字幕": re.compile(r"^字幕(?:\s*(\d+))?$"),
     "画面文字": re.compile(r"^画面文字(?:\s*(\d+))?$"),
@@ -811,6 +831,7 @@ NUMBERED_RE = {
 GRAIN_LIMIT = 20.0
 LOUDNESS_RANGE_LUFS = (-70.0, -5.0)
 TRUE_PEAK_RANGE_DBTP = (-9.0, 0.0)
+END_FADE_LIMIT = 5.0
 _MINUS_SIGNS = str.maketrans({"−": "-", "－": "-", "﹣": "-", "＋": "+"})
 _SPEC_SECONDS = re.compile(r"(?:约|大约)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒|sec)?", re.I)
 _SPEC_MINUTES = re.compile(
@@ -844,6 +865,20 @@ def spec_value(value: str) -> str:
     return strip_parentheticals(value).translate(_MINUS_SIGNS).strip()
 
 
+def clip_sound_text(value: str) -> str:
+    """A cut's 「原声」 without its （…） remarks and closing 。; 「保留原声」 is 「保留」.
+
+    A remark that states a setting stays, so 「保留（增益：-6）」 is refused, not
+    played at full level.
+    """
+    setting = r"(?:增益|提前|延后)\s*[：:]?\s*(?:大?约)?\s*[+-]?\.?[0-9]"
+    text, bare = value.translate(_MINUS_SIGNS), spec_value(value)
+    if len(re.findall(setting, text)) != len(re.findall(setting, bare)):
+        return text.strip()
+    bare = bare.rstrip("；;。 　")
+    return "保留" if bare == "保留原声" else bare
+
+
 def parse_spec_seconds(value: str) -> float:
     """`90`, `90 秒`, `约 90s`, `1分30秒`, `1:30` -> seconds; anything else is refused."""
     text = spec_value(value)
@@ -871,7 +906,7 @@ def _search_first(pattern: str, texts: tuple[str, ...]) -> re.Match[str] | None:
 
 def read_delivery_field(name: str, value: str) -> dict[str, Any]:
     """What one 交付规格 field sets: keys among target / lufs / true_peak / burn /
-    grain / shot_match / frame / fps. An unrelated field sets nothing."""
+    grain / shot_match / end_fade / frame / fps. An unrelated field sets nothing."""
     if name == "成片目标时长":
         return {"target": parse_spec_seconds(value)}
     if name == "交付响度":
@@ -920,8 +955,24 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
                 f"颗粒 {amount} 超出 0–{GRAIN_LIMIT:g}；这一档以上不再像胶片，像信号故障"
             )
         return {"grain": amount or None}
+    if name == "片尾淡出":
+        stated = spec_value(value).rstrip("。 　")
+        if stated in {"无", "不加", "不淡出"}:
+            return {"end_fade": None}
+        try:
+            fade = parse_spec_seconds(stated)
+        except ValueError:
+            raise ValueError(f"看不懂片尾淡出「{value.strip()}」；写秒数（如 0.80 秒）或「无」") from None
+        if not 0.0 <= fade <= END_FADE_LIMIT:
+            raise ValueError(f"片尾淡出 {fade:g} 秒超出 0–{END_FADE_LIMIT:g} 秒")
+        return {"end_fade": fade or None}
     if name == "接镜匹配":
-        return {"shot_match": spec_value(value) not in {"无", "关"}}
+        switch = re.split(r"[，,。；;\s]", spec_value(value), maxsplit=1)[0]
+        if switch in {"无", "关", "关闭", "关掉", "不开", "不做", "不用", "不需要"}:
+            return {"shot_match": False}
+        if switch in {"开", "开启", "启用", "是", "做", "默认", "默认开启", "自动", "自动接镜"}:
+            return {"shot_match": True}
+        raise ValueError(f"看不懂接镜匹配「{value.strip()}」；关闭写「无」，开启写「开」或不写这一行")
     if name == "画幅与帧率":
         result: dict[str, Any] = {}
         size = re.search(r"([0-9]{2,5})\s*[×xX*]\s*([0-9]{2,5})", value)
@@ -943,9 +994,9 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
 # END SHARED: delivery_spec
 
 
-def _delivery(lines: list[str]) -> dict[str, Any]:
+def _delivery(lines: list[str], warnings: Optional[list[str]] = None) -> dict[str, Any]:
     """The 交付规格 as the edit tool reads it (same shared reader); a value the
-    edit tool would refuse is left blank here instead of guessed."""
+    edit tool would refuse is left blank and reported instead of guessed."""
     delivery: dict[str, Any] = {
         "target": None,
         "lufs": None,
@@ -955,15 +1006,21 @@ def _delivery(lines: list[str]) -> dict[str, Any]:
         "grain": None,
         # The edit tool matches shots within a scene unless 「接镜匹配：无」.
         "shot_match": True,
+        "end_fade": None,
     }
-    keys = {"target", "lufs", "burn", "frame", "fps", "grain", "shot_match"}
+    keys = set(delivery)
     for raw in lines:
         match = CUT_FIELD_RE.match(raw)
         if not match:
             continue
+        name = _strip_emphasis(match.group(1))
         try:
-            found = read_delivery_field(_strip_emphasis(match.group(1)), match.group(2).strip())
-        except ValueError:
+            found = read_delivery_field(name, match.group(2).strip())
+        except ValueError as exc:
+            if warnings is not None:
+                warnings.append(f"{CUT_LIST}：{exc}")
+            if name == "接镜匹配":
+                delivery["shot_match"] = None
             continue
         for key, value in found.items():
             if key in keys:
@@ -971,7 +1028,7 @@ def _delivery(lines: list[str]) -> dict[str, Any]:
     return delivery
 
 
-def _entries(fields: dict[str, str], label: str) -> tuple[bool, list[str]]:
+def _entries(fields: dict[str, str], label: str, unread: Optional[list[str]] = None) -> tuple[bool, list[str]]:
     """One kind of field, written once plain or as 「<label> 1..N」, in order.
 
     Returns whether the numbered form was used, and the values.
@@ -988,36 +1045,60 @@ def _entries(fields: dict[str, str], label: str) -> tuple[bool, list[str]]:
         else:
             numbered.append((int(match.group(1)), value))
     if numbered:
-        return True, [value for _, value in sorted(numbered)]
+        numbered.sort()
+        if unread is not None and (
+            plain is not None or [number for number, _ in numbered] != list(range(1, len(numbered) + 1))
+        ):
+            unread.append(label)
+        return True, [value for _, value in numbered]
     return False, [] if plain is None else [plain]
 
 
-def _subtitles(fields: dict[str, str]) -> list[dict[str, Any]]:
+def _subtitles(fields: dict[str, str], unread: Optional[list[str]] = None) -> list[dict[str, Any]]:
+    def refuse(name: str) -> None:
+        if unread is not None:
+            unread.append(name)
+
     def keywords(value: str) -> tuple[str, list[str]]:
         marked = KEYWORDS_RE.search(value)
         if not marked:
             return value.strip(), []
+        line = value[: marked.start()].strip()
         words = [word.strip() for word in marked.group(1).split("｜")]
-        return value[: marked.start()].strip(), words
+        if any(word not in line or not word.strip("，、；：。～,.;:~…— \u3000") for word in words):
+            refuse("字幕重点词")
+        return line, words
 
-    numbered, entries = _entries(fields, "字幕")
+    numbered, entries = _entries(fields, "字幕", unread)
+    timed = fields.get("字幕时间")
     cues: list[dict[str, Any]] = []
     if numbered:
+        if timed is not None:
+            refuse("字幕时间")
         for value in entries:
             found = CUE_RE.match(value)
             if not found:
+                refuse("字幕")
                 continue
             text, words = keywords(found.group(3))
             cues.append({"s": float(found.group(1)), "e": float(found.group(2)), "text": text, "keys": words})
+        if any(later["s"] < earlier["e"] for earlier, later in zip(cues, cues[1:])):
+            refuse("字幕")
         return cues
     if not entries or entries[0].strip() == "无":
+        if timed is not None and timed.strip() not in ("", "无"):
+            refuse("字幕时间")
         return []
     inline = inline_subtitle_timing(entries[0])
     if inline is not None:
+        if timed is not None:
+            refuse("字幕时间")
         text, words = keywords(inline[2])
         return [{"s": inline[0], "e": inline[1], "text": text, "keys": words}]
     text, words = keywords(entries[0])
-    window = WINDOW_RE.match(fields.get("字幕时间", ""))
+    window = WINDOW_RE.match(timed or "")
+    if timed is not None and window is None:
+        refuse("字幕时间")
     return [{
         "s": float(window.group(1)) if window else None,
         "e": float(window.group(2)) if window else None,
@@ -1025,9 +1106,9 @@ def _subtitles(fields: dict[str, str]) -> list[dict[str, Any]]:
     }]
 
 
-def _screen_texts(fields: dict[str, str]) -> list[dict[str, Any]]:
-    texts = []
-    for value in _entries(fields, "画面文字")[1]:
+def _screen_texts(fields: dict[str, str], unread: list[str]) -> list[dict[str, Any]]:
+    texts: list[dict[str, Any]] = []
+    for value in _entries(fields, "画面文字", unread)[1]:
         if value.strip() == "无":
             continue
         countdown: Optional[float] = None
@@ -1041,7 +1122,9 @@ def _screen_texts(fields: dict[str, str]) -> list[dict[str, Any]]:
                 countdown = float(counted.group(1))
         found = SCREEN_TEXT_RE.match(value)
         if not found:
+            unread.append("画面文字")
             continue
+        style = found.group(3)
         items, rarities = [], []
         for raw in found.group(4).split("｜"):
             item = raw.strip()
@@ -1049,94 +1132,166 @@ def _screen_texts(fields: dict[str, str]) -> list[dict[str, Any]]:
             cleaned = item[: rare.start()].strip() if rare else item
             items.append(re.sub(r"([0-9][0-9,]*\s*)／(?=\s*[0-9])", r"\1/", cleaned))
             rarities.append(rare.group(1) if rare else None)
+        if (
+            not all(items)
+            or (counted and style not in COUNTDOWN_STYLES)
+            or (any(rarities) and style not in RARITY_STYLES)
+        ):
+            unread.append("画面文字")
         texts.append({
-            "s": float(found.group(1)), "e": float(found.group(2)), "style": found.group(3),
+            "s": float(found.group(1)), "e": float(found.group(2)), "style": style,
             "items": items, "rarities": rarities, "countdown": countdown, "resume": resume,
         })
+    # The corner chip has its own place; everything else shares one.
+    for corner in (True, False):
+        placed = sorted((text for text in texts if (text["style"] == "角标") == corner), key=lambda text: text["s"])
+        if any(later["s"] < earlier["e"] - CUE_OVERLAP for earlier, later in zip(placed, placed[1:])):
+            unread.append("画面文字")
     return texts
 
 
-def _sound_effects(fields: dict[str, str]) -> list[dict[str, Any]]:
+def _sound_effects(fields: dict[str, str], unread: list[str]) -> list[dict[str, Any]]:
     effects = []
-    for value in _entries(fields, "音效")[1]:
+    for value in _entries(fields, "音效", unread)[1]:
         if value.strip() == "无":
             continue
-        value, gain, offset, _ = _options(value)
-        found = CUE_RE.match(value)
-        if not found:
+        stated = _options(value)
+        found = CUE_RE.match(stated[0]) if stated else None
+        if not stated or not found:
+            unread.append("音效")
             continue
         effects.append({
             "s": float(found.group(1)), "e": float(found.group(2)), "path": found.group(3),
-            "gain": gain, "from": offset,
+            "gain": stated[1].get("增益", 0.0), "from": stated[1].get("起点", 0.0),
         })
     return effects
 
 
-def _options(value: str, *, allow_overlap: bool = False) -> tuple[str, float, float, bool]:
-    """Split 「（起点：<秒>；增益：<dB>；叠音）」 off a sound line: (rest, gain, 起点, 叠音)."""
+def _options(
+    value: str, *, allow_overlap: bool = False, allow_fades: bool = False
+) -> Optional[tuple[str, dict[str, float], bool]]:
+    """Split 「（起点：<秒>；增益：<dB>；叠音）」 off a sound line: (rest, what it states, 叠音).
+
+    None when the edit tool refuses it: the file name it would leave is not one.
+    """
 
     stated = OPTIONS_RE.search(value)
     if not stated:
-        return value, 0.0, 0.0, False
+        return value, {}, False
     options: dict[str, float] = {}
     overlap = False
     for part in re.split(r"[；;]", stated.group(1)):
         token = part.strip()
-        if allow_overlap and token == "叠音":
+        if allow_overlap and token == "叠音" and not overlap:
             overlap = True
             continue
         found = OPTION_RE.match(token)
-        if not found:
-            return value, 0.0, 0.0, False
+        if (
+            not found or found.group(1) in options
+            or (found.group(3) and found.group(1) != "增益")
+            or (found.group(1) in ("淡入", "淡出") and not allow_fades)
+        ):
+            return None
         options[found.group(1)] = float(found.group(2))
-    return value[: stated.start()], options.get("增益", 0.0), options.get("起点", 0.0), overlap
+    low, high = CLIP_GAIN_RANGE_DB
+    if not low <= options.get("增益", 0.0) <= high or any(
+        seconds < 0 for name, seconds in options.items() if name != "增益"
+    ):
+        return None
+    return value[: stated.start()], options, overlap
 
 
-def _voices(fields: dict[str, str]) -> list[dict[str, Any]]:
+def _voices(fields: dict[str, str], unread: list[str]) -> list[dict[str, Any]]:
     voices = []
-    for value in _entries(fields, "配音")[1]:
+    for value in _entries(fields, "配音", unread)[1]:
         if value.strip() == "无":
             continue
-        value, gain, offset, overlap = _options(value, allow_overlap=True)
-        found = VOICE_RE.match(value)
-        if found:
-            entry: dict[str, Any] = {
-                "s": float(found.group(1)),
-                "path": found.group(2),
-                "gain": gain,
-                "from": offset,
-            }
-            if overlap:
-                entry["overlap"] = True
-            voices.append(entry)
+        stated = _options(value, allow_overlap=True)
+        found = VOICE_RE.match(stated[0]) if stated else None
+        if not stated or not found:
+            unread.append("配音")
+            continue
+        entry: dict[str, Any] = {
+            "s": float(found.group(1)),
+            "path": found.group(2),
+            "gain": stated[1].get("增益", 0.0),
+            "from": stated[1].get("起点", 0.0),
+        }
+        if stated[2]:
+            entry["overlap"] = True
+        voices.append(entry)
     return voices
 
 
-def _bed(fields: dict[str, str]) -> Optional[dict[str, Any]]:
-    """A 「环境声」 line: where it starts in its cut and what loops; path None is 「无」."""
+def _clip_sound(fields: dict[str, str], still: bool, unread: list[str]) -> dict[str, Any]:
+    """「原声」 of a cut, by the edit tool's grammar; the default when unwritten or unreadable."""
+
+    sound: dict[str, Any] = {"muted": False, "gain": 0.0, "lead": 0.0, "tail": 0.0}
+    if "原声" not in fields:
+        return sound
+    text = clip_sound_text(fields["原声"])
+    if text in ("保留", "静音") and not still:
+        return {**sound, "muted": text == "静音"}
+    options: dict[str, float] = {}
+    for part in re.split(r"[；;]", text):
+        found = CLIP_SOUND_RE.match(part.strip())
+        unit = (found.group(3) or "").lower() if found else ""
+        if (
+            still or not found or found.group(1) in options
+            or (unit and (unit == "db") != (found.group(1) == "增益"))
+        ):
+            unread.append("原声")
+            return sound
+        options[found.group(1)] = float(found.group(2))
+    gain, lead, tail = (options.get(name, 0.0) for name in ("增益", "提前", "延后"))
+    if not CLIP_GAIN_RANGE_DB[0] <= gain <= CLIP_GAIN_RANGE_DB[1] or lead < 0 or tail < 0:
+        unread.append("原声")
+        return sound
+    return {"muted": False, "gain": gain, "lead": lead, "tail": tail}
+
+
+def _bed(fields: dict[str, str], unread: list[str]) -> Optional[dict[str, Any]]:
+    """A 「环境声」 line: where it starts in its cut and what loops; path None is 「无」.
+
+    ``fade_out`` None is unwritten: on 「无」 a written one is how the bed before it ends.
+    """
 
     if "环境声" not in fields:
         return None
-    value, gain, offset, _ = _options(fields["环境声"])
-    found = BED_RE.match(value)
-    if not found:
+    stated = _options(fields["环境声"], allow_fades=True)
+    found = BED_RE.match(stated[0]) if stated else None
+    # A bed has a start, not a window: it runs until the next 环境声 line.
+    if not stated or not found or CUE_RE.match(stated[0]):
+        unread.append("环境声")
         return None
-    path = found.group(2)
-    return {"s": float(found.group(1) or 0.0), "path": None if path == "无" else path, "gain": gain, "from": offset}
+    options = stated[1]
+    path = None if found.group(2) == "无" else found.group(2)
+    if path is None and "淡入" in options:
+        unread.append("环境声")
+        return None
+    return {
+        "s": float(found.group(1) or 0.0), "path": path,
+        "gain": options.get("增益", 0.0), "from": options.get("起点", 0.0),
+        "fade_in": options.get("淡入", BED_FADE), "fade_out": options.get("淡出"),
+    }
 
 
-def _move(fields: dict[str, str], still: bool) -> Optional[dict[str, Any]]:
+def _move(fields: dict[str, str], still: bool, unread: list[str]) -> Optional[dict[str, Any]]:
     """A still's 「运镜」; 固定 when unwritten or unreadable, None on a video cut."""
 
     if not still:
+        if "运镜" in fields:
+            unread.append("运镜")
         return None
     written = fields.get("运镜", "").strip()
     paced = MOVE_RATE_RE.match(written)
-    if paced:
+    if paced and MOVE_RANGE_RATE[0] <= float(paced.group(2)) <= MOVE_RANGE_RATE[1]:
         return {"kind": paced.group(1), "amount": 0, "rate": float(paced.group(2))}
     found = MOVE_RE.match(written)
-    if found:
+    if found and MOVE_RANGE_PERCENT[0] <= int(found.group(2)) <= MOVE_RANGE_PERCENT[1]:
         return {"kind": found.group(1), "amount": int(found.group(2)), "rate": None}
+    if "运镜" in fields and written != "固定":
+        unread.append("运镜")
     return {"kind": "固定", "amount": 0, "rate": None}
 
 
@@ -1146,7 +1301,7 @@ def _seconds(value: Optional[str]) -> Optional[float]:
     return float(text) if re.fullmatch(SECONDS, text) else None
 
 
-def _picture(fields: dict[str, str]) -> Any:
+def _picture(fields: dict[str, str], unread: list[str]) -> Any:
     if "画面" not in fields:
         return None
     raw = fields["画面"].strip()
@@ -1158,6 +1313,10 @@ def _picture(fields: dict[str, str]) -> Any:
         PICTURE_KEYS[label]: float(value)
         for label, value in PICTURE_TERM_RE.findall(raw)
     }
+    if not parsed or any(
+        not PICTURE_RANGES[key][0] <= value <= PICTURE_RANGES[key][1] for key, value in parsed.items()
+    ):
+        unread.append("画面")
     return parsed or None
 
 
@@ -1186,6 +1345,82 @@ def _split_unused_items(value: str) -> list[str]:
     return items
 
 
+# A shorter stretch is too narrow to draw or click on the timeline. It says
+# nothing about how long a pause should be.
+SHORTEST_PAUSE = 1.0
+
+
+def dialogue_pauses(cuts: list[dict[str, Any]], total: float, breaks: list[float]) -> dict[str, Any]:
+    """Where nobody speaks, in film seconds, by the times the subtitles state.
+
+    A line may run over its cut's end, so the film is read as one stretch. Where
+    the lines of a cut cannot be told it is ``unknown``, and ``why``: ``untimed``
+    (a line has no time), ``unread`` (its time is written wrong) or ``voice`` (a
+    recording no subtitle covers). A pause next to it is ``atLeast`` as long as
+    what is certain. ``breaks`` are places where an unread cut belongs.
+    """
+
+    spoken: list[tuple[float, float]] = []
+    unknown: list[tuple[float, float, str, str]] = []
+    recordings: list[tuple[float, str]] = []
+    for cut in cuts:
+        start, end = cut["at"], cut["at"] + cut["sec"]
+        timed = [
+            (start + sub["s"], start + sub["e"])
+            for sub in cut["subs"]
+            if sub["s"] is not None and sub["s"] < min(sub["e"], cut["sec"])
+        ]
+        spoken.extend(timed)
+        if cut.get("untimed") or len(timed) < len(cut["subs"]):
+            plain = not cut.get("untimed") and any(sub["s"] is None for sub in cut["subs"])
+            unknown.append((start, end, cut["id"], "untimed" if plain else "unread"))
+        else:
+            recordings.extend((start + voice["s"], cut["id"]) for voice in cut["voices"])
+    for start, owner in recordings:
+        if any(low <= start < high for low, high in spoken):
+            continue
+        # Where a recording starts is written, where it stops is not: without a
+        # subtitle on it, nobody can tell before the next line starts.
+        until = min([low for low, _ in spoken if low > start], default=total)
+        known = until - start < SHORTEST_PAUSE
+        spoken.append((start, until if known else start))
+        if not known:
+            unknown.append((start, until, owner, "voice"))
+    ends = round(total, 3)
+
+    def place(at: float) -> float:
+        return min(max(round(at, 3), 0.0), ends)
+
+    covered = sorted(
+        [(place(low), place(high), "spoken") for low, high in spoken]
+        + [(place(low), place(high), "unknown") for low, high, *_ in unknown]
+        + [(place(at), place(at), "break") for at in breaks]
+        + [(ends, ends, "end")]
+    )
+    marks: list[dict[str, Any]] = []
+    cursor, unsure = 0.0, False
+    for low, high, kind in covered:
+        if low - cursor >= SHORTEST_PAUSE:
+            meets = {other for start, _, other in covered if start == low}
+            marks.append({
+                "s": round(cursor, 2), "e": round(low, 2),
+                "atLeast": unsure or "break" in meets or meets == {"unknown"},
+            })
+        if high > cursor:
+            unsure = kind != "spoken"
+        elif high == cursor:
+            unsure = kind == "break" or (unsure and kind == "unknown")
+        cursor = max(cursor, high)
+    return {
+        "marks": marks,
+        "unknown": [
+            {"id": owner, "s": round(place(low), 2), "e": round(place(high), 2), "why": why}
+            for low, high, owner, why in sorted(unknown)
+        ],
+        "shortest": SHORTEST_PAUSE,
+    }
+
+
 def parse_cut_list(
     text: str,
     motion_shots: Optional[dict[str, str]] = None,
@@ -1199,7 +1434,7 @@ def parse_cut_list(
     for raw in text.splitlines():
         heading = CUT_HEADING_RE.match(raw)
         if heading:
-            current = {"id": heading.group(1), "title": (heading.group(2) or "").strip(), "fields": {}}
+            current = {"id": heading.group(1), "title": (heading.group(2) or "").strip(), "fields": {}, "repeated": []}
             pending.append(current)
             continue
         if re.match(r"^##[ \t\u3000]+", raw):
@@ -1216,16 +1451,22 @@ def parse_cut_list(
             key = _strip_emphasis(field.group(1))
             if key not in current["fields"]:
                 current["fields"][key] = field.group(2).strip()
+            elif key not in current["repeated"]:
+                current["repeated"].append(key)
+    warnings: list[str] = []
+    delivery = _delivery(preamble, warnings)
     cuts = []
+    skipped: list[dict[str, Any]] = []
+    breaks: list[float] = []
     cursor = 0.0
     for item in pending:
         fields = item["fields"]
+        if item["repeated"]:
+            names = "".join(f"「{name}」" for name in item["repeated"])
+            warnings.append(f"{CUT_LIST}：{item['id']} 的{names}写了两遍，渲染会报错；页面按前一遍显示。")
         source = SOURCE_RE.match(fields.get("来源", ""))
         start, end, declared = (_seconds(fields.get(name)) for name in ("入点", "出点", "时长"))
-        if source is None or start is None or end is None or declared is None:
-            # The edit tool refuses this cut; the dashboard shows the rest.
-            continue
-        motion = source.group(1)
+        motion = source.group(1) if source else ""
         still = motion.startswith(("SHOT-", "IMG-"))
         resolved_group_shots: Optional[list[str]] = None
         # A still names its storyboard shot directly; an IMG- still names none.
@@ -1238,27 +1479,135 @@ def parse_cut_list(
             shot = resolved_group_shots[0] if resolved_group_shots else None
         else:
             shot = (motion_shots or {}).get(motion) or ("SHOT-" + motion[len("MOTION-") :])
+        if source is None or start is None or end is None or declared is None:
+            # The edit tool refuses this cut; the dashboard shows the rest and says so.
+            read = {"来源": source, "入点": start, "出点": end, "时长": declared}
+            missing = "、".join(name for name, value in read.items() if value is None)
+            warnings.append(
+                f"{CUT_LIST}：{item['id']} 的{missing}读不出，时间线没有这一段，后面各段的时间都不准。"
+            )
+            breaks.append(cursor)
+            if source is not None:
+                # Its footage is spoken for, though the cut has no place on the timeline.
+                skipped.append({
+                    "id": item["id"], "shot": shot, "group_shots": resolved_group_shots or [],
+                    "media": source.group(2),
+                })
+            continue
+        unread = [name for name in fields if SINGLE_FIELD_NUMBERED_RE.match(name)]
+        if still != source.group(2).lower().endswith(STILL_SUFFIXES):
+            unread.append("来源")
         cut_entry: dict[str, Any] = {
             "id": item["id"], "n": _number(item["id"]), "title": item["title"],
-            "motion": motion, "shot": shot, "still": still, "move": _move(fields, still),
+            "motion": motion, "shot": shot, "still": still, "move": _move(fields, still, unread),
             "media": source.group(2), "in": start, "out": end, "sec": declared,
             "at": round(cursor, 3),
-            "subs": _subtitles(fields), "texts": _screen_texts(fields), "sfx": _sound_effects(fields),
-            "voices": _voices(fields), "bed": _bed(fields),
+            "subs": _subtitles(fields, unread), "texts": _screen_texts(fields, unread),
+            "sfx": _sound_effects(fields, unread), "voices": _voices(fields, unread),
+            "bed": _bed(fields, unread), "sound": _clip_sound(fields, still, unread),
         }
         if resolved_group_shots is not None:
             cut_entry["group_shots"] = resolved_group_shots
         replay_raw = fields.get("重放", "").strip()
+        if "重放" in fields and not replay_raw:
+            unread.append("重放")
         if replay_raw and replay_raw != "无":
             cut_entry["replay"] = replay_raw
-        picture_value = _picture(fields)
+        picture_value = _picture(fields, unread)
         if picture_value is not None:
             cut_entry["picture"] = picture_value
+        if unread:
+            if {"字幕", "字幕时间", "配音"} & set(unread):
+                cut_entry["untimed"] = True
+            names = "".join(f"「{name}」" for name in dict.fromkeys(unread))
+            warnings.append(f"{CUT_LIST}：{item['id']} 的{names}写法不对，渲染会报错；页面只显示读得出的部分。")
         cuts.append(cut_entry)
         cursor += declared
     if not cuts:
         raise ValueError("没有读到可用的 `## CUT-… · 标题` 段落（每段要有来源、入点、出点、时长）")
-    return {**_delivery(preamble), "unused": unused, "cuts": cuts, "seconds": round(cursor, 3)}
+    return {
+        **delivery, "unused": unused, "cuts": cuts, "skipped": skipped,
+        "seconds": round(cursor, 3), "pauses": dialogue_pauses(cuts, cursor, breaks), "warnings": warnings,
+    }
+
+
+# ------------------------------------------------------------------ films
+
+RECORD_CUT_ID_RE = re.compile(r"CUT-[^\s·]{1,80}")
+# Rounding in the record, not an edit: one frame is 0.0167 seconds at 60 fps.
+SAME_LENGTH = 0.002
+# Cuts of one film meet; further apart, the record contradicts itself.
+RECORD_SEAM = 0.01
+
+
+def record_cuts(record: Any) -> Optional[list[dict[str, Any]]]:
+    """「cuts」 of a render record, or None: written by an older tool, or not to be trusted as a whole."""
+
+    listed = record.get("cuts") if isinstance(record, dict) else None
+    if not isinstance(listed, list) or not listed:
+        return None
+    cuts: list[dict[str, Any]] = []
+    for item in listed:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            return None
+        numbers = (item.get("start"), item.get("duration"))
+        if any(
+            isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < 1e6
+            for value in numbers
+        ):
+            return None
+        cut = {"id": item["id"], "start": float(item["start"]), "duration": float(item["duration"])}
+        expected = cuts[-1]["start"] + cuts[-1]["duration"] if cuts else 0.0
+        if (
+            RECORD_CUT_ID_RE.fullmatch(cut["id"]) is None or cut["duration"] == 0
+            or abs(cut["start"] - expected) > RECORD_SEAM
+        ):
+            return None
+        cuts.append(cut)
+    return cuts if len({cut["id"] for cut in cuts}) == len(cuts) else None
+
+
+def compare_films(now: list[dict[str, Any]], before: list[dict[str, Any]]) -> dict[str, Any]:
+    """Two films cut by cut, matched by cut ID, in the order of the film now.
+
+    ``now``/``before`` of a row are its place in each film, None where it is not
+    in it; ``nowAt``/``beforeAt`` are then the join where it would be.
+    """
+
+    in_now = {cut["id"]: cut for cut in now}
+    in_before = {cut["id"]: cut for cut in before}
+
+    def joins(own: list[dict[str, Any]], other: dict[str, dict[str, Any]]) -> dict[str, float]:
+        places: dict[str, float] = {}
+        at = 0.0
+        for cut in own:
+            twin = other.get(cut["id"])
+            at = twin["start"] + twin["duration"] if twin else at
+            places[cut["id"]] = round(twin["start"] if twin else at, 3)
+        return places
+
+    before_at, now_at = joins(now, in_before), joins(before, in_now)
+    order = [cut["id"] for cut in now]
+    after = ""
+    for cut in before:
+        if cut["id"] not in in_now:
+            order.insert(order.index(after) + 1 if after else 0, cut["id"])
+        after = cut["id"]
+    rows = []
+    for name in order:
+        new, old = in_now.get(name), in_before.get(name)
+        if new and old:
+            longer = round(new["duration"] - old["duration"], 3)
+            change = "same" if abs(longer) < SAME_LENGTH else "longer" if longer > 0 else "shorter"
+        else:
+            change = "added" if new else "removed"
+        rows.append({
+            "id": name, "change": change, "now": new, "before": old,
+            "nowAt": new["start"] if new else now_at[name],
+            "beforeAt": old["start"] if old else before_at[name],
+        })
+    kept = [cut["id"] for cut in now if cut["id"] in in_before]
+    return {"rows": rows, "reordered": kept != [cut["id"] for cut in before if cut["id"] in in_now]}
 
 
 # ------------------------------------------------------------------ review
@@ -1349,6 +1698,99 @@ def _attempt(
         return None
 
 
+_UNREAD_RE = re.compile(r"(\S+) 没有按结构读出来：(.*)。下面按原文显示。", re.S)
+_UNGROUPED_RE = re.compile(rf"{re.escape(VIDEO_PROMPTS)}：(GROUP-\S+) (.*)，按逐镜显示", re.S)
+_CUT_FAULT_RE = re.compile(rf"{re.escape(CUT_LIST)}：(CUT-\S+) 的(.*)", re.S)
+_NOTHING_FOUND = {
+    SCREENPLAY: "没有找到场次标题",
+    SETTINGS: "没有找到人物、造型、地点或道具的条目",
+    STORYBOARD: "没有找到镜头标题",
+    IMAGE_PROMPTS: "没有找到图片提示词的条目",
+    VIDEO_PROMPTS: "没有找到视频提示词的条目",
+    CUT_LIST: "没有一段剪辑写全了来源、入点、出点和时长",
+}
+# What the checker says of a document as a whole: the document, and its words for one, a few and many entries.
+_UNNAMED = {
+    "SHOT 标题必须写成": (STORYBOARD, "分镜里有镜头没写名称", "镜 {} ", "分镜里 {} 镜"),
+    "MOTION 标题必须写成": (VIDEO_PROMPTS, "有视频提示词没写名称", "视频提示词 {} ", "{} 条视频提示词"),
+}
+
+
+def unnamed_entries(parsed: dict[str, Any]) -> dict[str, list[str]]:
+    """The shots and video prompts whose heading is only an ID, by document."""
+
+    return {
+        STORYBOARD: [shot["id"] for shot in (parsed.get("board") or {}).get("shots", []) if not shot["title"]],
+        VIDEO_PROMPTS: [prompt["id"] for prompt in parsed.get("videoPrompts") or [] if not prompt["title"]],
+    }
+
+
+def reading_notices(
+    episode_id: str, problems: list[str], unnamed: Optional[dict[str, list[str]]] = None
+) -> list[dict[str, Any]]:
+    """What of an episode could not be read, as its creator is told: one entry per cause, in plain words.
+
+    ``shown`` says what the page does about it, ``doc`` is whose fault it is,
+    ``ids`` the entries it is about, ``open`` and ``at`` where to put it right,
+    and ``ask`` what to hand the assistant, which is where the exact wording goes.
+    """
+
+    causes: dict[tuple[str, str], list[str]] = {}
+    for problem in problems:
+        for kind, pattern in (("group", _UNGROUPED_RE), ("cut", _CUT_FAULT_RE)):
+            found = pattern.fullmatch(problem)
+            if found:
+                causes.setdefault((kind, found.group(2)), []).append(found.group(1))
+                break
+        else:
+            causes.setdefault(("", problem), [])
+    notices = []
+    for (kind, said), ids in causes.items():
+        names, shown = "、".join(ids), ""
+        if kind == "group":
+            finding = re.sub(r"^未并入复制队列（(.*)）$", r"\1", said, flags=re.S)
+            document = VIDEO_PROMPTS
+            known = next((words for start, words in _UNNAMED.items() if start in finding), None)
+            named = ""
+            if known:
+                opens, plain, few, many = known
+                missing = (unnamed or {}).get(opens, [])
+                at = missing[0] if missing else ""
+                if missing:
+                    which = few.format("、".join(map(_number, missing))) if len(missing) < 4 else many.format(len(missing))
+                    plain, named = f"{which}没写名称", f"没写名称的是 {'、'.join(missing)}。"
+            else:
+                plain = finding.split(": ", 1)[-1]
+                opens = STORYBOARD if plain.startswith("分镜") else document
+                at = "" if opens != document else ids[0]
+            text, shown = f"{len(ids)} 组提示词没能合成一条：{plain}", "先按单镜列出"
+            ask = (
+                f"{episode_id} 的 {document} 里 {names} 没能合成一条来复制：{finding}。"
+                f"{named}请只把格式改对，提示词正文不要动。"
+            )
+        elif kind == "cut":
+            document = opens = CUT_LIST
+            at, text = ids[0], f"{document}：{names} 的{said}"
+            ask = f"请改对 {episode_id} 的 {text}"
+        else:
+            unread = _UNREAD_RE.fullmatch(said)
+            document = unread.group(1) if unread else said.replace("：", " ").split(" ")[0]
+            if document.endswith("审查.md") or document == "审查意见":
+                document = "review"
+            opens, at, text, ask = document, "", said, f"请处理 {episode_id} 的这处问题：{said}"
+            if unread:
+                detail = unread.group(2)
+                scene = re.search(r"：##[ \t\u3000]+(\S+)", detail)
+                if document == SCREENPLAY and scene:
+                    at, text = scene.group(1), "场次标题没写全内外、地点和时间"
+                else:
+                    text = _NOTHING_FOUND.get(document, "格式和约定不一样")
+                shown = "先按原文显示"
+                ask = f"{episode_id} 的 {unread.group(1)} 读不出结构：{detail}。请只把格式改对，正文一个字都不要动。"
+        notices.append({"doc": document, "text": text, "shown": shown, "ask": ask, "open": opens, "at": at, "ids": ids})
+    return notices
+
+
 def extract_screenplay_title(text: Optional[str]) -> str:
     """Extract the H1 episode title from raw screenplay Markdown even if scenes fail to parse."""
     if not text:
@@ -1371,13 +1813,15 @@ def metrics(script: Optional[dict[str, Any]], board: Optional[dict[str, Any]]) -
                               "vo": None, "spoken": 0}
     if board:
         shots = board["shots"]
-        seconds = sum(shot["sec"] for shot in shots)
+        timed = [shot["sec"] for shot in shots if shot["secDeclared"]]
         sized = [shot for shot in shots if shot["scale"]]
+        # What no shot states is not known, which is not the same as 0.
         result.update({
             "shots": len(shots),
-            "seconds": round(seconds, 3),
-            "avg": round(seconds / len(shots), 2) if shots else None,
-            "close": round(sum(1 for shot in shots if shot["close"]) / len(shots), 3) if shots else None,
+            "seconds": round(sum(timed), 3) if timed else None,
+            "untimed": len(shots) - len(timed),
+            "avg": round(sum(timed) / len(timed), 2) if timed else None,
+            "close": round(sum(1 for shot in shots if shot["close"]) / len(shots), 3) if sized else None,
             "closeCount": sum(1 for shot in shots if shot["close"]),
             "unsized": len(shots) - len(sized),
         })
@@ -1440,6 +1884,8 @@ def read_episode(episode_id: str, documents: dict[str, Optional[str]], review: O
         lambda raw: parse_cut_list(raw, motion_shots=motion_shots, group_shots=group_shots),
         documents.get(CUT_LIST),
     )
+    if cutlist:
+        problems.extend(cutlist.pop("warnings"))
     parsed_review = _attempt(problems, "审查意见", parse_review, review)
     return {
         "id": episode_id,
@@ -1466,6 +1912,18 @@ def review_counts(review: Optional[dict[str, Any]]) -> dict[str, int]:
 
 
 # ------------------------------------------------------------------ search
+
+def titles_only(parsed: dict[str, Any]) -> list[str]:
+    """The prompt documents that list entries and have no text to copy in any of them."""
+
+    entries = {
+        IMAGE_PROMPTS: parsed.get("imagePrompts") or [],
+        VIDEO_PROMPTS: [
+            prompt for name in ("videoPrompts", "videoGroups", "musicPrompts") for prompt in parsed.get(name) or []
+        ],
+    }
+    return [name for name, listed in entries.items() if listed and not any(entry["prompt"] for entry in listed)]
+
 
 def search_entries(episode: dict[str, Any]) -> list[dict[str, Any]]:
     """Everything a creator asks "where is it" about, one row per findable thing.

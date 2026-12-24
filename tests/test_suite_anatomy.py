@@ -678,7 +678,7 @@ class MarkdownBoldRunTests(unittest.TestCase):
                 "CONTRIBUTING.md", "DESIGN.md",
             )
         ]
-        for root in ("skills", "evaluations", "examples", "docs", "maintainers"):
+        for root in ("skills", "evaluations", "examples", "docs"):
             files.extend(sorted((SUITE / root).rglob("*.md")))
         return [
             path

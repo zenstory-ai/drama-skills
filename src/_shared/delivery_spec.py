@@ -19,6 +19,7 @@ from typing import Any
 GRAIN_LIMIT = 20.0
 LOUDNESS_RANGE_LUFS = (-70.0, -5.0)
 TRUE_PEAK_RANGE_DBTP = (-9.0, 0.0)
+END_FADE_LIMIT = 5.0
 _MINUS_SIGNS = str.maketrans({"−": "-", "－": "-", "﹣": "-", "＋": "+"})
 _SPEC_SECONDS = re.compile(r"(?:约|大约)?\s*([0-9]+(?:\.[0-9]+)?)\s*(?:s|秒|sec)?", re.I)
 _SPEC_MINUTES = re.compile(
@@ -52,6 +53,20 @@ def spec_value(value: str) -> str:
     return strip_parentheticals(value).translate(_MINUS_SIGNS).strip()
 
 
+def clip_sound_text(value: str) -> str:
+    """A cut's 「原声」 without its （…） remarks and closing 。; 「保留原声」 is 「保留」.
+
+    A remark that states a setting stays, so 「保留（增益：-6）」 is refused, not
+    played at full level.
+    """
+    setting = r"(?:增益|提前|延后)\s*[：:]?\s*(?:大?约)?\s*[+-]?\.?[0-9]"
+    text, bare = value.translate(_MINUS_SIGNS), spec_value(value)
+    if len(re.findall(setting, text)) != len(re.findall(setting, bare)):
+        return text.strip()
+    bare = bare.rstrip("；;。 　")
+    return "保留" if bare == "保留原声" else bare
+
+
 def parse_spec_seconds(value: str) -> float:
     """`90`, `90 秒`, `约 90s`, `1分30秒`, `1:30` -> seconds; anything else is refused."""
     text = spec_value(value)
@@ -79,7 +94,7 @@ def _search_first(pattern: str, texts: tuple[str, ...]) -> re.Match[str] | None:
 
 def read_delivery_field(name: str, value: str) -> dict[str, Any]:
     """What one 交付规格 field sets: keys among target / lufs / true_peak / burn /
-    grain / shot_match / frame / fps. An unrelated field sets nothing."""
+    grain / shot_match / end_fade / frame / fps. An unrelated field sets nothing."""
     if name == "成片目标时长":
         return {"target": parse_spec_seconds(value)}
     if name == "交付响度":
@@ -128,8 +143,24 @@ def read_delivery_field(name: str, value: str) -> dict[str, Any]:
                 f"颗粒 {amount} 超出 0–{GRAIN_LIMIT:g}；这一档以上不再像胶片，像信号故障"
             )
         return {"grain": amount or None}
+    if name == "片尾淡出":
+        stated = spec_value(value).rstrip("。 　")
+        if stated in {"无", "不加", "不淡出"}:
+            return {"end_fade": None}
+        try:
+            fade = parse_spec_seconds(stated)
+        except ValueError:
+            raise ValueError(f"看不懂片尾淡出「{value.strip()}」；写秒数（如 0.80 秒）或「无」") from None
+        if not 0.0 <= fade <= END_FADE_LIMIT:
+            raise ValueError(f"片尾淡出 {fade:g} 秒超出 0–{END_FADE_LIMIT:g} 秒")
+        return {"end_fade": fade or None}
     if name == "接镜匹配":
-        return {"shot_match": spec_value(value) not in {"无", "关"}}
+        switch = re.split(r"[，,。；;\s]", spec_value(value), maxsplit=1)[0]
+        if switch in {"无", "关", "关闭", "关掉", "不开", "不做", "不用", "不需要"}:
+            return {"shot_match": False}
+        if switch in {"开", "开启", "启用", "是", "做", "默认", "默认开启", "自动", "自动接镜"}:
+            return {"shot_match": True}
+        raise ValueError(f"看不懂接镜匹配「{value.strip()}」；关闭写「无」，开启写「开」或不写这一行")
     if name == "画幅与帧率":
         result: dict[str, Any] = {}
         size = re.search(r"([0-9]{2,5})\s*[×xX*]\s*([0-9]{2,5})", value)

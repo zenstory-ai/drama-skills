@@ -97,6 +97,33 @@ class ShotMatchTests(unittest.TestCase):
         self.assertEqual(edit._plan_shot_match(
             cuts[:3], [S1, S2, S1], lambda c: measured[c.cut_id]), {})
 
+    def test_one_take_split_into_several_cuts_shares_one_correction(self):
+        def part(cut_id, media, start, end):
+            return cut(cut_id)._replace(media=media, start=start, end=end)
+
+        cuts = [part("A", "x.mp4", 0.0, 2.0), part("B", "x.mp4", 2.0, 3.0),
+                part("C", "y.mp4", 0.0, 1.0), part("D", "x.mp4", 3.5, 4.0)]
+        measured = {("x.mp4", 0.0): stats(100, 50), ("y.mp4", 0.0): stats(140, 50),
+                    ("x.mp4", 3.5): stats(150, 50)}
+        read = []
+
+        def measure(c):
+            read.append((c.media, c.start, c.end))
+            return measured[c.media, c.start]
+
+        plan = edit._plan_shot_match(cuts, [S1] * 4, measure)
+        # A and B are read as the one stretch they are and count once in the median.
+        self.assertEqual(read, [("x.mp4", 0.0, 3.0), ("y.mp4", 0.0, 1.0), ("x.mp4", 3.5, 4.0)])
+        self.assertEqual(plan["A"], plan["B"])
+        self.assertAlmostEqual(plan["A"].offsets[0], 0.7 * 40)
+        # A take with nothing else beside it has nothing to be matched to.
+        self.assertEqual(edit._plan_shot_match(cuts[:2], [S1] * 2, measure), {})
+        # A stated correction in the middle ends the shared stretch.
+        split = [cuts[0], cuts[1]._replace(picture={"brightness": 0.1}),
+                 part("E", "x.mp4", 3.0, 3.5), cuts[2]]
+        self.assertEqual([[c.cut_id for c in unit] for unit in edit._match_units(split, range(4))],
+                         [["A"], ["E"], ["C"]])
+
     def test_scene_is_traced_from_motion_through_storyboard_source(self):
         with tempfile.TemporaryDirectory() as directory:
             episode = Path(directory)

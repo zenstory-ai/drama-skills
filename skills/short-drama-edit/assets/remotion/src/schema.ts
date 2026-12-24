@@ -20,6 +20,8 @@ export type ScreenText = {
   start: number;
   end: number;
   style: ScreenTextStyle;
+  /** 「字卡左」/「字卡右」 name a side; the caption drawn here is centered and does not use it. */
+  side?: "left" | "right" | null;
   /** Rows or items, each traced to a [画面文字] line in 剧本.md. */
   items: { text: string; rarity: Rarity | null }[];
   /** Seconds left at `start`, already resolved for 「接续」; null when nothing counts down. */

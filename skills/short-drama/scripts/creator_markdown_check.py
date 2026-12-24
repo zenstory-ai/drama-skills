@@ -2609,9 +2609,46 @@ def _unfilmed_scenes(
     return declared
 
 
-def missing_documents(episode: Path) -> list[str]:
+_SCAFFOLD_EMPTY_BULLET_RE = re.compile(r"^-\s*(?:制作形态|时代背景)\s*[：:]\s*$")
+
+
+def _is_unfilled_scaffold(text: Optional[str]) -> bool:
+    """True when a document contains only a scaffold title/comments and empty stub fields."""
+    if text is None:
+        return True
+    normalized = _normalize_text(text)
+    stripped, has_unclosed = _scan_html_comments(normalized, preserve_copyable=False)
+    if has_unclosed:
+        return False
+    for raw in stripped.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("## "):
+            return False
+        if line.startswith("# "):
+            continue
+        if _SCAFFOLD_EMPTY_BULLET_RE.match(line):
+            continue
+        return False
+    return True
+
+
+def missing_documents(episode: Path, *, ignore_unfilled_scaffolds: bool = False) -> list[str]:
     """The creator documents an episode directory does not have yet."""
-    return [name for name in REQUIRED_DOCUMENTS if not (episode / name).is_file()]
+    missing: list[str] = []
+    for name in REQUIRED_DOCUMENTS:
+        path = episode / name
+        if not path.is_file():
+            missing.append(name)
+        elif ignore_unfilled_scaffolds:
+            try:
+                content = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if _is_unfilled_scaffold(content):
+                missing.append(name)
+    return missing
 
 
 class ValidationResult(NamedTuple):
@@ -2909,6 +2946,10 @@ def validate_documents_with_warnings(
     if missing and not partial:
         return ValidationResult([f"缺少创作文档: {', '.join(missing)}"], [])
     present = frozenset(REQUIRED_DOCUMENTS) - frozenset(missing)
+    if partial:
+        present = frozenset(
+            name for name in present if not _is_unfilled_scaffold(texts.get(name))
+        )
     if not present:
         # A partial check before any document exists has nothing to fail on;
         # the CLI says so instead of reporting an error the creator cannot fix.
@@ -3381,7 +3422,11 @@ def main() -> int:
         for error in result.errors:
             print(f"ERROR: {error}")
         return 1
-    missing = missing_documents(args.episode) if args.partial else []
+    missing = (
+        missing_documents(args.episode, ignore_unfilled_scaffolds=True)
+        if args.partial
+        else []
+    )
     if len(missing) == len(REQUIRED_DOCUMENTS):
         print(f"OK（局部）: {args.episode}；还没有创作文档，没有可核对的内容")
     elif missing:

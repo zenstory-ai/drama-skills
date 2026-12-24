@@ -3349,8 +3349,8 @@ class ConfirmedProductionTests(unittest.TestCase):
             terminal_script.write_text(
                 "import json, sys\n"
                 "job = json.load(sys.stdin)\n"
-                'print(json.dumps({"error": {"provider": job["adapter"], "category": "provider_task", '
-                '"code": "task_failed", "retryable": False, "submitted": True, '
+                'print(json.dumps({"error": {"provider": job["adapter"], "category": "provider_response", '
+                '"code": "task_failed", "retryable": False, "task_finished": True, '
                 '"request_id": job["collect_provider_job_id"], '
                 '"detail": "Remote generation rejected"}}))\n'
                 "raise SystemExit(1)\n",
@@ -3375,7 +3375,7 @@ class ConfirmedProductionTests(unittest.TestCase):
                 production_tool.collect_job(
                     root, job_id="EP001-COLLECT-TERM", adapter_config=term_config
                 )
-            self.assertIn("confirmation was not required", str(ctx.exception))
+            self.assertIn("Remote generation rejected", str(ctx.exception))
             self.assertNotIn("confirmation was consumed", str(ctx.exception))
 
             status = production_tool.job_status(root, job_id="EP001-COLLECT-TERM")
@@ -3899,7 +3899,7 @@ class ConfirmedProductionTests(unittest.TestCase):
                         "source": "剧集/EP001/视频提示词.md",
                         "source_entry": "MUSIC-EP001-01",
                         "outputs": ["剧集/EP001/制作成果/music/MUSIC-01.wav"],
-                        "parameters": {"is_instrumental": True},
+                        "parameters": {"model": "music-2.6", "is_instrumental": True},
                     },
                     ensure_ascii=False,
                 ),
@@ -3992,7 +3992,7 @@ class ConfirmedProductionTests(unittest.TestCase):
                         "prompt": "Manual music prompt.",
                         "source": "剧集/EP001/视频提示词.md",
                         "outputs": ["剧集/EP001/制作成果/music/LEGACY.wav"],
-                        "parameters": {"is_instrumental": True},
+                        "parameters": {"model": "music-2.6", "is_instrumental": True},
                     },
                     ensure_ascii=False,
                 ),
@@ -4078,6 +4078,7 @@ class ConfirmedProductionTests(unittest.TestCase):
                         "source": "剧集/EP001/分镜.md",
                         "source_entry": "SHOT-EP001-001",
                         "outputs": ["剧集/EP001/制作成果/images/SHOT-EP001-001.png"],
+                        "parameters": {"model": "gpt-image-2.6"},
                     },
                     ensure_ascii=False,
                 ),
@@ -4149,6 +4150,540 @@ class ConfirmedProductionTests(unittest.TestCase):
                 [w["code"] for w in with_shot_file_preview["warnings"]],
             )
 
+    def spec_job(
+        self,
+        root: Path,
+        parameters: dict,
+        *,
+        job_id: str = "EP001-SPEC",
+        modality: str = "video",
+        entry: str | None = "MOTION-EP001-001",
+        output: str = "video/shot.mp4",
+        bindings: list[dict] | None = None,
+    ) -> Path:
+        job: dict[str, object] = {
+            "schema_version": "1.0",
+            "job_id": job_id,
+            "modality": modality,
+            "adapter": "fixture",
+            "outputs": [f"剧集/EP001/制作成果/{output}"],
+            "parameters": parameters,
+        }
+        if entry is None:
+            job["prompt"] = "台词或提示词"
+            job["reference_bindings"] = bindings or []
+        else:
+            name = "分镜.md" if entry.startswith("SHOT-") else "视频提示词.md"
+            job.update({"source": f"剧集/EP001/{name}", "source_entry": entry})
+        path = root / f"{job_id}.json"
+        path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def test_preview_points_out_length_frame_sound_and_model_surprises(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            project_tool.configure_project(
+                root,
+                production_profile={
+                    "target_video_model": "seedance-2.6",
+                    "audio_generation": "same_pass",
+                },
+            )
+            (root / "输入/voice.wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVEfmt ")
+            (root / "剧集/EP001/视频提示词.md").write_text(
+                "## MOTION-EP001-001 · 开门\n"
+                "- **时长：** 8s（含半拍停顿）\n"
+                "- 输入参考图：无（文生视频）\n\n"
+                "### 可复制提示词\n> 她推开门。\n",
+                encoding="utf-8",
+            )
+            (root / "剧集/EP001/分镜.md").write_text(
+                "## SHOT-EP001-001 · 开门\n- 输入参考图：无\n\n"
+                "### 首帧提示词\n> 她站在门口。\n",
+                encoding="utf-8",
+            )
+
+            def binding(role: str, path: str) -> dict:
+                return {
+                    "slot_id": "REF-A",
+                    "order": 1,
+                    "path": path,
+                    "label": "素材",
+                    "role": role,
+                    "may_control": ["控制项"],
+                    "must_not_control": ["其他项"],
+                }
+
+            first_frame = [binding("first_frame", "输入/reference.png")]
+            voice = [binding("reference_audio", "输入/voice.wav")]
+            fine = {"model": "m", "duration": 8, "ratio": "9:16", "prompt_language": "zh-CN"}
+            shot = {"modality": "image", "entry": "SHOT-EP001-001", "output": "images/a.png"}
+            tts = {"modality": "tts", "entry": None, "output": "voice/a.mp3"}
+            cases: tuple[tuple[dict, dict, list[str]], ...] = (
+                (fine, {}, []),
+                ({**fine, "duration": -1, "ratio": "adaptive"}, {}, []),
+                ({**fine, "ratio": "1088:1920"}, {}, []),
+                ({**fine, "generate_audio": True}, {}, []),
+                ({"ratio": "9:16"}, {}, ["model_from_environment", "duration_unset"]),
+                ({**fine, "duration": 4}, {}, ["duration_mismatch"]),
+                (
+                    {"model": "m", "input": {"duration": 4, "aspect_ratio": "16:9"}},
+                    {},
+                    ["duration_mismatch", "frame_mismatch"],
+                ),
+                ({**fine, "ratio": "16:9"}, {}, ["frame_mismatch"]),
+                ({**fine, "ratio": "16:9"}, {"entry": None, "bindings": first_frame}, []),
+                ({**fine, "generate_audio": False}, {}, ["sound_mismatch"]),
+                ({**fine, "audio": False}, {"entry": None, "bindings": voice}, ["sound_mismatch"]),
+                ({**fine, "sound": False}, {}, ["sound_mismatch"]),
+                ({**fine, "input": {"sound": False}}, {}, ["sound_mismatch"]),
+                ({**fine, "sound": True}, {}, []),
+                ({"model": "gpt-image-2.6", "width": 1088, "height": 1920}, shot, []),
+                # A gateway's route: known ones get the format set, others are pointed out.
+                ({"model": "gpt-image-2.5-flare@pro"}, shot, []),
+                ({"model": "gpt-image-2.5-flare", "route": "pro"}, shot, []),
+                ({"model": "gpt-image-2.5-flare@ext"}, shot, ["output_format_unknown"]),
+                (
+                    {"model": "gpt-image-2.5-flare", "route": "ext"},
+                    shot,
+                    ["output_format_unknown"],
+                ),
+                ({"model": "gpt-image-2.6", "size": "1024x1536"}, shot, ["frame_mismatch"]),
+                ({"model": "eleven-v4", "voice": "Lily"}, tts, []),
+                ({"model": "eleven-v4"}, tts, ["voice_unset"]),
+                ({"model": "gemini-3.8-flash-tts", "voice": "A"}, tts, ["output_format_unknown"]),
+                (
+                    {"model": "gemini-3.8-flash-tts", "voice": "A", "format": "mp3"},
+                    tts,
+                    [],
+                ),
+            )
+            for parameters, kwargs, expected in cases:
+                with self.subTest(parameters=parameters, kwargs=kwargs):
+                    job = self.spec_job(root, parameters, **kwargs)
+                    preview = production_tool.prepare_job(root, job)
+                    self.assertEqual([w["code"] for w in preview["warnings"]], expected)
+                    self.assertEqual(preview["state"], "needs_confirmation")
+                    if "duration_mismatch" in expected:
+                        message = preview["warnings"][0]["message"]
+                        self.assertIn("4 秒", message)
+                        self.assertIn("8 秒", message)
+
+            # The batch sheet shows the same choices, and says what was left open.
+            batch = production_tool.prepare_batch(
+                root,
+                [
+                    self.spec_job(
+                        root,
+                        {
+                            "model": "m",
+                            "generate_audio": False,
+                            "omni_reference_task_type": "reference",
+                            "input": {"seed": 7},
+                        },
+                        job_id="EP001-B1",
+                        entry=None,
+                        output="video/b1.mp4",
+                        bindings=voice,
+                    ),
+                    self.spec_job(root, {"duration": 8}, job_id="EP001-B2", output="video/b2.mp4"),
+                ],
+            )
+            first, second = batch["jobs"]
+            self.assertEqual(first["model"], "m")
+            self.assertEqual(first["parameters"]["input"], {"seed": 7})
+            self.assertIs(first["parameters"]["generate_audio"], False)
+            self.assertEqual(
+                [(item["label"], item["role"]) for item in first["references"]],
+                [("素材", "reference_audio")],
+            )
+            self.assertEqual(first["left_to_provider_default"], ["duration", "resolution"])
+            self.assertEqual(second["model"], production_tool.MODEL_NOT_IN_JOB)
+            self.assertEqual(second["left_to_provider_default"], ["resolution"])
+            self.assertEqual(batch["models"], sorted(["m", production_tool.MODEL_NOT_IN_JOB]))
+
+    def test_run_record_keeps_the_model_really_sent_and_failure_says_collect_first(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            adapter = Path(directory) / "adapter.py"
+            adapter.write_text(
+                "import json, pathlib, sys\n"
+                "job = json.load(sys.stdin.buffer)\n"
+                "mode = sys.argv[1]\n"
+                "if mode == 'interrupted':\n"
+                "    handle = pathlib.Path(job['handle_path'])\n"
+                "    handle.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    handle.write_text(json.dumps({'provider_job_id': 'task-9', 'model': 'vendor/sent-model'}))\n"
+                "    json.dump({'error': {'provider': 'fixture', 'category': 'server',\n"
+                "        'code': 'http_503', 'http_status': 503, 'retryable': True}}, sys.stdout)\n"
+                "    raise SystemExit(1)\n"
+                "out = pathlib.Path(job['output_root']) / 'a.png'\n"
+                "out.write_bytes(b'png')\n"
+                "json.dump({'outputs': [{'target': job['outputs'][0], 'source': str(out)}],\n"
+                "    **({} if mode == 'silent' else {'model': mode})}, sys.stdout)\n",
+                encoding="utf-8",
+            )
+
+            def config(mode: str) -> Path:
+                path = Path(directory) / f"adapters-{abs(hash(mode))}.json"
+                command = [sys.executable, str(adapter), mode]
+                path.write_text(
+                    json.dumps({"adapters": {"fixture": {"command": command}}}),
+                    encoding="utf-8",
+                )
+                return path
+
+            self.prepare_and_confirm(root, self.write_job(root))
+            with self.assertRaisesRegex(
+                production_tool.AdapterError, "任务已提交（编号 task-9）.*先运行 collect"
+            ) as raised:
+                production_tool.run_job(
+                    root, job_id="EP001-SHOT001", adapter_config=config("interrupted")
+                )
+            assert raised.exception.public_error is not None
+            self.assertEqual(raised.exception.public_error["code"], "http_503")
+            latest = production_tool.job_status(root, job_id="EP001-SHOT001")["latest_run"]
+            self.assertEqual(latest["model"], "vendor/sent-model")
+            production_tool.collect_job(
+                root, job_id="EP001-SHOT001", adapter_config=config("silent")
+            )
+            collected = production_tool.job_status(root, job_id="EP001-SHOT001")["latest_run"]
+            self.assertEqual(collected["status"], "succeeded")
+            self.assertEqual(collected["model"], "vendor/sent-model")
+
+            for job_id, mode, expected in (
+                ("EP001-SYNC", "vendor/other@pro", "vendor/other@pro"),
+                # An unreadable name is dropped; the paid picture is still kept.
+                ("EP001-ODD", "not a model\n", None),
+            ):
+                with self.subTest(mode=mode):
+                    self.prepare_and_confirm(root, self.write_job(root, job_id=job_id))
+                    result = production_tool.run_job(
+                        root, job_id=job_id, adapter_config=config(mode)
+                    )
+                    self.assertEqual(result["state"], "succeeded")
+                    latest = production_tool.job_status(root, job_id=job_id)["latest_run"]
+                    self.assertEqual(latest.get("model"), expected)
+
+    def test_a_task_the_platform_rejected_is_not_offered_for_collection(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            adapter = Path(directory) / "adapter.py"
+            adapter.write_text(
+                "import json, pathlib, sys\n"
+                "job = json.load(sys.stdin.buffer)\n"
+                "mode = sys.argv[1]\n"
+                "if 'handle_path' in job:\n"
+                "    handle = pathlib.Path(job['handle_path'])\n"
+                "    handle.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    handle.write_text(json.dumps({'provider_job_id': 'task-9'}))\n"
+                "error = {'provider': 'fixture', 'category': 'provider_response', 'code': 'TASK_X',\n"
+                "    'retryable': True, 'detail': '内容审核未通过。'}\n"
+                "if mode == 'rejected':\n"
+                "    error['task_finished'] = True\n"
+                "json.dump({'error': error}, sys.stdout)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+
+            def config(mode: str) -> Path:
+                path = Path(directory) / f"adapters-{mode}.json"
+                command = [sys.executable, str(adapter), mode]
+                path.write_text(
+                    json.dumps({"adapters": {"fixture": {"command": command}}}),
+                    encoding="utf-8",
+                )
+                return path
+
+            def codes() -> list[str]:
+                return [item["code"] for item in production_tool.audit_project(root)["problems"]]
+
+            # Rejected while the run was still watching it.
+            job = self.write_job(root)
+            self.prepare_and_confirm(root, job)
+            with self.assertRaisesRegex(
+                production_tool.AdapterError, "task-9.*判定生成失败：内容审核未通过。没有成品"
+            ) as raised:
+                production_tool.run_job(
+                    root, job_id="EP001-SHOT001", adapter_config=config("rejected")
+                )
+            self.assertNotIn("collect", str(raised.exception))
+            self.assertEqual(codes(), ["terminal_retryable_failure"])
+            with self.assertRaisesRegex(RuntimeError, "nothing to collect"):
+                production_tool.collect_job(
+                    root, job_id="EP001-SHOT001", adapter_config=config("rejected")
+                )
+
+            # Lost first, and only then found to be rejected.
+            self.prepare_and_confirm(root, job)
+            with self.assertRaisesRegex(
+                production_tool.AdapterError, "先运行 collect.*内容审核未通过"
+            ):
+                production_tool.run_job(
+                    root, job_id="EP001-SHOT001", adapter_config=config("lost")
+                )
+            self.assertIn("orphaned_provider_job", codes())
+            with self.assertRaisesRegex(production_tool.AdapterError, "判定生成失败"):
+                production_tool.collect_job(
+                    root, job_id="EP001-SHOT001", adapter_config=config("rejected")
+                )
+            self.assertEqual(codes(), ["terminal_retryable_failure"])
+
+            # A new confirmation pays for a new task as usual.
+            self.prepare_and_confirm(root, job)
+            result = production_tool.run_job(
+                root, job_id="EP001-SHOT001", adapter_config=self.adapter_config(directory)
+            )
+            self.assertEqual(result["state"], "succeeded")
+
+    def test_a_local_or_passing_error_never_gives_up_a_paid_task(self) -> None:
+        errors: tuple[tuple[dict[str, object] | None, str], ...] = (
+            ({"category": "authentication", "code": "http_401", "http_status": 401}, "http_401"),
+            ({"category": "invalid_request", "code": "http_404", "http_status": 404}, "http_404"),
+            ({"category": "permission", "code": "http_403", "http_status": 403}, "http_403"),
+            ({"category": "provider_response", "code": "invalid_json"}, "invalid_json"),
+            (
+                {
+                    "category": "configuration",
+                    "code": "invalid_polling_config",
+                    "submitted": False,
+                    "detail": "X_POLL_INTERVAL must be positive",
+                },
+                "X_POLL_INTERVAL must be positive",
+            ),
+            (None, "adapter_exit_1"),  # it crashed without a word
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            adapter = Path(directory) / "adapter.py"
+            adapter.write_text(
+                "import json, pathlib, sys\n"
+                "job = json.load(sys.stdin.buffer)\n"
+                "error = json.loads(sys.argv[1])\n"
+                "if 'handle_path' in job:\n"
+                "    handle = pathlib.Path(job['handle_path'])\n"
+                "    handle.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    handle.write_text(json.dumps({'provider_job_id': 'task-9'}))\n"
+                "if error is None:\n"
+                "    raise SystemExit(1)\n"
+                "json.dump({'error': {'provider': 'fixture', 'retryable': False, **error}}, sys.stdout)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+            config = Path(directory) / "broken.json"
+
+            def use(*command: str) -> Path:
+                config.write_text(
+                    json.dumps(
+                        {"adapters": {"fixture": {"command": [sys.executable, *command]}}}
+                    ),
+                    encoding="utf-8",
+                )
+                return config
+
+            def codes() -> list[str]:
+                return [item["code"] for item in production_tool.audit_project(root)["problems"]]
+
+            cases = [
+                (f"EP001-LOST{index}", [str(adapter), json.dumps(error)], reason)
+                for index, (error, reason) in enumerate(errors)
+            ]
+            # The real adapter, started from a shell that does not export the key.
+            real = SUITE / "skills/short-drama-produce/scripts/provider_adapters.py"
+            cases.append(("EP001-NOKEY", [str(real), "seedance"], "ARK_API_KEY"))
+            for job_id, command, reason in cases:
+                with self.subTest(job_id=job_id, reason=reason), mock.patch.dict(
+                    os.environ, {"ARK_API_KEY": ""}
+                ):
+                    self.prepare_and_confirm(
+                        root, self.write_job(root, job_id=job_id, modality="video")
+                    )
+                    with self.assertRaises(production_tool.AdapterError):
+                        production_tool.run_job(
+                            root, job_id=job_id, adapter_config=use(str(adapter), "null")
+                        )
+                    # As often as it takes: nothing here is the provider's verdict.
+                    for _ in range(2):
+                        with self.assertRaises(production_tool.AdapterError) as raised:
+                            production_tool.collect_job(
+                                root, job_id=job_id, adapter_config=use(*command)
+                            )
+                        message = str(raised.exception)
+                        self.assertIn("task-9", message)
+                        self.assertIn(reason, message)
+                        self.assertIn("再运行 collect", message)
+                        self.assertIn("不要重新确认付费", message)
+                        self.assertIn("orphaned_provider_job", codes())
+                    collected = production_tool.collect_job(
+                        root, job_id=job_id, adapter_config=self.adapter_config(directory)
+                    )
+                    self.assertEqual(collected["state"], "succeeded")
+                    self.assertEqual(collected["provider_job_id"], "task-9")
+                    self.assertEqual(codes(), [])
+
+    def test_a_task_that_cannot_be_fetched_does_not_block_an_earlier_one(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            adapter = Path(directory) / "adapter.py"
+            adapter.write_text(
+                "import json, pathlib, sys\n"
+                "job = json.load(sys.stdin.buffer)\n"
+                "mode = sys.argv[1]\n"
+                "task = job.get('collect_provider_job_id')\n"
+                "if task == 'task-first' and mode != 'nokey':\n"
+                "    path = pathlib.Path(job['output_root']) / 'result.png'\n"
+                "    path.write_bytes(task.encode())\n"
+                "    json.dump({'outputs': [{'target': job['outputs'][0], 'source': str(path)}]}, sys.stdout)\n"
+                "    raise SystemExit(0)\n"
+                "error = {'provider': 'fixture', 'category': 'invalid_request', 'code': 'http_404',\n"
+                "    'http_status': 404, 'retryable': False}\n"
+                "if mode == 'nokey':\n"
+                "    error = {'provider': 'fixture', 'category': 'configuration', 'code': 'missing_credential',\n"
+                "        'retryable': False, 'submitted': False}\n"
+                "elif task is None:\n"
+                "    handle = pathlib.Path(job['handle_path'])\n"
+                "    handle.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    handle.write_text(json.dumps({'provider_job_id': 'task-' + mode}))\n"
+                "json.dump({'error': error}, sys.stdout)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+
+            def config(mode: str) -> Path:
+                path = Path(directory) / f"adapters-{mode}.json"
+                command = [sys.executable, str(adapter), mode]
+                path.write_text(
+                    json.dumps({"adapters": {"fixture": {"command": command}}}),
+                    encoding="utf-8",
+                )
+                return path
+
+            job = self.write_job(root)
+            for mode in ("first", "second"):
+                self.prepare_and_confirm(root, job)
+                with self.assertRaises(production_tool.AdapterError):
+                    production_tool.run_job(
+                        root, job_id="EP001-SHOT001", adapter_config=config(mode)
+                    )
+            # The newest first, and a problem on this machine is not its answer.
+            for mode in ("nokey", "any"):
+                with self.assertRaisesRegex(production_tool.AdapterError, "task-second"):
+                    production_tool.collect_job(
+                        root, job_id="EP001-SHOT001", adapter_config=config(mode)
+                    )
+            collected = production_tool.collect_job(
+                root, job_id="EP001-SHOT001", adapter_config=config("any")
+            )
+            self.assertEqual(collected["provider_job_id"], "task-first")
+
+    def test_preparing_a_job_again_points_at_the_paid_task_still_waiting(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = self.make_project(directory)
+            adapter = Path(directory) / "adapter.py"
+            adapter.write_text(
+                "import json, pathlib, sys\n"
+                "job = json.load(sys.stdin.buffer)\n"
+                "if 'handle_path' in job:\n"
+                "    handle = pathlib.Path(job['handle_path'])\n"
+                "    handle.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    handle.write_text(json.dumps({'provider_job_id': 'task-9'}))\n"
+                "json.dump({'error': {'provider': 'fixture', 'category': 'provider_response',\n"
+                "    'code': 'TASK_X', 'retryable': False,\n"
+                "    'task_finished': sys.argv[1] == 'ended'}}, sys.stdout)\n"
+                "raise SystemExit(1)\n",
+                encoding="utf-8",
+            )
+
+            def config(mode: str) -> Path:
+                path = Path(directory) / f"adapters-{mode}.json"
+                command = [sys.executable, str(adapter), mode]
+                path.write_text(
+                    json.dumps({"adapters": {"fixture": {"command": command}}}),
+                    encoding="utf-8",
+                )
+                return path
+
+            def waiting(job: Path) -> list[list[dict[str, str]]]:
+                single = production_tool.prepare_job(root, job)
+                batch = production_tool.prepare_batch(root, [job])
+                return [
+                    [w for w in sheet["warnings"] if w["code"] == "uncollected_provider_job"]
+                    for sheet in (single, batch)
+                ]
+
+            job = self.write_job(root)
+            self.assertEqual(waiting(job), [[], []])
+            self.prepare_and_confirm(root, job)
+            with self.assertRaises(production_tool.AdapterError):
+                production_tool.run_job(
+                    root, job_id="EP001-SHOT001", adapter_config=config("lost")
+                )
+            for found in waiting(job):
+                self.assertEqual(len(found), 1)
+                self.assertEqual(found[0]["severity"], "warning")
+                self.assertIn("task-9", found[0]["message"])
+                self.assertIn("collect", found[0]["message"])
+
+            # Only a reminder: another take can still be confirmed and paid for.
+            self.prepare_and_confirm(root, job)
+            with self.assertRaises(production_tool.AdapterError):
+                production_tool.collect_job(
+                    root, job_id="EP001-SHOT001", adapter_config=config("ended")
+                )
+            self.assertEqual(waiting(job), [[], []])
+
+    def test_a_rejected_retry_does_not_hide_the_earlier_task_that_was_lost(self) -> None:
+        for retryable in (True, False):
+            with self.subTest(retryable=retryable), tempfile.TemporaryDirectory() as directory:
+                root = self.make_project(directory)
+                adapter = Path(directory) / "adapter.py"
+                adapter.write_text(
+                    "import json, pathlib, sys\n"
+                    "job = json.load(sys.stdin.buffer)\n"
+                    "mode = sys.argv[1]\n"
+                    "if 'collect_provider_job_id' in job:\n"
+                    "    task = job['collect_provider_job_id']\n"
+                    "    path = pathlib.Path(job['output_root']) / 'result.png'\n"
+                    "    path.write_bytes(task.encode())\n"
+                    "    outputs = [{'target': job['outputs'][0], 'source': str(path)}]\n"
+                    "    json.dump({'outputs': outputs, 'provider_job_id': task}, sys.stdout)\n"
+                    "    raise SystemExit(0)\n"
+                    "handle = pathlib.Path(job['handle_path'])\n"
+                    "handle.parent.mkdir(parents=True, exist_ok=True)\n"
+                    "handle.write_text(json.dumps({'provider_job_id': 'task-' + mode}))\n"
+                    "error = {'provider': 'fixture', 'category': 'provider_response',\n"
+                    "    'code': 'TASK_X', 'retryable': True}\n"
+                    "if mode == 'rejected':\n"
+                    f"    error.update(task_finished=True, retryable={retryable})\n"
+                    "json.dump({'error': error}, sys.stdout)\n"
+                    "raise SystemExit(1)\n",
+                    encoding="utf-8",
+                )
+
+                config = Path(directory) / "adapters.json"
+                job = self.write_job(root)
+                for mode in ("lost", "rejected"):
+                    command = [sys.executable, str(adapter), mode]
+                    config.write_text(
+                        json.dumps({"adapters": {"fixture": {"command": command}}}),
+                        encoding="utf-8",
+                    )
+                    self.prepare_and_confirm(root, job)
+                    with self.assertRaises(production_tool.AdapterError):
+                        production_tool.run_job(
+                            root, job_id="EP001-SHOT001", adapter_config=config
+                        )
+                result = production_tool.collect_job(
+                    root, job_id="EP001-SHOT001", adapter_config=config
+                )
+                self.assertEqual(result["provider_job_id"], "task-lost")
+                self.assertEqual((root / result["outputs"][0]["path"]).read_bytes(), b"task-lost")
+                self.assertEqual(production_tool.audit_project(root)["problems"], [])
+                with self.assertRaisesRegex(RuntimeError, "nothing to collect"):
+                    production_tool.collect_job(
+                        root, job_id="EP001-SHOT001", adapter_config=config
+                    )
+
     def test_explicit_adapter_capabilities_and_soft_gate_warnings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = self.make_project(directory)
@@ -4197,7 +4732,12 @@ class ConfirmedProductionTests(unittest.TestCase):
             preview = self.prepare_and_confirm(root, job_file)
             self.assertEqual(
                 sorted(w["code"] for w in preview["warnings"]),
-                ["missing_prompt_language", "overwrite_existing_output"],
+                [
+                    "duration_unset",
+                    "missing_prompt_language",
+                    "model_from_environment",
+                    "overwrite_existing_output",
+                ],
             )
 
             # 1. Explicit `audio_capable: false` overrides even a script named `provider_adapters.py seedance`.

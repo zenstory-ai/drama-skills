@@ -679,7 +679,7 @@ def _classify_items(
                 issues.append(_issue(line_start, line_end, "missing_block_separator", "动作、对白与生产标签之间需要空行，不能把不同语法块合成动作段落。"))
                 continue
             if later_fw:
-                issues.append(_issue(line_start, line_end, "ambiguous_dialogue_or_action", "冒号前缀不在本次说话者清单中；由 write owner 判断是动作、画面文字还是对白。"))
+                issues.append(_issue(line_start, line_end, "ambiguous_dialogue_or_action", "冒号前缀不在本次说话者清单中；是台词就用 --extra-speaker 补上角色名，是动作就把冒号改成逗号或直接接动词。"))
                 continue
 
         tag_match = TAG_RE.fullmatch(paragraph)
@@ -715,7 +715,7 @@ def _classify_items(
             add_block("dialogue", raw_text, meta, speaker=known_dialogue.group("speaker"), performance_cue=_extract_cue(known_dialogue), production=False)
             continue
         if DIALOGUE_RE.fullmatch(paragraph):
-            issues.append(_issue(line_start, line_end, "ambiguous_dialogue_or_action", "冒号前缀不在本次说话者清单中；由 write owner 判断是动作、画面文字还是对白。"))
+            issues.append(_issue(line_start, line_end, "ambiguous_dialogue_or_action", "冒号前缀不在本次说话者清单中；是台词就用 --extra-speaker 补上角色名，是动作就把冒号改成逗号或直接接动词。"))
             continue
         if ASCII_DIALOGUE_RE.match(paragraph):
             issues.append(_issue(line_start, line_end, "invalid_dialogue_syntax", "未知说话者后不能使用半角冒号 :；请改用全角冒号 ： 或声明说话者。"))
@@ -775,6 +775,7 @@ def parse_script_blocks(
         "source_issue_count": len(issues),
         "needs_human_review": bool(issues),
         "issue_codes": sorted({str(issue["issue_code"]) for issue in issues if "issue_code" in issue}),
+        "issues": issues,
     }
     if not declared and base:
         # Guessed from colon lines, so a label such as 字幕 or 手机屏幕 can be
@@ -969,6 +970,16 @@ def estimate(
         }
         if (review or {}).get("issue_codes"):
             entry["issue_codes"] = (review or {})["issue_codes"]
+        if (review or {}).get("issues"):
+            entry["issues"] = [
+                {
+                    "issue_code": issue.get("issue_code"),
+                    "line_start": issue.get("line_start"),
+                    "line_end": issue.get("line_end"),
+                    "message": issue.get("message"),
+                }
+                for issue in (review or {})["issues"]
+            ]
         result["incomplete"] = entry
 
     untimed = dict(counts.get("untimed_tag_lines") or {})
@@ -1084,7 +1095,13 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(f"{source_path}: {error}") from error
 
     report = estimate(screenplay, blocks, project, review, args.target_seconds)
-    print(json.dumps(report, ensure_ascii=True, indent=2, sort_keys=True, allow_nan=False))
+    # 创作者会在终端里直接读这份报告；控制台编码写不了中文时整份退回 ASCII。
+    text = json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+    try:
+        text.encode(getattr(sys.stdout, "encoding", None) or "utf-8")
+    except UnicodeEncodeError:
+        text = json.dumps(report, ensure_ascii=True, indent=2, sort_keys=True, allow_nan=False)
+    print(text)
     return 0
 
 

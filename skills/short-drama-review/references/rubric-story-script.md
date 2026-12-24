@@ -32,7 +32,7 @@
 | `first_hook_seconds` | 开集起算到首个危机、反常现象、冲突交锋或核心悬念落地的秒数。 |
 | `beat_interval_seconds_max` | 相邻两处有效戏剧触点（冲突推进、关键动作或新信息揭晓）之间的最大间隔秒数。 |
 | `opposed_reversals_per_episode_min` | 本集由带自身诉求的对手推动或受挫的反转次数。 |
-| `end_on_peak` | 全集末拍是否收在高潮点或悬念引爆瞬间，未拖沓平缓总结。 |
+| `end_on_peak` | 全集末拍是否收在高潮点或悬念引爆那一拍（含当场反应），未拖沓平缓总结。 |
 | `reprise_previous_last_beat` | 开场是否重演衔接上一集末拍（`EP001` 不适用）。 |
 | `vo_share_max` | `[VO]` 字数占总台词字数比例（去空白与括注、留标点；`[OS]` 仅计入分母）。 |
 | `first_major_payoff_by_episode` | 全剧联审时核对首次重大看点兑现落在第几集。 |

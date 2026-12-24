@@ -78,7 +78,7 @@ license: MIT
 <PYTHON> "<SKILL_DIR>/scripts/dashboard_server.py" --workspace <workspace> --stop
 ```
 
-`--detach` 在后台运行并把会话信息记入 `<workspace>/.short-drama/dashboard.json`（更换端口或令牌加 `--restart`）。创作台以只读卡片展示五份文档、素材与成片，可在「编辑原文」中直接保存 Markdown。
+`--detach` 在后台运行并把会话信息记入 `<workspace>/.short-drama/dashboard.json`（更换端口或令牌加 `--restart`）。技能更新后再运行同一条命令，会自动关掉旧版服务，换成新版并给出新链接，端口尽量不变。创作台以只读卡片展示五份文档、素材与成片，可在「编辑原文」中直接保存 Markdown。
 
 - **无图形界面 / SSH / 容器环境兜底**：去掉 `--open` 启动后台服务，按 `--status` 输出的回环地址做端口转发访问（如 `ssh -L <本地端口>:127.0.0.1:<服务端口> ...`）；若当前环境不便开端口或无需预览界面，直接跳过创作台，编辑项目内的 Markdown 文档即可。
 

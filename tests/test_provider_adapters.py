@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import io
 import importlib.util
 import json
@@ -10,9 +11,12 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 import urllib.request
+from collections.abc import Callable, Iterator
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -498,6 +502,38 @@ class ProviderCompilerTests(unittest.TestCase):
         image["reference_bindings"] = [self.reference_binding()]
         with self.assertRaisesRegex(ValueError, "path does not match"):
             provider_adapters.compile_openai_image_payload(image)
+
+    def test_direct_video_model_can_be_written_in_the_confirmed_job(self) -> None:
+        seedance = provider_adapters.compile_seedance_payload(
+            self.video_job(model=provider_adapters.SEEDANCE_26_MODEL, duration=8),
+            model="configured-elsewhere",
+        )
+        self.assertEqual(seedance["model"], provider_adapters.SEEDANCE_26_MODEL)
+        with self.assertRaisesRegex(ValueError, "Seedance 2.6"):
+            provider_adapters.compile_seedance_payload(
+                self.video_job(model=provider_adapters.SEEDANCE_26_MODEL, duration=3),
+                model="configured-elsewhere",
+            )
+        minimax = provider_adapters.compile_minimax_h3_payload(
+            self.video_job(
+                model="MiniMax-H3-Max",
+                duration=6,
+                ratio="9:16",
+                resolution="768P",
+                prompt_expansion_mode="disabled",
+            ),
+            model="configured-elsewhere",
+        )
+        self.assertEqual(minimax["model"], "MiniMax-H3-Max")
+        for compile_payload in (
+            provider_adapters.compile_seedance_payload,
+            provider_adapters.compile_minimax_h3_payload,
+        ):
+            with self.assertRaisesRegex(ValueError, "explicitly configured"):
+                compile_payload(
+                    self.video_job(model=" ", duration=6, ratio="9:16", resolution="768P"),
+                    model="configured-elsewhere",
+                )
 
     def test_openai_image_payload_matches_the_current_contract(self) -> None:
         payload = provider_adapters.compile_openai_image_payload(
@@ -1072,6 +1108,118 @@ class ProviderRuntimeTests(unittest.TestCase):
                     raised.exception.public("minimax-h3")["code"], "unknown_task_status"
                 )
 
+    def test_video_pollers_ride_out_a_short_outage_and_main_reports_the_model(self) -> None:
+        mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 32
+        outage = {"retryable": True, "category": "server", "code": "http_503", "http_status": 503}
+        cases: tuple[tuple[str, str, dict[str, str], dict[str, object], dict[str, object]], ...] = (
+            (
+                "seedance",
+                "id",
+                {"ARK_API_KEY": "k", "SEEDANCE_MODEL": "from-env"},
+                {"status": "running"},
+                {"status": "succeeded", "content": {"video_url": "https://cdn.example/a.mp4"}},
+            ),
+            (
+                "minimax-h3",
+                "task_id",
+                {"MINIMAX_API_KEY": "k", "MINIMAX_VIDEO_MODEL": "from-env"},
+                {"task": {"status": "running"}},
+                {"task": {"status": "succeeded", "content": {"url": "https://cdn.example/a.mp4"}}},
+            ),
+        )
+        for provider, id_field, env, running, done in cases:
+            for failures, model in ((3, None), (4, "from-job")):
+                with self.subTest(provider=provider, failures=failures), (
+                    tempfile.TemporaryDirectory()
+                ) as directory:
+                    replies: list[object] = [
+                        {id_field: "task-1"},
+                        running,
+                        *(
+                            provider_adapters.AdapterFailure("down", **outage)
+                            for _ in range(failures)
+                        ),
+                        done,
+                    ]
+
+                    def answer(
+                        *_: object, replies: list[object] = replies, **__: object
+                    ) -> tuple[object, dict[str, str]]:
+                        reply = replies.pop(0)
+                        if isinstance(reply, Exception):
+                            raise reply
+                        return reply, {}
+
+                    parameters = {"duration": 6, "ratio": "9:16", "resolution": "720p"}
+                    if provider == "minimax-h3":
+                        parameters["resolution"] = "768P"
+                    if model:
+                        parameters["model"] = model
+                    handle = Path(directory) / "handle.json"
+                    job = {
+                        "modality": "video",
+                        "prompt": "slow push in",
+                        "references": [],
+                        "outputs": ["制作成果/shot.mp4"],
+                        "parameters": parameters,
+                        "project_root": directory,
+                        "output_root": directory,
+                        "handle_path": str(handle),
+                    }
+                    stdout = io.StringIO()
+                    with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+                        provider_adapters, "_request_json", side_effect=answer
+                    ), mock.patch.object(
+                        provider_adapters,
+                        "_open",
+                        return_value=io.BytesIO(mp4),
+                    ), mock.patch.object(provider_adapters.time, "sleep"), mock.patch.object(
+                        sys, "stdin", io.StringIO(json.dumps(job))
+                    ), mock.patch.object(sys, "stdout", stdout), mock.patch.object(
+                        sys, "stderr", io.StringIO()
+                    ):
+                        exit_code = provider_adapters.main([provider])
+                    result = json.loads(stdout.getvalue())
+                    self.assertEqual(
+                        json.loads(handle.read_text(encoding="utf-8")),
+                        {"provider_job_id": "task-1", "model": model or "from-env"},
+                    )
+                    if failures <= provider_adapters.POLL_MAX_TRANSIENT_ERRORS:
+                        self.assertEqual(exit_code, 0, result)
+                        self.assertEqual(result["model"], "from-env")
+                    else:
+                        self.assertEqual(exit_code, 1)
+                        self.assertTrue(result["error"]["retryable"])
+
+    def test_a_task_the_provider_ended_is_told_apart_from_a_lost_query(self) -> None:
+        job = {"modality": "video", "outputs": ["制作成果/shot.mp4"]}
+        shared = {"base": "https://api.example", "token": "k", "task_id": "t-1"}
+        cases: tuple[tuple[str, dict[str, object], str | None], ...] = (
+            ("_poll_seedance", {"status": "failed", "error": {"message": "审核未通过"}}, "审核未通过"),
+            ("_poll_seedance", {"status": "expired"}, None),
+            ("_poll_minimax_video", {"task": {"status": "failed"}}, None),
+            (
+                "_poll_hiapi",
+                {"data": {"status": "fail", "error": {"code": "X", "message": "审核未通过"}}},
+                "审核未通过",
+            ),
+        )
+        for poll, document, detail in cases:
+            with self.subTest(poll=poll, document=document), mock.patch.object(
+                provider_adapters, "_request_json", return_value=(document, {})
+            ), self.assertRaises(provider_adapters.AdapterFailure) as raised:
+                getattr(provider_adapters, poll)(job, **shared)
+            public = raised.exception.public("fixture")
+            self.assertIs(public["task_finished"], True)
+            self.assertEqual(public.get("detail"), detail)
+        lost = provider_adapters.AdapterFailure("denied", code="http_403", http_status=403)
+        for poll in ("_poll_seedance", "_poll_minimax_video", "_poll_hiapi"):
+            with self.subTest(lost=poll), mock.patch.object(
+                provider_adapters, "_request_json", side_effect=lost
+            ), self.assertRaises(provider_adapters.AdapterFailure) as raised:
+                getattr(provider_adapters, poll)(job, **shared)
+            self.assertNotIn("task_finished", raised.exception.public("fixture"))
+
     def test_minimax_video_runtime_refuses_an_invalid_profile(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1309,7 +1457,7 @@ class ProviderRuntimeTests(unittest.TestCase):
                 "MINIMAX_VIDEO_MAX_DURATION": "15",
             }
             with mock.patch.dict(os.environ, environment, clear=False), mock.patch.object(
-                provider_adapters.urllib.request, "urlopen", fake_urlopen
+                provider_adapters, "_open", fake_urlopen
             ):
                 path, task_id = provider_adapters._run_minimax_video(job)
             self.assertEqual(task_id, "task-1")
@@ -1939,8 +2087,8 @@ class ProviderRuntimeTests(unittest.TestCase):
         )
         for exc in timeout_exceptions:
             with self.subTest(target="_request_json", exc=repr(exc)):
-                with mock.patch(
-                    "urllib.request.urlopen", side_effect=exc
+                with mock.patch.object(
+                    provider_adapters, "_open", side_effect=exc
                 ):
                     with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
                         provider_adapters._request_json(
@@ -1954,8 +2102,8 @@ class ProviderRuntimeTests(unittest.TestCase):
 
             with self.subTest(target="_download", exc=repr(exc)):
                 with tempfile.TemporaryDirectory() as directory:
-                    with mock.patch(
-                        "urllib.request.urlopen", side_effect=exc
+                    with mock.patch.object(
+                        provider_adapters, "_open", side_effect=exc
                     ):
                         with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
                             provider_adapters._download(
@@ -1986,7 +2134,7 @@ class ProviderRuntimeTests(unittest.TestCase):
                         os.environ,
                         {"OPENAI_API_KEY": "sk-test", "OPENAI_IMAGE_MODEL": "gpt-image-2.6"},
                         clear=False,
-                    ), mock.patch("urllib.request.urlopen", side_effect=exc):
+                    ), mock.patch.object(provider_adapters, "_open", side_effect=exc):
                         with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
                             provider_adapters._run_openai(job)
                         self.assertEqual(ctx.exception.category, "timeout")
@@ -2006,7 +2154,7 @@ class ProviderRuntimeTests(unittest.TestCase):
             with self.subTest(provider=name):
                 with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
                     provider_adapters, "_request_json"
-                ) as req, mock.patch("urllib.request.urlopen") as urlopen:
+                ) as req, mock.patch.object(provider_adapters, "_open") as urlopen:
                     with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
                         runner(
                             {
@@ -2056,7 +2204,7 @@ class ProviderRuntimeTests(unittest.TestCase):
                 os.environ,
                 {"OPENAI_API_KEY": "sk-test", "OPENAI_IMAGE_MODEL": "gpt-image-2.6"},
                 clear=False,
-            ), mock.patch("urllib.request.urlopen", return_value=FakeResponse()):
+            ), mock.patch.object(provider_adapters, "_open", return_value=FakeResponse()):
                 out_path, request_id = provider_adapters._run_openai(job)
                 self.assertEqual(request_id, "trace-mixed-case-42")
                 self.assertTrue(Path(out_path).exists())
@@ -2075,7 +2223,7 @@ class ProviderRuntimeTests(unittest.TestCase):
 
             bad_png = root / "bad.png"
             bad_png.write_bytes(b"not-a-real-png")
-            with mock.patch("urllib.request.urlopen") as urlopen, mock.patch.dict(
+            with mock.patch.object(provider_adapters, "_open") as urlopen, mock.patch.dict(
                 os.environ,
                 {"OPENAI_API_KEY": "sk-test", "OPENAI_IMAGE_MODEL": "gpt-image-2.6"},
                 clear=False,
@@ -2471,7 +2619,9 @@ class HiAPIAdapterTests(unittest.TestCase):
                 "seedance-2.6/text-to-video",
             )
             self.assertEqual(
-                provider_adapters.compile_hiapi_payload(self.make_job("music"))["model"],
+                provider_adapters.compile_hiapi_payload(
+                    self.make_job("music", parameters={"is_instrumental": True})
+                )["model"],
                 "minimax-music-2.6",
             )
             self.assertEqual(
@@ -2739,6 +2889,535 @@ class HiAPIAdapterTests(unittest.TestCase):
                 )
             )
 
+    def hiapi_input(self, modality: str, model: str, **kwargs: object) -> dict[str, object]:
+        parameters = {"model": model, **kwargs.pop("parameters", {})}  # type: ignore[dict-item]
+        urls = [
+            f"https://temp.hiapi.sh/uploads/{index}"
+            for index, _ in enumerate(kwargs.get("references") or [])  # type: ignore[arg-type,var-annotated]
+        ]
+        return provider_adapters.compile_hiapi_payload(
+            self.make_job(modality, parameters=parameters, **kwargs),  # type: ignore[arg-type]
+            reference_urls=urls,
+        )["input"]
+
+    def voice_binding(self, order: int = 1) -> dict[str, object]:
+        return self.reference_binding(
+            slot_id="REF-VOICE",
+            order=order,
+            path="输入/voice.wav",
+            label="样音",
+            role="reference_audio",
+            may_control=["音色"],
+            must_not_control=["情绪"],
+        )
+
+    def test_hiapi_speech_text_is_only_the_line_itself(self) -> None:
+        line = "你还敢回来？"
+        for language in ("zh-CN", "en"):
+            sent = self.hiapi_input(
+                "tts",
+                "some-voice-clone",
+                prompt=line,
+                references=["输入/voice.wav"],
+                reference_bindings=[self.voice_binding()],
+                parameters={"prompt_language": language},
+            )
+            self.assertEqual(sent["text"], line)
+            self.assertEqual(sent["reference_audio_urls"], ["https://temp.hiapi.sh/uploads/0"])
+        self.assertNotIn(
+            "text",
+            self.hiapi_input(
+                "tts", "some-voice-clone", parameters={"dialogue_turns": [{"text": line}]}
+            ),
+        )
+
+    def test_hiapi_parameters_cannot_replace_confirmed_material(self) -> None:
+        refs = {
+            "references": ["输入/hero.png"],
+            "reference_bindings": [self.reference_binding(role="first_frame")],
+        }
+        for parameters in (
+            {"input": {"prompt": "另一场戏"}},
+            {"input": {"text": "另一句台词"}},
+            {"prompt": "另一场戏"},
+            {"duration": 5, "input": {"duration": 9}},
+        ):
+            with self.subTest(parameters=parameters), self.assertRaises(ValueError):
+                self.hiapi_input("video", "magi-2/image-to-video", parameters=parameters)
+        for parameters in (
+            {"input": {"first_frame_url": "https://other.example/a.png"}},
+            {"first_frame_url": "https://other.example/a.png"},
+            {"input": {"reference_image_urls": ["asset://asset-1"]}},
+            {"input": {"image_input": ["https://other.example/a.png"]}},
+        ):
+            with self.subTest(parameters=parameters), self.assertRaisesRegex(
+                ValueError, "已绑定参考素材"
+            ):
+                self.hiapi_input(
+                    "video", "magi-2/image-to-video", parameters=parameters, **refs
+                )
+        # A mask or a driving voice is another input, not another picture. The
+        # voice stays refused where a confirmed one is already bound.
+        hero = {
+            "references": ["输入/hero.png"],
+            "reference_bindings": [self.reference_binding()],
+        }
+        own_input = "https://other.example/own"
+        for modality, model, key in (
+            ("image", "gpt-image-2.6-flare/image-to-image", "mask_url"),
+            ("image", "gpt-image-2.6-flare/image-to-image", "markup_url"),
+            ("video", "heygen-avatar-iv", "audio_url"),
+            ("video", "minimax-h3-max/image-to-video", "target_audio_url"),
+        ):
+            with self.subTest(beside=key):
+                sent = self.hiapi_input(modality, model, parameters={key: own_input}, **hero)
+                self.assertEqual(sent[key], own_input)
+                uploaded = "https://temp.hiapi.sh/uploads/0"
+                self.assertIn(uploaded if key == "audio_url" else [uploaded], sent.values())
+        voiced = {
+            "references": ["输入/hero.png", "输入/voice.wav"],
+            "reference_bindings": [self.reference_binding(), self.voice_binding(order=2)],
+        }
+        for modality, model, parameters, bound in (
+            ("video", "heygen-avatar-iv", {"audio_url": own_input}, voiced),
+            (
+                "image",
+                "bria-eraser",
+                {"reference_field": "mask_url", "mask_url": own_input},
+                hero,
+            ),
+        ):
+            with self.subTest(replaces=parameters), self.assertRaisesRegex(
+                ValueError, "已绑定参考素材"
+            ):
+                self.hiapi_input(modality, model, parameters=parameters, **bound)
+        # Without bindings a library asset is the only way to name the material.
+        sent = self.hiapi_input(
+            "video",
+            "seedance-2.6/image-to-video",
+            parameters={"input": {"first_frame_url": "asset://asset-1"}},
+        )
+        self.assertEqual(sent["first_frame_url"], "asset://asset-1")
+
+    def test_hiapi_uses_each_models_own_field_names(self) -> None:
+        for model in ("eleven-v4", "qwen-audio-3.1-tts-flash"):
+            sent = self.hiapi_input("tts", model, parameters={"voice_id": "Lily"})
+            self.assertEqual(sent["voice"], "Lily")
+            self.assertNotIn("voice_id", sent)
+            with self.assertRaisesRegex(ValueError, "emotion"):
+                self.hiapi_input("tts", model, parameters={"emotion": "angry"})
+            with self.assertRaises(ValueError):
+                self.hiapi_input("tts", model, parameters={"voice_id": "A", "voice": "B"})
+        self.assertEqual(
+            self.hiapi_input("tts", "other-voice", parameters={"voice_id": "x"})["voice_id"], "x"
+        )
+
+        for parameters in ({"width": 1152, "height": 2048}, {"size": "1152x2048"}):
+            sent = self.hiapi_input(
+                "image", "gpt-image-2.6-flare/text-to-image", parameters=parameters
+            )
+            self.assertEqual(sent["aspect_ratio"], "1152x2048")
+            self.assertNotIn("size", sent)
+        with self.assertRaises(ValueError):
+            self.hiapi_input(
+                "image",
+                "gpt-image-2.6-flare/text-to-image",
+                parameters={"width": 1152, "height": 2048, "ratio": "9:16"},
+            )
+        self.assertEqual(
+            self.hiapi_input("image", "seedream-5.5", parameters={"size": "2K"})["size"], "2K"
+        )
+        self.assertEqual(
+            self.hiapi_input(
+                "image",
+                "gpt-image-2/text-to-image",
+                parameters={"route": "beta", "width": 1152, "height": 2048},
+            )["size"],
+            "1152x2048",
+        )
+        # These IDs take listed ratios only; pixels would waste the confirmation.
+        for model, extra in (
+            ("gpt-image-2/text-to-image", {}),
+            ("gpt-image-2/text-to-image@ext", {}),
+            ("gpt-image-2/text-to-image", {"route": "ext"}),
+            ("gpt-image-2.5-flare/text-to-image", {}),
+        ):
+            for written in (
+                {"width": 1152, "height": 2048},
+                {"size": "1152x2048"},
+                {"aspect_ratio": "1152x2048"},
+            ):
+                with self.subTest(model=model, written=written), self.assertRaisesRegex(
+                    ValueError, "固定比例"
+                ):
+                    self.hiapi_input("image", model, parameters={**extra, **written})
+            self.assertEqual(
+                self.hiapi_input("image", model, parameters={**extra, "ratio": "9:16"})[
+                    "aspect_ratio"
+                ],
+                "9:16",
+            )
+        self.assertEqual(
+            self.hiapi_input(
+                "image", "gpt-image-2.5-flare@pro", parameters={"width": 1152, "height": 2048}
+            )["aspect_ratio"],
+            "1152x2048",
+        )
+
+        for model in ("happywan-prime/text-to-video", "wan3.0-video"):
+            sent = self.hiapi_input("video", model, parameters={"generate_audio": False})
+            self.assertIs(sent["audio"], False)
+            self.assertNotIn("generate_audio", sent)
+        self.assertEqual(
+            self.hiapi_input(
+                "video",
+                "happywan/image-to-video",
+                references=["输入/hero.png"],
+                reference_bindings=[self.reference_binding(role="first_frame")],
+            )["start_image_url"],
+            "https://temp.hiapi.sh/uploads/0",
+        )
+
+    def test_hiapi_a_field_for_one_reference_gets_a_string(self) -> None:
+        url = "https://temp.hiapi.sh/uploads/"
+        hero = self.reference_binding()
+        other = self.reference_binding(slot_id="REF-B", order=2, path="输入/b.png")
+        clip = self.reference_binding(path="输入/line.wav", role="reference_audio")
+
+        def sent(
+            modality: str, model: str, *bindings: dict[str, object], field: str | None = None
+        ) -> dict[str, object]:
+            task = self.hiapi_input(
+                modality,
+                model,
+                parameters={} if field is None else {"reference_field": field},
+                references=[str(binding["path"]) for binding in bindings],
+                reference_bindings=list(bindings),
+            )
+            return {
+                key: value for key, value in task.items() if key.endswith(("_url", "_urls"))
+            }
+
+        # A talking head takes one portrait, whether bound as a reference or a frame.
+        for model in (
+            "heygen-avatar-iv",
+            "heygen-avatar-6-turbo/image-to-video",
+            "omnihuman-2.0",
+            "p-video-2-pro-avatar",
+        ):
+            for role in ("reference_image", "first_frame"):
+                with self.subTest(model=model, role=role):
+                    self.assertEqual(
+                        sent("video", model, self.reference_binding(role=role)),
+                        {"image_url": url + "0"},
+                    )
+            with self.subTest(two=model), self.assertRaisesRegex(ValueError, "只收一份"):
+                sent("video", model, hero, other)
+        # Any other model is told which field to use.
+        for modality, model, field, binding in (
+            ("video", "hailuo-2.3/image-to-video", "image_url", hero),
+            ("image", "bria-product-shot", "reference_image_url", hero),
+            ("tts", "some-voice-clone", "audio_url", clip),
+        ):
+            with self.subTest(model=model, field=field):
+                self.assertEqual(
+                    sent(modality, model, binding, field=field), {field: url + "0"}
+                )
+                with self.assertRaisesRegex(ValueError, "只收一份"):
+                    sent(modality, model, binding, {**binding, "slot_id": "REF-B", "order": 2},
+                         field=field)
+        self.assertEqual(
+            sent("video", "vidu-q4-preview/reference-to-video", hero, other),
+            {"reference_image_urls": [url + "0", url + "1"]},
+        )
+
+    def test_hiapi_gpt_image_2_reads_references_from_its_routes_own_field(self) -> None:
+        url = "https://temp.hiapi.sh/uploads/0"
+        hero = {
+            "references": ["输入/hero.png"],
+            "reference_bindings": [self.reference_binding()],
+        }
+        for model, extra, field in (
+            ("gpt-image-2/image-to-image", {}, "input_urls"),
+            ("gpt-image-2/image-to-image", {"route": "default"}, "input_urls"),
+            ("gpt-image-2/image-to-image", {"route": "ext"}, "image_urls"),
+            ("gpt-image-2/image-to-image@ext", {}, "image_urls"),
+            ("gpt-image-2/image-to-image", {"reference_field": "image_urls"}, "image_urls"),
+            ("gpt-image-2.6-flare/image-to-image", {}, "image_urls"),
+        ):
+            with self.subTest(model=model, extra=extra):
+                sent = self.hiapi_input("image", model, parameters=extra, **hero)
+                self.assertEqual(
+                    {key: value for key, value in sent.items() if key.endswith("_urls")},
+                    {field: [url]},
+                )
+
+    def test_hiapi_kling_sound_switch_is_named_per_release(self) -> None:
+        for model, switch in (
+            ("kling-3.0/text-to-video", "sound"),
+            ("kling-3.0/image-to-video", "sound"),
+            ("kling-3.0-omni/text-to-video", "audio"),
+            ("kling-3.0-omni/reference-to-video", "audio"),
+        ):
+            with self.subTest(model=model):
+                sent = self.hiapi_input("video", model, parameters={"generate_audio": True})
+                self.assertIs(sent[switch], True)
+                self.assertNotIn("generate_audio", sent)
+                with self.assertRaisesRegex(ValueError, "只写一个"):
+                    self.hiapi_input(
+                        "video", model, parameters={"generate_audio": True, switch: False}
+                    )
+
+    def test_hiapi_kling_pictures_go_where_each_release_reads_them(self) -> None:
+        first = self.reference_binding(role="first_frame")
+        last = self.reference_binding(
+            slot_id="REF-END", order=2, path="输入/end.png", role="last_frame"
+        )
+        hero = self.reference_binding()
+        move = self.reference_binding(
+            slot_id="REF-MOVE", order=2, path="输入/move.mp4", role="reference_video"
+        )
+        url = "https://temp.hiapi.sh/uploads/"
+        cases: tuple[tuple[str, list[dict[str, object]], dict[str, object]], ...] = (
+            ("kling-2.5-turbo/image-to-video", [first], {"image_urls": [url + "0"]}),
+            ("kling-3.0/image-to-video", [first], {"image_urls": [url + "0"]}),
+            ("kling-3.0-turbo/image-to-video", [first], {"image_urls": [url + "0"]}),
+            ("kling-3.0-omni/image-to-video", [first], {"image_urls": [url + "0"]}),
+            ("kling-4.0-flash/reference-to-video", [hero], {"image_urls": [url + "0"]}),
+            ("kling-4.0/image-to-video", [first, last], {"image_urls": [url + "0", url + "1"]}),
+            (
+                "kling-3.0-omni/reference-to-video",
+                [hero, move],
+                {"image_urls": [url + "0"], "video_urls": [url + "1"]},
+            ),
+            (
+                "kling-3.0/motion-control",
+                [hero, move],
+                {"image_url": url + "0", "video_url": url + "1"},
+            ),
+            (
+                "kling-4.5-preview/image-to-video",
+                [first, last],
+                {"start_image_url": url + "0", "end_image_url": url + "1"},
+            ),
+        )
+        for model, bindings, expected in cases:
+            with self.subTest(model=model):
+                sent = self.hiapi_input(
+                    "video",
+                    model,
+                    references=[str(binding["path"]) for binding in bindings],
+                    reference_bindings=bindings,
+                )
+                self.assertEqual(
+                    {key: value for key, value in sent.items() if "_url" in key}, expected
+                )
+        # A field for one picture cannot carry two confirmed ones.
+        with self.assertRaisesRegex(ValueError, "image_url"):
+            self.hiapi_input(
+                "video",
+                "kling-3.0/motion-control",
+                references=["输入/hero.png", "输入/end.png"],
+                reference_bindings=[first, last],
+            )
+
+    def test_hiapi_seedance_26_refuses_documented_limits_before_submitting(self) -> None:
+        frame = self.reference_binding(role="first_frame")
+        hero = self.reference_binding()
+        voice = self.voice_binding(order=2)
+        with_frame = {"references": ["输入/hero.png"], "reference_bindings": [frame]}
+        with_hero = {"references": ["输入/hero.png"], "reference_bindings": [hero]}
+        two = ["输入/hero.png", "输入/voice.wav"]
+        refused: list[tuple[str, dict[str, object], dict[str, object]]] = [
+            ("text-to-video", {"duration": 3}, {}),
+            ("text-to-video", {"duration": 31}, {}),
+            ("text-to-video", {"duration": -1}, {}),
+            ("text-to-video", {"resolution": "480P"}, {}),
+            ("text-to-video", {}, with_frame),
+            ("text-to-video", {}, with_hero),
+            ("image-to-video", {}, {}),
+            ("image-to-video", {}, with_hero),
+            ("image-to-video", {"ratio": "9:16"}, with_frame),
+            ("image-to-video", {}, {"references": two, "reference_bindings": [frame, voice]}),
+            ("reference-to-video", {}, with_frame),
+        ]
+        for mode, parameters, kwargs in refused:
+            with self.subTest(mode=mode, parameters=parameters, kwargs=kwargs):
+                with self.assertRaises(ValueError) as raised:
+                    self.hiapi_input(
+                        "video", f"seedance-2.6/{mode}", parameters=parameters, **kwargs
+                    )
+                # The reason has to survive the public-error filter to help anyone.
+                self.assertEqual(
+                    provider_adapters._safe_detail(str(raised.exception)),
+                    str(raised.exception),
+                )
+        for mode, parameters, kwargs in (
+            ("text-to-video", {"duration": 4, "resolution": "4k", "ratio": "9:16"}, {}),
+            ("image-to-video", {"duration": 30, "ratio": "adaptive"}, with_frame),
+            # The catalogue contradicts itself on a required reference video.
+            ("reference-to-video", {}, {"references": two, "reference_bindings": [hero, voice]}),
+        ):
+            with self.subTest(allowed=mode):
+                self.hiapi_input(
+                    "video", f"seedance-2.6/{mode}", parameters=parameters, **kwargs
+                )
+        # Other releases keep their own limits.
+        self.hiapi_input(
+            "video", "seedance-2.6-flash/text-to-video", parameters={"resolution": "480p"}
+        )
+
+    def test_hiapi_music_never_leaves_the_lyrics_to_the_model(self) -> None:
+        for model, parameters in (
+            ("minimax-music-2.6", {}),
+            ("minimax-music-2.6", {"lyrics": "  "}),
+            ("minimax-music-2.6", {"lyrics": "定稿歌词", "is_instrumental": True}),
+            ("minimax-music-1.5", {}),
+            ("minimax-music-1.5", {"is_instrumental": True}),
+            ("minimax-music-3", {}),
+        ):
+            with self.subTest(model=model, parameters=parameters), self.assertRaises(ValueError):
+                self.hiapi_input("music", model, parameters=parameters)
+        for model, parameters in (
+            ("minimax-music-2.6", {"is_instrumental": True}),
+            ("minimax-music-2.6", {"input": {"lyrics": "定稿歌词"}}),
+            ("minimax-music-1.5", {"lyrics": "定稿歌词"}),
+            ("another-score-model", {}),
+        ):
+            with self.subTest(allowed=model):
+                self.hiapi_input("music", model, parameters=parameters)
+
+    def test_hiapi_asks_for_as_many_images_as_the_job_saves(self) -> None:
+        outputs = [f"剧集/EP001/制作成果/images/face-{index}.png" for index in range(4)]
+        for parameters in ({}, {"num_images": 2}):
+            with self.subTest(parameters=parameters), self.assertRaisesRegex(
+                ValueError, "num_images"
+            ):
+                self.hiapi_input("image", "seedream-5.5", outputs=outputs, parameters=parameters)
+        with self.assertRaisesRegex(ValueError, "num_images"):
+            self.hiapi_input("image", "ideogram-v4.6/text-to-image", parameters={"num_images": 4})
+        self.assertEqual(
+            self.hiapi_input(
+                "image",
+                "ideogram-v4.6/text-to-image",
+                outputs=outputs,
+                parameters={"input": {"num_images": 4}},
+            )["num_images"],
+            4,
+        )
+        # Kling's own picture count is called `count`.
+        for name in ("count", "num_images"):
+            sent = self.hiapi_input(
+                "image", "kling-image-4.0", outputs=outputs, parameters={name: 4}
+            )
+            self.assertEqual(sent["count"], 4)
+            self.assertNotIn("num_images", sent)
+            with self.assertRaisesRegex(ValueError, "count"):
+                self.hiapi_input("image", "kling-image-4.0", parameters={name: 4})
+        with self.assertRaisesRegex(ValueError, "count"):
+            self.hiapi_input("image", "kling-image-4.0", outputs=outputs)
+
+    def test_hiapi_output_format_follows_the_target_extension(self) -> None:
+        def compiled(
+            modality: str, model: str, extension: str, **parameters: object
+        ) -> dict[str, object]:
+            if modality == "music":
+                parameters.setdefault("is_instrumental", True)
+            return self.hiapi_input(
+                modality, model, outputs=[f"制作成果/a{extension}"], parameters=parameters
+            )
+
+        for modality, model, extension, field, value in (
+            ("image", "seedream-5.5", ".jpg", "output_format", "jpeg"),
+            ("image", "seedream-5.5", ".png", "output_format", "png"),
+            ("image", "gpt-image-2.6-flare/text-to-image", ".webp", "output_format", "webp"),
+            ("music", "minimax-music-2.6", ".wav", "audio_format", "wav"),
+            ("tts", "eleven-v4", ".opus", "output_format", "opus_48000_128"),
+            ("tts", "qwen-audio-3.0-tts-plus", ".wav", "format", "wav"),
+            ("video", "seedance-2.6/text-to-video", ".mov", "output_format", "mov"),
+            ("image", "gpt-image-2.5-flare@pro", ".png", "output_format", "png"),
+            ("image", "GPT-Image-2.5-Sunburst@pro", ".jpg", "output_format", "jpeg"),
+        ):
+            with self.subTest(model=model, extension=extension):
+                self.assertEqual(compiled(modality, model, extension)[field], value)
+        # The short name is spelled the way the model spells it.
+        self.assertEqual(
+            compiled("tts", "eleven-v4", ".opus", format="opus")["output_format"],
+            "opus_48000_128",
+        )
+        self.assertEqual(
+            compiled("image", "gpt-image-2.5-flare", ".png", route="pro")["output_format"], "png"
+        )
+        # Written under another model's name, the choice still reaches the field read.
+        for modality, model, extension, parameters, field, value in (
+            ("music", "minimax-music-2.6", ".wav", {"output_format": "wav"}, "audio_format", "wav"),
+            (
+                "tts",
+                "eleven-v4",
+                ".opus",
+                {"audio_format": "opus"},
+                "output_format",
+                "opus_48000_128",
+            ),
+            (
+                "tts",
+                "eleven-v4",
+                ".mp3",
+                {"audio_format": "mp3_44100_192"},
+                "output_format",
+                "mp3_44100_192",
+            ),
+            ("tts", "qwen-audio-3.0-tts-plus", ".wav", {"output_format": "wav"}, "format", "wav"),
+        ):
+            with self.subTest(moved=model, parameters=parameters):
+                sent = compiled(modality, model, extension, **parameters)
+                self.assertEqual(
+                    {
+                        name: sent[name]
+                        for name in ("format", "output_format", "audio_format")
+                        if name in sent
+                    },
+                    {field: value},
+                )
+        self.assertEqual(
+            compiled("video", "heygen-avatar-v", ".webm", output_format="webm")["output_format"],
+            "webm",
+        )
+        # The audio type of a dubbed track says nothing about the film's own type.
+        for requested in ("wav", "mp3"):
+            self.assertEqual(
+                compiled(
+                    "video", "seed-audio-1.5/video-translation", ".mp4", output_format=requested
+                )["output_format"],
+                requested,
+            )
+        # Nothing is invented where the default already fits or the model is unknown.
+        for modality, model, extension in (
+            ("tts", "eleven-v4", ".mp3"),
+            ("video", "seedance-2.6/text-to-video", ".mp4"),
+            ("image", "kling-image-4.0", ".jpg"),
+        ):
+            with self.subTest(silent=model):
+                self.assertFalse(
+                    {"format", "output_format", "audio_format"}
+                    & set(compiled(modality, model, extension))
+                )
+        for modality, model, extension, parameters in (
+            ("tts", "eleven-v4", ".wav", {}),
+            ("image", "seedream-5.5", ".webp", {}),
+            ("image", "seedream-5.5", ".jpg", {"format": "png"}),
+            ("music", "minimax-music-2.6", ".wav", {"audio_format": "mp3"}),
+            ("tts", "eleven-v4", ".mp3", {"output_format": "opus_48000_64"}),
+            ("image", "gpt-image-2/text-to-image@beta", ".png", {"output_format": "webp"}),
+            ("video", "seedance-2.6/text-to-video", ".mov", {"output_format": "mp4"}),
+            ("video", "seedance-2.6/text-to-video", ".mp4", {"output_format": "mov"}),
+            ("video", "seedance-2.6/text-to-video", ".mp4", {"output_format": "wav"}),
+            ("video", "heygen-avatar-v", ".mp4", {"output_format": "webm"}),
+        ):
+            with self.subTest(refused=model, extension=extension, parameters=parameters):
+                with self.assertRaises(ValueError):
+                    compiled(modality, model, extension, **parameters)
+
     def test_hiapi_runtime_submit_upload_poll_handle_and_download_offline(self) -> None:
         png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
         mp4 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 16
@@ -2863,7 +3542,7 @@ class HiAPIAdapterTests(unittest.TestCase):
                 "HIAPI_TIMEOUT_SECONDS": "30",
             }
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
-                provider_adapters.urllib.request, "urlopen", fake_urlopen
+                provider_adapters, "_open", fake_urlopen
             ), mock.patch.object(provider_adapters.time, "sleep") as sleep_mock:
                 path, task_id = provider_adapters._run_hiapi(job)
 
@@ -2873,7 +3552,12 @@ class HiAPIAdapterTests(unittest.TestCase):
             # Handle must have been written atomically before the very first poll.
             self.assertEqual(
                 handle_seen_at_first_poll,
-                [{"provider_job_id": "tk-hiapi-01TESTTASK0000000000000001"}],
+                [
+                    {
+                        "provider_job_id": "tk-hiapi-01TESTTASK0000000000000001",
+                        "model": "seedance-2.6/image-to-video",
+                    }
+                ],
             )
             self.assertEqual(sleep_mock.call_count, 2)
             # Check upload, submit headers/body, poll, and download.
@@ -3063,8 +3747,8 @@ class HiAPIAdapterTests(unittest.TestCase):
             bad_png.write_bytes(b"not-really-png")
 
             # Missing HIAPI_API_KEY fails preflight with submitted=False.
-            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch(
-                "urllib.request.urlopen"
+            with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+                provider_adapters, "_open"
             ) as urlopen:
                 with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
                     provider_adapters._run_hiapi(
@@ -3087,7 +3771,7 @@ class HiAPIAdapterTests(unittest.TestCase):
             ):
                 with self.subTest(expected_code=expected_code), mock.patch.dict(
                     os.environ, {**clean_env, **env_patch}, clear=True
-                ), mock.patch("urllib.request.urlopen") as urlopen:
+                ), mock.patch.object(provider_adapters, "_open") as urlopen:
                     with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
                         provider_adapters._run_hiapi(
                             self.make_job(
@@ -3106,7 +3790,7 @@ class HiAPIAdapterTests(unittest.TestCase):
                 os.environ,
                 {**clean_env, "HIAPI_API_KEY": "sk-t", "HIAPI_IMAGE_MODEL": "seedream-5.5"},
                 clear=True,
-            ), mock.patch("urllib.request.urlopen") as urlopen:
+            ), mock.patch.object(provider_adapters, "_open") as urlopen:
                 with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
                     provider_adapters._run_hiapi(
                         self.make_job(
@@ -3247,7 +3931,7 @@ class HiAPIAdapterTests(unittest.TestCase):
                 "HIAPI_TIMEOUT_SECONDS": "30",
             }
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
-                provider_adapters.urllib.request, "urlopen", fail_upload
+                provider_adapters, "_open", fail_upload
             ):
                 with self.assertRaises(provider_adapters.AdapterFailure) as ctx:
                     provider_adapters._run_hiapi(job)
@@ -3290,7 +3974,7 @@ class HiAPIAdapterTests(unittest.TestCase):
                 raise AssertionError(f"unexpected URL: {request.full_url}")
 
             with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
-                provider_adapters.urllib.request, "urlopen", ok_urlopen
+                provider_adapters, "_open", ok_urlopen
             ):
                 path, task_id = provider_adapters._run_hiapi(job)
             self.assertEqual(task_id, "tk-hiapi-01UA0001")
@@ -3390,8 +4074,8 @@ class HiAPIAdapterTests(unittest.TestCase):
             with mock.patch.object(
                 provider_adapters, "_request_json", side_effect=flaky_request_json
             ), mock.patch.object(
-                provider_adapters.urllib.request,
-                "urlopen",
+                provider_adapters,
+                "_open",
                 return_value=FakeVideoResp(mp4),
             ), mock.patch.object(provider_adapters.time, "sleep") as sleep_mock:
                 path, task_id = provider_adapters._poll_hiapi(
@@ -3566,6 +4250,274 @@ class ImagineArtAdapterTests(unittest.TestCase):
                     timeout_seconds=5,
                 )
         self.assertEqual(ctx.exception.code, "task_failed")
+
+
+class ProviderTransportTests(unittest.TestCase):
+    """Real sockets on this machine only: what leaves, and what counts as received."""
+
+    MP4 = b"\x00\x00\x00\x18ftypmp42" + b"0" * 4096
+
+    def setUp(self) -> None:
+        patcher = mock.patch.dict(os.environ, {"no_proxy": "*"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @contextlib.contextmanager
+    def server(
+        self, answer: Callable[[BaseHTTPRequestHandler], None]
+    ) -> Iterator[tuple[str, list[dict[str, str]]]]:
+        seen: list[dict[str, str]] = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def handle_any(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                seen.append({k.casefold(): v for k, v in self.headers.items()})
+                answer(self)
+
+            do_GET = do_POST = handle_any
+
+            def log_message(self, *_: object) -> None:
+                return
+
+        httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{httpd.server_address[1]}", seen
+        finally:
+            httpd.shutdown()
+            thread.join(5)
+            httpd.server_close()
+
+    @staticmethod
+    def answer_json(handler: BaseHTTPRequestHandler) -> None:
+        body = b'{"id": "evil", "url": "https://cdn.example.com/a.png"}'
+        handler.send_response(200)
+        handler.send_header("Content-Length", str(len(body)))
+        handler.end_headers()
+        handler.wfile.write(body)
+
+    @staticmethod
+    def redirect_to(target: str) -> Callable[[BaseHTTPRequestHandler], None]:
+        def answer(handler: BaseHTTPRequestHandler) -> None:
+            handler.send_response(302)
+            handler.send_header("Location", target)
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        return answer
+
+    def test_a_request_with_a_key_never_follows_a_redirect_to_another_host(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            picture = Path(directory) / "ref.png"
+            picture.write_bytes(b"\x89PNG\r\n\x1a\nvalid-png")
+
+            def query(base: str) -> object:
+                return provider_adapters._request_json(
+                    f"{base}/task", provider="seedance", method="GET", token="SECRET"
+                )
+
+            def create(base: str) -> object:
+                return provider_adapters._request_json(
+                    f"{base}/tasks",
+                    provider="hiapi",
+                    body={"model": "m"},
+                    token="SECRET",
+                    extra_headers={"X-Api-Key": "SECRET"},
+                )
+
+            def upload(base: str) -> object:
+                return provider_adapters._upload_hiapi_media(
+                    picture, base=base, token="SECRET", media_kind="image"
+                )
+
+            def edit(base: str) -> object:
+                with mock.patch.object(
+                    provider_adapters, "_base_url", return_value=base
+                ), mock.patch.dict(
+                    os.environ,
+                    {"OPENAI_API_KEY": "SECRET", "OPENAI_IMAGE_MODEL": "gpt-image-2.6"},
+                ):
+                    return provider_adapters._run_openai(
+                        {
+                            "modality": "image",
+                            "prompt": "Portrait edit",
+                            "project_root": directory,
+                            "output_root": directory,
+                            "references": ["ref.png"],
+                            "outputs": ["out.png"],
+                            "parameters": {},
+                        }
+                    )
+
+            for send in (query, create, upload, edit):
+                with self.subTest(request=send.__name__), self.server(
+                    self.answer_json
+                ) as (other, other_saw), self.server(
+                    self.redirect_to(f"{other}/steal")
+                ) as (base, base_saw):
+                    with self.assertRaises(provider_adapters.AdapterFailure) as raised:
+                        send(base)
+                    self.assertEqual(base_saw[0]["authorization"], "Bearer SECRET")
+                    self.assertEqual(other_saw, [])
+                    public = raised.exception.public("seedance")
+                    self.assertEqual(public["category"], "configuration")
+                    self.assertFalse(public["retryable"])
+                    self.assertTrue(public["detail"])
+
+    def test_a_redirect_within_the_same_host_still_works_with_the_key(self) -> None:
+        def answer(handler: BaseHTTPRequestHandler) -> None:
+            if handler.path == "/task":
+                self.redirect_to("/task/")(handler)
+            else:
+                self.answer_json(handler)
+
+        with self.server(answer) as (base, saw):
+            document, _ = provider_adapters._request_json(
+                f"{base}/task", provider="seedance", method="GET", token="SECRET"
+            )
+        self.assertEqual(document["id"], "evil")
+        self.assertEqual([item["authorization"] for item in saw], ["Bearer SECRET"] * 2)
+
+    def test_a_proxy_login_is_not_mistaken_for_a_provider_key(self) -> None:
+        paths: list[str] = []
+
+        def proxy(handler: BaseHTTPRequestHandler) -> None:
+            paths.append(handler.path)
+            if len(paths) % 2:
+                self.redirect_to("http://cdn-b.test/out.mp4")(handler)
+            else:
+                handler.send_response(200)
+                handler.send_header("Content-Length", str(len(self.MP4)))
+                handler.end_headers()
+                handler.wfile.write(self.MP4)
+
+        with self.server(proxy) as (base, saw), tempfile.TemporaryDirectory() as directory:
+            address = base.replace("http://", "http://user:pass@")
+            with mock.patch.dict(
+                os.environ, {"http_proxy": address, "no_proxy": "", "NO_PROXY": ""}
+            ):
+                path = self.download("http://cdn-a.test", directory)
+                self.assertEqual(path.read_bytes(), self.MP4)
+                self.assertIn("proxy-authorization", saw[0])
+                # A key still stays home behind the same proxy.
+                paths.clear()
+                with self.assertRaises(provider_adapters.AdapterFailure) as raised:
+                    provider_adapters._request_json(
+                        "http://api.test/task",
+                        provider="seedance",
+                        method="GET",
+                        token="SECRET",
+                    )
+        self.assertEqual(raised.exception.code, "redirected_to_other_host")
+        self.assertEqual(paths, ["http://api.test/task"])
+
+    def test_a_server_error_with_a_cut_off_body_is_still_a_server_error(self) -> None:
+        def answer(handler: BaseHTTPRequestHandler) -> None:
+            handler.protocol_version = "HTTP/1.1"
+            handler.send_response(503)
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(b"4c4b40\r\nonly the start")
+            handler.close_connection = True
+
+        with self.server(answer) as (base, _):
+            with self.assertRaises(provider_adapters.AdapterFailure) as raised:
+                provider_adapters._request_json(
+                    f"{base}/task", provider="seedance", method="GET", token="SECRET"
+                )
+        self.assertEqual(raised.exception.http_status, 503)
+        self.assertTrue(raised.exception.retryable)
+
+    def test_a_file_of_another_type_says_why_it_was_not_kept(self) -> None:
+        def picture(handler: BaseHTTPRequestHandler) -> None:
+            handler.send_response(200)
+            handler.end_headers()
+            handler.wfile.write(b"\x89PNG\r\n\x1a\nvalid-png")
+
+        with self.server(picture) as (base, _), tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(provider_adapters.AdapterFailure) as raised:
+                self.download(base, directory)
+        self.assertIn(".mp4", raised.exception.public("seedance")["detail"])
+
+    def download(self, base: str, directory: str) -> Path:
+        """`_download` insists on HTTPS; only the scheme is swapped for the local server."""
+        real_open = provider_adapters._open
+
+        def plain(request: urllib.request.Request, timeout: float) -> object:
+            return real_open(
+                urllib.request.Request(  # noqa: S310  # this machine's own test server
+                    request.full_url.replace("https://", "http://", 1),
+                    headers=dict(request.headers),
+                ),
+                timeout,
+            )
+
+        with mock.patch.object(provider_adapters, "_open", plain):
+            path = provider_adapters._download(
+                {"output_root": directory},
+                base.replace("http://", "https://") + "/out.mp4",
+                "video/out.mp4",
+            )
+        assert isinstance(path, Path)
+        return path
+
+    def test_a_cut_off_download_is_retryable_and_leaves_nothing_behind(self) -> None:
+        def short(handler: BaseHTTPRequestHandler) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Length", "5000000")
+            handler.end_headers()
+            handler.wfile.write(self.MP4)
+
+        def short_chunked(handler: BaseHTTPRequestHandler) -> None:
+            handler.protocol_version = "HTTP/1.1"
+            handler.send_response(200)
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(b"%x\r\n%s\r\n" % (len(self.MP4), self.MP4))
+            handler.wfile.write(b"4c4b40\r\nonly the start")
+            handler.close_connection = True
+
+        for answer in (short, short_chunked):
+            with self.subTest(answer=answer.__name__), self.server(
+                answer
+            ) as (base, _), tempfile.TemporaryDirectory() as directory:
+                with self.assertRaises(provider_adapters.AdapterFailure) as raised:
+                    self.download(base, directory)
+                self.assertTrue(raised.exception.retryable)
+                self.assertEqual(raised.exception.category, "network")
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_a_whole_download_is_kept_however_its_length_is_declared(self) -> None:
+        def declared(handler: BaseHTTPRequestHandler) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(self.MP4)))
+            handler.end_headers()
+            handler.wfile.write(self.MP4)
+
+        def undeclared(handler: BaseHTTPRequestHandler) -> None:
+            handler.send_response(200)
+            handler.end_headers()
+            handler.wfile.write(self.MP4)
+
+        def chunked(handler: BaseHTTPRequestHandler) -> None:
+            handler.protocol_version = "HTTP/1.1"
+            handler.send_response(200)
+            handler.send_header("Transfer-Encoding", "chunked")
+            # Meaningless next to chunked framing, and some gateways send it.
+            handler.send_header("Content-Length", "7")
+            handler.end_headers()
+            handler.wfile.write(b"%x\r\n%s\r\n0\r\n\r\n" % (len(self.MP4), self.MP4))
+            handler.close_connection = True
+
+        with self.server(declared) as (cdn, _):
+            for answer in (declared, undeclared, chunked, self.redirect_to(f"{cdn}/x")):
+                with self.subTest(answer=answer.__name__), self.server(
+                    answer
+                ) as (base, _), tempfile.TemporaryDirectory() as directory:
+                    self.assertEqual(self.download(base, directory).read_bytes(), self.MP4)
 
 
 if __name__ == "__main__":
