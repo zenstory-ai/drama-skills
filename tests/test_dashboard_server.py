@@ -3,10 +3,12 @@ import concurrent.futures
 import hashlib
 import http.client
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -15,6 +17,7 @@ import unittest
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import quote
 
 from tests.media_require import has_node
 
@@ -129,6 +132,28 @@ class ProjectStoreTests(unittest.TestCase):
             )
             self.assertEqual(warnings, [])
             self.assertEqual(len({item["id"] for item in projects}), 2)
+
+    def test_a_skill_installed_beside_the_project_does_not_offer_its_template(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            for skills in (".agents/skills", ".claude/skills", "skills"):
+                shutil.copytree(
+                    SKILL,
+                    workspace / skills / "short-drama",
+                    ignore=shutil.ignore_patterns("__pycache__"),
+                )
+            make_project(workspace / "my-drama", "渡口的伞")
+            # The creator's own folders of the same names stay visible.
+            make_project(workspace / "assets/project-template", "我的模板")
+            make_project(workspace / "skills/project-template", "另一部")
+
+            projects, warnings = self.store(workspace).discover()
+
+            self.assertEqual(
+                [item["path"] for item in projects],
+                ["assets/project-template", "my-drama", "skills/project-template"],
+            )
+            self.assertEqual(warnings, [])
 
     def test_concurrent_discovery_has_an_independent_directory_cursor(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -1191,6 +1216,235 @@ class DashboardSessionTests(unittest.TestCase):
             self.assertFalse(session_path.exists())
             self.assertFalse(dashboard_server.session_is_live(session_path))
 
+    def install(self, directory: str) -> Path:
+        """An installed copy of the skill, so a test can upgrade it in place."""
+        installed = Path(directory) / "installed/short-drama"
+        shutil.copytree(SKILL, installed, ignore=shutil.ignore_patterns("__pycache__"))
+        return installed
+
+    def run_installed(
+        self, installed: Path, *arguments: str
+    ) -> "subprocess.CompletedProcess[str]":
+        return subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(installed / "scripts/dashboard_server.py"),
+                *arguments,
+            ],
+            capture_output=True,
+            timeout=60,
+            text=True,
+            encoding="utf-8",
+            # A console that cannot print Chinese must not stop the restart.
+            env={
+                **os.environ,
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONIOENCODING": "ascii",
+            },
+        )
+
+    def get_status(self, session: dict[str, object], path: str) -> int:
+        connection = http.client.HTTPConnection(
+            str(session["host"]), int(str(session["port"])), timeout=5
+        )
+        try:
+            connection.request(
+                "GET", path, headers={"X-Short-Drama-Token": str(session["token"])}
+            )
+            return connection.getresponse().status
+        finally:
+            connection.close()
+
+    def test_an_upgraded_skill_replaces_the_dashboard_left_in_the_background(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = self.make_workspace(directory)
+            session_path = workspace / ".short-drama/dashboard.json"
+            installed = self.install(directory)
+            script = installed / "scripts/dashboard_server.py"
+            current = script.read_text(encoding="utf-8")
+            script.write_text(
+                current.replace('"/api/projects"', '"/api/projects-before"'),
+                encoding="utf-8",
+            )
+            start = ("--workspace", str(workspace), "--port", "0", "--detach")
+            first = self.run_installed(installed, *start)
+            self.addCleanup(self.run_dashboard, "--workspace", str(workspace), "--stop")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            old = dashboard_server.read_session(session_path)
+            assert old is not None
+            self.assertEqual(self.get_status(old, "/api/projects"), 404)
+
+            script.write_text(current, encoding="utf-8")
+            second = self.run_installed(installed, *start)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            new = dashboard_server.read_session(session_path)
+            assert new is not None
+            self.assertEqual(self.get_status(new, "/api/projects"), 200)
+            self.assertNotEqual(new["pid"], old["pid"])
+            self.assertEqual(new["port"], old["port"])
+            self.assertIn(new["url"], second.stdout)
+
+            # The same code again, in another process and freshly copied: kept.
+            shutil.rmtree(installed)
+            self.install(directory)
+            third = self.run_installed(installed, *start)
+            self.assertEqual(third.returncode, 0, third.stderr)
+            self.assertEqual(dashboard_server.read_session(session_path), new)
+            self.run_dashboard("--workspace", str(workspace), "--stop")
+            self.assertFalse(dashboard_server.session_is_live(session_path))
+
+    def test_a_dashboard_recorded_before_code_identities_is_managed_and_replaced(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = self.make_workspace(directory)
+            session_path = workspace / ".short-drama/dashboard.json"
+            start = ("--workspace", str(workspace), "--port", "0", "--detach")
+            self.addCleanup(self.run_dashboard, "--workspace", str(workspace), "--stop")
+
+            def start_and_forget_identity() -> dict[str, object]:
+                started = self.run_dashboard(*start)
+                self.assertEqual(started.returncode, 0, started.stderr)
+                record = dashboard_server.read_session(session_path)
+                assert record is not None
+                del record["code"]
+                dashboard_server.write_session(session_path, record)
+                return dict(record)
+
+            old = start_and_forget_identity()
+            status = self.run_dashboard("--workspace", str(workspace), "--status")
+            self.assertEqual(status.returncode, 0, status.stderr)
+            self.assertEqual(json.loads(status.stdout)["pid"], old["pid"])
+            again = self.run_dashboard(*start)
+            self.assertEqual(again.returncode, 0, again.stderr)
+            new = dashboard_server.read_session(session_path)
+            assert new is not None
+            self.assertNotEqual(new["pid"], old["pid"])
+            self.assertEqual(new["port"], old["port"])
+
+            self.run_dashboard("--workspace", str(workspace), "--stop")
+            start_and_forget_identity()
+            stopped = self.run_dashboard("--workspace", str(workspace), "--stop")
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            self.assertFalse(dashboard_server.session_is_live(session_path))
+            self.assertFalse(session_path.exists())
+
+    def test_an_old_record_never_costs_another_process_its_life(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = self.make_workspace(directory)
+            session_path = workspace / ".short-drama/dashboard.json"
+            bystander = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(120)"]
+            )
+            self.addCleanup(bystander.wait)
+            self.addCleanup(bystander.kill)
+            record = {
+                "schema_version": dashboard_server.SESSION_SCHEMA,
+                "workspace": str(workspace),
+                "fingerprint": dashboard_server.workspace_fingerprint(workspace),
+                "host": "127.0.0.1",
+                "port": 1,
+                "pid": bystander.pid,
+                "token": "t",
+                "url": "http://127.0.0.1:1/#t",
+            }
+            start = ("--workspace", str(workspace), "--port", "0", "--detach")
+            # Its number was reused: no dashboard holds the serving lock.
+            dashboard_server.write_session(session_path, record)
+            self.addCleanup(self.run_dashboard, "--workspace", str(workspace), "--stop")
+            started = self.run_dashboard(*start)
+            self.assertEqual(started.returncode, 0, started.stderr)
+            self.assertIsNone(bystander.poll())
+            self.run_dashboard("--workspace", str(workspace), "--stop")
+
+            # A live dashboard, but of another workspace sharing the record.
+            dashboard_server.write_session(
+                session_path, {**record, "fingerprint": "0" * 16, "workspace": "/other"}
+            )
+            with dashboard_server.hold_session_lock(session_path) as held:
+                self.assertTrue(held)
+                refused = self.run_dashboard(*start)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIsNone(bystander.poll())
+
+    def test_a_starting_dashboard_never_stands_behind_a_leftover_record(self) -> None:
+        # Between taking the serving lock and writing its own record, the server
+        # looks live. A leftover record then would lend it a stranger's pid.
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = self.make_workspace(directory)
+            session_path = workspace / ".short-drama/dashboard.json"
+            dashboard_server.write_session(
+                session_path,
+                {
+                    "schema_version": dashboard_server.SESSION_SCHEMA,
+                    "workspace": str(workspace),
+                    "fingerprint": dashboard_server.workspace_fingerprint(workspace),
+                    "host": "127.0.0.1",
+                    "port": 1,
+                    "pid": 2**30,
+                    "token": "t",
+                    "url": "http://127.0.0.1:1/#t",
+                },
+            )
+            seen: list[tuple[bool, object]] = []
+
+            def starting(*_: object, **__: object) -> None:
+                seen.append(
+                    (
+                        dashboard_server.session_is_live(session_path),
+                        dashboard_server.read_session(session_path),
+                    )
+                )
+                raise OSError("stopped here")
+
+            with patch.object(
+                dashboard_server, "create_server", starting
+            ), self.assertRaises(OSError):
+                dashboard_server.main(["--workspace", str(workspace), "--port", "0"])
+            self.assertEqual(seen, [(True, None)])
+
+    def test_the_code_identity_follows_contents_only(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            installed = self.install(directory)
+            identity = dashboard_server.code_identity(installed)
+            self.assertEqual(identity, dashboard_server.code_identity(SKILL))
+            self.assertTrue(identity)
+
+            cache = installed / "scripts/__pycache__"
+            cache.mkdir()
+            (cache / "creator_views.cpython-39.pyc").write_bytes(b"compiled")
+            for path in (installed / "scripts").glob("*.py"):
+                os.utime(path, (1, 1))
+            self.assertEqual(dashboard_server.code_identity(installed), identity)
+
+            seen = {identity}
+            for relative in (
+                "scripts/creator_views.py",
+                "scripts/project_tool.py",
+                "assets/dashboard/app.js",
+                "assets/dashboard/index.html",
+            ):
+                path = installed / relative
+                path.write_bytes(path.read_bytes() + b"\n")
+                seen.add(dashboard_server.code_identity(installed))
+            self.assertEqual(len(seen), 5)
+
+    def test_a_replaced_dashboard_takes_another_port_when_its_own_is_gone(self) -> None:
+        with contextlib.closing(socket.socket()) as holder:
+            holder.bind(("127.0.0.1", 0))
+            holder.listen()
+            taken = holder.getsockname()[1]
+            pick = dashboard_server.port_after_upgrade
+            self.assertEqual(pick({"port": taken}, "127.0.0.1", None), 8765)
+            self.assertEqual(pick({"port": taken}, "127.0.0.1", 0), 0)
+        self.assertEqual(pick({"port": taken}, "127.0.0.1", None), taken)
+        self.assertEqual(pick({"port": taken}, "127.0.0.1", 0), taken)
+        # A port the caller names wins; an unusable record is ignored.
+        self.assertEqual(pick({"port": taken}, "127.0.0.1", 9123), 9123)
+        for port in (None, "80", True, 0, 70000):
+            self.assertEqual(pick({"port": port}, "127.0.0.1", 0), 0)
+
     def test_a_detached_start_that_never_records_a_session_reports_the_log(
         self,
     ) -> None:
@@ -1455,6 +1709,8 @@ const paths = [
   "剧集/EP001/storyboard/shots.jsonl",
   "剧集/EP001/制作成果/image/SHOT001.png",
   "剧集/EP001/storyboard/coverage.json",
+  "剧集/EP001/制作成果/成片/渲染记录.json",
+  "剧集/EP001/制作成果/成片/上一版渲染记录.json",
   "剧集/EP001/storyboard/delivery-containers.jsonl",
   "创作者决策/EP001-script.json",
   "审查/EP001-findings.jsonl",
@@ -1479,6 +1735,8 @@ process.stdout.write(JSON.stringify(paths.map((path) => logic.creatorSection(pat
                 "prompts",
                 "storyboard",
                 "production",
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -2277,7 +2535,7 @@ STILL_CUT_LIST = """# EP001 剪辑单
 - 取舍：入点=起；出点=止
 - 声音：配音
 - 运镜：推近 2.5%/秒
-- 环境声：-0.40 制作成果/audio/S_room.mp3（增益：+3）
+- 环境声：-0.40 制作成果/audio/S_room.mp3（增益：+3；淡入：1.5；淡出：2）
 - 字幕 1：0.10-1.20 火箭军？（重点：火箭军）
 - 配音 1：0.10 制作成果/audio/L01.mp3（增益：-2）
 - 配音 2：1.30 制作成果/audio/L02.mp3（起点：0.15；增益：+1.5）
@@ -2291,7 +2549,7 @@ STILL_CUT_LIST = """# EP001 剪辑单
 - 时长：1.50
 - 取舍：入点=起；出点=止
 - 声音：环境
-- 环境声：0.50 无
+- 环境声：0.50 无（淡出：0）
 - 配音：-0.60 制作成果/audio/L04.mp3
 """
 REVIEW = """# EP001 审查
@@ -2318,6 +2576,50 @@ PIXEL = bytes.fromhex(
     "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de"
     "0000000c49444154789c63789862030003ab018271b1e22c0000000049454e44ae426082"
 )
+
+
+CURRENT_FILM = {"match": "current", "partial": False, "subtitles": True}
+
+
+def write_render_record(project: Path, clips=("剧集/EP001/制作成果/videos/cup.mp4",), **changes) -> None:
+    """What the edit tool's render leaves beside EP001's film."""
+
+    episode = project / "剧集/EP001"
+    listed = []
+    for source in clips:
+        details = (project / source).stat()
+        listed.append({
+            "path": source, "size": details.st_size, "mtime_ns": details.st_mtime_ns,
+            "sha256": hashlib.sha256((project / source).read_bytes()).hexdigest(),
+        })
+    record = {
+        "version": 1, "film": "成片.mp4",
+        "film_size": (episode / "制作成果/成片/成片.mp4").stat().st_size,
+        "cut_list_sha256": hashlib.sha256((episode / "剪辑单.md").read_bytes()).hexdigest(),
+        "partial": False, "subtitles_burned": True, "sources": listed, **changes,
+    }
+    (episode / "制作成果/成片/渲染记录.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+
+
+def movie(*handlers: str, size=(1920, 1080), turned: bool = False, wide_box: bool = False, clock=(0, 0)) -> bytes:
+    """The box structure of an mp4 with one track per handler, as every muxer writes it; no picture in it."""
+
+    def box(kind: str, *parts: bytes) -> bytes:
+        body = b"".join(parts)
+        if wide_box and kind == "moov":
+            return (1).to_bytes(4, "big") + kind.encode() + (len(body) + 16).to_bytes(8, "big") + body
+        return (len(body) + 8).to_bytes(4, "big") + kind.encode() + body
+
+    def track(handler: str) -> bytes:
+        one, none = (0x10000).to_bytes(4, "big"), bytes(4)
+        matrix = (none + one + none + one + none * 4 if turned else one + none * 3 + one + none * 3) + (0x40000000).to_bytes(4, "big")
+        shown = b"".join((side * 65536).to_bytes(4, "big") for side in (size if handler == "vide" else (0, 0)))
+        return box(
+            "trak", box("tkhd", bytes(40), matrix, shown),
+            box("mdia", box("mdhd", bytes(24)), box("hdlr", bytes(8), handler.encode(), bytes(13))),
+        )
+
+    return box("ftyp", b"isom", bytes(4)) + box("mdat", bytes(32)) + box("moov", box("mvhd", bytes(12), *(number.to_bytes(4, "big") for number in clock), bytes(80)), *map(track, handlers))
 
 
 def load_script(name: str, path: Path):
@@ -2637,17 +2939,299 @@ class CreatorViewsTests(unittest.TestCase):
 
     def test_cut_list_matches_the_edit_tool(self) -> None:
         edit = load_script("parity_edit_tool", SUITE / "skills/short-drama-edit/scripts/edit_tool.py")
-        for name, document in (("video", CUT_LIST), ("stills", STILL_CUT_LIST)):
+        sounded = CUT_LIST.replace("- 字幕：硬字幕\n", "- 字幕：硬字幕\n- 片尾淡出：0.80 秒\n").replace(
+            "- 字幕：都听见了。\n", "- 原声：增益 -6 dB；提前 0.5；延后 1.5 秒\n- 字幕：都听见了。\n"
+        ).replace("- 字幕：无\n", "- 原声：静音\n- 字幕：无\n")
+        for name, document in (("video", CUT_LIST), ("stills", STILL_CUT_LIST), ("sound", sounded)):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory) / "剪辑单.md"
                 path.write_text(document, encoding="utf-8")
                 delivery, cuts, unused = edit.parse_cut_list(path)
-                self.assert_cut_list_parity(views.parse_cut_list(document), delivery, cuts, unused, edit)
+                ours = views.parse_cut_list(document)
+                self.assertEqual(ours["warnings"], [])
+                self.assert_cut_list_parity(ours, delivery, cuts, unused, edit)
+
+    @staticmethod
+    def pauses(*cuts: str) -> tuple:
+        """(start, end, at least) of each pause, and the cuts that cannot be told, for 4-second cuts."""
+
+        text = "# EP001 剪辑单\n" + "".join(
+            f"\n## CUT-EP001-{n:03d} · 段\n\n- 来源：MOTION-EP001-{n:03d} · 制作成果/videos/{n}.mp4\n"
+            f"- 入点：0.00\n- 出点：4.00\n- 时长：{'四秒' if fields == '读不出' else '4.00'}\n{fields}\n"
+            for n, fields in enumerate(cuts, 1)
+        )
+        found = views.parse_cut_list(text)["pauses"]
+        return (
+            [(mark["s"], mark["e"], mark["atLeast"]) for mark in found["marks"]],
+            [(item["id"][-3:], item["s"], item["e"]) for item in found["unknown"]],
+        )
+
+    def test_pauses_run_across_cuts_and_admit_what_is_not_written(self) -> None:
+        silent = "- 字幕：无"
+        cases = {
+            "one pause through three cuts": (
+                ("- 字幕：0.50-1.50 走吧。", silent, "- 字幕：站住。\n- 字幕时间：2.00-4.00"), [(1.5, 10.0, False)], []),
+            "a line that runs over its cut": (
+                ("- 字幕 1：0.00-1.00 走。\n- 字幕 2：3.00-6.50 你先走。", silent), [(1.0, 3.0, False), (6.5, 8.0, False)], []),
+            "too narrow to mark": (("- 字幕 1：0.00-1.00 走。\n- 字幕 2：1.90-4.00 走啊。",), [], []),
+            "nobody speaks at all": ((silent, silent), [(0.0, 8.0, False)], []),
+            # The line is somewhere in cut 2; what lies outside it is certain, and only that.
+            "a line without a time": (
+                ("- 字幕：0.00-1.00 走。", "- 字幕：站住。", silent), [(1.0, 4.0, True), (8.0, 12.0, True)], [("002", 4.0, 8.0)]),
+            "a time that cannot be read": (
+                ("- 字幕：走。\n- 字幕时间：一到二", silent), [(4.0, 8.0, True)], [("001", 0.0, 4.0)]),
+            "a time outside its cut": (("- 字幕：5.00-6.00 走。", silent), [(4.0, 8.0, True)], [("001", 0.0, 4.0)]),
+            "a cut left out of the timeline": (
+                ("- 字幕：0.00-1.00 走。", "读不出", "- 字幕：2.00-4.00 站住。"), [(1.0, 4.0, True), (4.0, 6.0, True)], []),
+            "a recording under its subtitle": (
+                ("- 配音：0.40 制作成果/audio/a.mp3\n- 字幕：0.60-1.50 走。", silent), [(1.5, 8.0, False)], []),
+            # Where a recording ends is written nowhere: unknown until the next line starts.
+            "a recording without a subtitle": (
+                ("- 配音：2.00 制作成果/audio/a.mp3\n- 字幕：无", "- 字幕：3.00-4.00 站住。", silent),
+                [(0.0, 2.0, False), (8.0, 12.0, False)], [("001", 2.0, 7.0)]),
+        }
+        for name, (cuts, marks, unknown) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.pauses(*cuts), (marks, unknown))
+
+    def test_an_unknown_pause_carries_the_reason_the_creator_can_act_on(self) -> None:
+        for why, fields in {
+            "untimed": ("- 字幕：站住。",),
+            "unread": (
+                "- 字幕 1：0.50-1.50 你好。\n- 字幕 2：1.20-2.00 重叠。", "- 字幕 1：0.50-1.50 你好。\n- 字幕 3：1.60-2.00 跳号。",
+                "- 字幕：走。\n- 字幕时间：一到二", "- 字幕：5.00-6.00 走。", "- 配音：半秒 a.wav\n- 字幕：0.50-1.50 走。",
+            ),
+            "voice": ("- 配音：2.00 制作成果/audio/a.mp3\n- 字幕：无",),
+        }.items():
+            for written in fields:
+                with self.subTest(written):
+                    found = views.parse_cut_list(
+                        "# EP001 剪辑单\n\n## CUT-EP001-001 · 段\n\n- 来源：MOTION-EP001-001 · 制作成果/videos/1.mp4\n"
+                        f"- 入点：0.00\n- 出点：4.00\n- 时长：4.00\n{written}\n"
+                    )["pauses"]["unknown"]
+                    self.assertEqual([item["why"] for item in found], [why])
+
+    def test_a_video_file_says_whether_it_has_sound_and_which_way_up_it_is(self) -> None:
+        def facts(data: bytes) -> tuple:
+            read = dashboard_server._movie_facts(io.BytesIO(data), len(data))
+            return read["sound"], read["shape"]
+
+        wide, tall = [1920.0, 1080.0], [1080.0, 1920.0]
+        self.assertEqual(facts(movie("vide", "soun")), (True, wide))
+        self.assertEqual(facts(movie("soun", "vide")), (True, wide))
+        self.assertEqual(facts(movie("vide")), (False, wide))
+        self.assertEqual(facts(movie("vide", turned=True)), (False, tall))
+        self.assertEqual(facts(movie("vide", "soun", wide_box=True)), (True, wide))
+        # What cannot be read is unknown; it is never called silent.
+        whole = movie("vide", "soun")
+        moov = whole.index(b"moov")
+        for broken in (
+            b"", b"\x00" * 64, b"RIFF\x24\x00\x00\x00WAVEfmt ", whole[: moov - 4], whole[:-1], whole[: moov + 40],
+            movie(), whole.replace(b"hdlr", b"free"), b"\x00\x00\x00\x00moov" * 9, b"\x00\x00\x00\x08free" * 9000 + movie("vide"),
+        ):
+            with self.subTest(broken[:24]):
+                self.assertIsNone(facts(broken)[0])
+
+    def test_a_render_records_cuts_are_taken_whole_or_not_at_all(self) -> None:
+        good = {"id": "CUT-EP001-001", "start": 0, "duration": 1.5}
+        later = {"id": "CUT-EP001-002", "start": 1.5, "duration": 2}
+        self.assertEqual(views.record_cuts({"cuts": [good, later]}), [good, later])
+        for bad in (
+            None, [], {}, "x", {"cuts": None}, {"cuts": []}, {"cuts": {"a": 1}}, {"cuts": [good, None]}, {"cuts": [good, good]},
+            {"cuts": [later, good]}, *({"cuts": [good, {**later, **change}]} for change in (
+                {"id": 2}, {"id": ""}, {"id": "../成片"}, {"start": "1.5"}, {"start": -1}, {"start": True}, {"start": None},
+                # A cut starts where the one before it ends.
+                {"start": 500}, {"start": 0.7}, {"start": 1.6},
+                {"start": float("nan")}, {"duration": 0}, {"duration": float("inf")}, {"duration": 10**400}, {"start": 1.5, "id": "CUT-EP001-001"},
+            )),
+        ):
+            with self.subTest(bad):
+                self.assertIsNone(views.record_cuts(bad))
+        for change in ({"duration": 50}, {"start": 0.7, "duration": 0.8}):
+            with self.subTest(change):
+                self.assertIsNone(views.record_cuts({"cuts": [{**good, **change}, later]}))
+        # Rounding of each number on its own is not a contradiction.
+        self.assertIsNotNone(views.record_cuts({"cuts": [{**good, "duration": 1.500001}, later]}))
+
+    def test_two_films_are_compared_cut_by_cut(self) -> None:
+        def film(*cuts):
+            at, listed = 0.0, []
+            for name, seconds in cuts:
+                listed.append({"id": f"CUT-{name}", "start": at, "duration": seconds})
+                at += seconds
+            return listed
+
+        before = film(("X", 1.0), ("A", 2.0), ("B", 3.0), ("Y", 1.5), ("C", 2.0))
+        now = film(("A", 2.0005), ("B", 4.0), ("N", 1.0), ("C", 1.0))
+        found = views.compare_films(now, before)
+        self.assertEqual(
+            [(row["id"][4:], row["change"], round(row["nowAt"], 2), round(row["beforeAt"], 2)) for row in found["rows"]],
+            [
+                # A cut only one film has points the other at the join where it would be.
+                ("X", "removed", 0.0, 0.0), ("A", "same", 0.0, 1.0), ("B", "longer", 2.0, 3.0),
+                ("Y", "removed", 6.0, 6.0), ("N", "added", 6.0, 6.0), ("C", "shorter", 7.0, 7.5),
+            ],
+        )
+        self.assertFalse(found["reordered"])
+        # One frame is an edit, at 60 frames a second as well.
+        for rate in (24, 60, 120):
+            trimmed = views.compare_films(film(("A", round(2 - 1 / rate, 6))), film(("A", 2.0)))
+            self.assertEqual([row["change"] for row in trimmed["rows"]], ["shorter"], rate)
+        self.assertTrue(views.compare_films(film(("B", 1.0), ("A", 1.0)), film(("A", 1.0), ("B", 1.0)))["reordered"])
+        apart = views.compare_films(film(("A", 1.0)), film(("B", 2.0)))
+        self.assertEqual([(row["change"], row["nowAt"], row["beforeAt"]) for row in apart["rows"]], [("removed", 0.0, 0.0), ("added", 0.0, 0.0)])
+
+    def test_own_sound_reads_like_the_edit_tool(self) -> None:
+        edit = load_script("own_sound_edit_tool", SUITE / "skills/short-drama-edit/scripts/edit_tool.py")
+        self.assertEqual(views.CLIP_GAIN_RANGE_DB, edit.GAIN_LIMITS)
+        written = (
+            None, "", "保留", "静音", "静音；", "增益 -6 dB", "增益：−6", "增益 +3dB", "提前 0.5 秒", "延后：1.5s",
+            "增益 -3；提前 0.4；延后 2", "提前 0.5；", "提前 1；提前 2", "提前 0.5 dB", "增益 3 秒", "增益 7",
+            "增益 -41", "提前 -1", "延后 .5", "小一点", "静音；提前 1", "提前 0.5，延后 1",
+            "保留原声", "保留。", "保留（含底噪）", "静音（换配音）。", "增益 -6（盖过雨声）；延后 0.4", "保留（增益：-6）", "保留（提前约 0.5 秒）", "无",
+        )
+        for value in written:
+            for still in (False, True):
+                with self.subTest(value=value, still=still):
+                    unread: list = []
+                    fields = {} if value is None else {"原声": value}
+                    mine = views._clip_sound(fields, still, unread)
+                    try:
+                        theirs = edit._parse_clip_sound(
+                            {name: (text, 1) for name, text in fields.items()}, cut_id="CUT-1", still=still
+                        )
+                    except edit.EditError:
+                        self.assertEqual(unread, ["原声"])
+                        theirs = edit.ClipSound()
+                    else:
+                        self.assertEqual(unread, [])
+                    self.assertEqual((mine["muted"], mine["gain"], mine["lead"], mine["tail"]), tuple(theirs))
+
+    def test_what_the_edit_tool_refuses_is_reported_as_a_problem(self) -> None:
+        edit = load_script("refusing_edit_tool", SUITE / "skills/short-drama-edit/scripts/edit_tool.py")
+        self.assertEqual(self.episode(**{"剪辑单.md": CUT_LIST})["problems"], [])
+        for document, before, after in (
+            (CUT_LIST, "- 时长：4.00", "- 时长：3秒"),
+            (CUT_LIST, "- 交付响度：-16 LUFS", "- 片尾淡出：很慢"),
+            (CUT_LIST, "- 交付响度：-16 LUFS", "- 接镜匹配：随意"),
+            (CUT_LIST, "- 字幕：都听见了。", "- 原声：小一点\n- 字幕：都听见了。"),
+            (CUT_LIST, "- 字幕 1：0.10-1.40 火箭军？", "- 字幕 1：火箭军？"),
+            (CUT_LIST, "角标 剩余 4 天", "弹幕 剩余 4 天"),
+            (CUT_LIST, "- 字幕：都听见了。", "- 画面：暖一点\n- 字幕：都听见了。"),
+            (STILL_CUT_LIST, "推近 2.5%/秒", "慢慢推近"),
+            (STILL_CUT_LIST, "- 配音：0.40 制作", "- 配音：制作"),
+        ):
+            with self.subTest(after=after), tempfile.TemporaryDirectory() as directory:
+                broken = document.replace(before, after, 1)
+                self.assertNotEqual(broken, document)
+                path = Path(directory) / "剪辑单.md"
+                path.write_text(broken, encoding="utf-8")
+                with self.assertRaises(edit.EditError):
+                    edit.parse_cut_list(path)
+                episode = self.episode(**{"剪辑单.md": broken})
+                self.assertEqual(len(episode["problems"]), 1)
+                self.assertNotIn("warnings", episode["cutlist"])
+        # A cut left out moves everything after it: the problem names the cut.
+        dropped = self.episode(**{"剪辑单.md": CUT_LIST.replace("- 时长：4.00", "- 时长：3秒")})
+        self.assertIn("CUT-EP001-002", dropped["problems"][0])
+
+    def test_a_cut_is_questioned_exactly_when_the_edit_tool_refuses_it(self) -> None:
+        edit = load_script("questioning_edit_tool", SUITE / "skills/short-drama-edit/scripts/edit_tool.py")
+        video, still = "MOTION-EP001-001 · a.mp4", "SHOT-EP001-001 · a.png"
+        cases: dict = {
+            "来源": (video, still, "MOTION-EP001-001 · a.png", "SHOT-EP001-001 · a.mp4", "a.mp4", ""),
+            "入点": ("0", ".5", "0秒", "**0**", ""),
+            "时长": ("2", "2 秒", "二", "nan"),
+            "字幕": ("无", "", "你好。", "0.2-1.0 你好。", "你好。（重点：你好）", "你好。（重点：再见）", "你好。（重点：。）"),
+            "字幕时间": ("", "无", "0.1-0.9", "早点"),
+            "字幕 1": ("0.2-1 你好", "0.2到1 你好", "无"),
+            "字幕 2": ("0.2-1 你好",),
+            "画面文字": (
+                "无", "", "0-1 字卡 办公室", "0-1 字卡左 办公室｜夜", "0-1 字卡右 办公室", "0-1 横幅 办公室", "0-1 字卡 a｜｜b",
+                "0-1 角标 10（倒计时：5）", "0-1 字卡 10（倒计时：5）", "0-1 系统面板 金币（传说）", "0-1 字卡 金币（传说）",
+            ),
+            "音效": (
+                "无", "0-1 a.wav", "a.wav", "0-1 a.wav（增益：-6；起点：1）", "0-1 a.wav（增益：大）", "0-1 a.wav（增益：9）",
+                "0-1 a.wav（起点：-1）", "0-1 a.wav（增益：1；增益：2）", "0-1 a.wav（起点：1dB）", "0-1 a.wav（淡出：1）", "0-1 a.wav（叠音）",
+            ),
+            "配音": ("无", "0.5 a.wav", "a.wav", "0.5 a.wav（叠音；增益：-2 dB）", "0.5 a.wav（叠音；大）", "0.5 a.wav（叠音；叠音）", "0.5 a.wav（增益：轻一点）"),
+            "环境声": (
+                "无", "", "a.mp3", "-0.5 a.mp3", "0-1 a.mp3", "0.5 无", "无（淡出：0）", "0.5 无（淡出：1.5）", "无（淡入：1）",
+                "a.mp3（淡入：0；淡出：2）", "a.mp3（起点：1；增益：-18 dB；淡入：1.5；淡出：2）", "a.mp3（增益：小；起点：1）",
+                "a.mp3（淡入：-1）", "a.mp3（淡入：1；淡入：2）", "a.mp3（叠音）",
+            ),
+            "原声": ("保留", "静音", "增益 -6；提前 0.5", "小一点"),
+            "画面": ("", "无", "不校", "亮度 0.1 色温 -5", "亮度 9", "饱和 -1", "暖一点"),
+            "运镜": ("", "固定", "推近 5%", "推近 1%/秒", "推近 90%", "推近 0%", "推近 20%/秒", "推近"),
+            "重放": ("无", "他想起这一刻", ""),
+        }
+        written = [{name: value} for name, values in cases.items() for value in values] + [
+            {"字幕": "你好。", "字幕时间": "0.1-0.9"}, {"字幕": "你好。", "字幕时间": "早点"}, {"字幕": "你好。", "字幕时间": ""},
+            {"字幕": "0.2-1.0 你好。", "字幕时间": "0.1-0.9"}, {"字幕": "你好。", "字幕 1": "0.2-1 你好"},
+            {"字幕 1": "0.2-1 你好", "字幕时间": "0.1-0.9"}, {"字幕 1": "0.2-1 你好", "字幕 2": "0.9-2 再见"},
+            {"字幕 1": "0.2-1 你好", "字幕 2": "1-2 再见"}, {"音效 1": "无", "音效 3": "无"},
+            {"画面文字 1": "0-1 字卡左 甲", "画面文字 2": "0.5-2 字卡右 乙"}, {"画面文字 1": "0-1 角标 甲", "画面文字 2": "0.5-2 字卡 乙"},
+        ]
+        refused = 0
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "剪辑单.md"
+            for source in (video, still):
+                for fields in written:
+                    lines = {"来源": source, "入点": "0", "出点": "2", "时长": "2", **fields}
+                    document = "## CUT-EP001-001 · 段\n" + "".join(f"- {k}：{v}\n" for k, v in lines.items())
+                    # A second, sound cut: a list with no readable cut at all is refused whole.
+                    document += "## CUT-EP001-002 · 段\n- 来源：MOTION-EP001-002 · b.mp4\n- 入点：0\n- 出点：1\n- 时长：1\n"
+                    path.write_text(document, encoding="utf-8")
+                    with self.subTest(source=source, fields=fields):
+                        try:
+                            edit.parse_cut_list(path)
+                            theirs = False
+                        except edit.EditError:
+                            theirs = True
+                            refused += 1
+                        ours = views.parse_cut_list(document)
+                        self.assertEqual(bool(ours["warnings"]), theirs, ours["warnings"])
+                        if not theirs:
+                            delivery, cuts, unused = edit.parse_cut_list(path)
+                            self.assertEqual(len(ours["cuts"]), len(cuts))
+        self.assertGreater(refused, 0)
+
+    def test_a_sound_line_that_cannot_be_read_is_not_shown_as_a_file(self) -> None:
+        (cut,) = views.parse_cut_list(
+            "## CUT-EP001-001 · 段\n- 来源：MOTION-EP001-001 · a.mp4\n- 入点：0\n- 出点：2\n- 时长：2\n"
+            "- 音效：0-1 a.wav（增益：大）\n- 配音：0.5 b.wav（增益：轻一点）\n- 环境声：c.mp3（增益：小；起点：1）\n"
+        )["cuts"]
+        self.assertEqual((cut["sfx"], cut["voices"], cut["bed"]), ([], [], None))
+
+    def test_a_field_written_twice_and_a_cut_left_out_are_both_told(self) -> None:
+        twice = CUT_LIST.replace("- 时长：4.00", "- 时长：4.00\n- 时长：5.00")
+        ours = views.parse_cut_list(twice)
+        self.assertEqual(len(ours["warnings"]), 1)
+        self.assertIn("CUT-EP001-002", ours["warnings"][0])
+        self.assertIn("时长", ours["warnings"][0])
+        self.assertEqual([cut["sec"] for cut in ours["cuts"]], [3, 4, 2])
+        self.assertEqual(ours["skipped"], [])
+
+        left_out = views.parse_cut_list(CUT_LIST.replace("- 时长：4.00", "- 时长：四秒"))
+        self.assertEqual(
+            [(cut["id"], cut["shot"], cut["media"]) for cut in left_out["skipped"]],
+            [("CUT-EP001-002", "SHOT-EP001-002", "制作成果/videos/laugh.mp4")],
+        )
+
+    def test_every_screen_text_style_the_edit_tool_draws_is_shown(self) -> None:
+        edit = load_script("parity_edit_tool", SUITE / "skills/short-drama-edit/scripts/edit_tool.py")
+        for style in edit.SCREEN_TEXT_STYLES:
+            with self.subTest(style):
+                (cut,) = views.parse_cut_list(
+                    "## CUT-EP001-001 · 段\n- 来源：MOTION-EP001-001 · 1.mp4\n"
+                    f"- 入点：0.00\n- 出点：1.00\n- 时长：1.00\n- 画面文字：0.00-1.00 {style} 办公室\n"
+                )["cuts"]
+                self.assertEqual([text["style"] for text in cut["texts"]], [style])
 
     def assert_cut_list_parity(self, ours, delivery, cuts, unused, edit) -> None:
         self.assertEqual(
-            (ours["target"], ours["lufs"], ours["burn"], tuple(ours["frame"]), ours["fps"]),
-            (delivery.target_seconds, delivery.loudness_lufs, delivery.burn_subtitles, delivery.frame_size, delivery.fps),
+            (ours["target"], ours["lufs"], ours["burn"], tuple(ours["frame"]), ours["fps"], ours["end_fade"]),
+            (delivery.target_seconds, delivery.loudness_lufs, delivery.burn_subtitles, delivery.frame_size, delivery.fps, delivery.end_fade),
         )
         self.assertEqual(ours["unused"], unused)
         placed = edit._timeline(cuts, [cut.declared for cut in cuts])
@@ -2672,13 +3256,17 @@ class CreatorViewsTests(unittest.TestCase):
                 )
                 self.assertEqual(mine["still"], cut.still)
                 self.assertEqual(
+                    (mine["sound"]["muted"], mine["sound"]["gain"], mine["sound"]["lead"], mine["sound"]["tail"]),
+                    tuple(cut.sound),
+                )
+                self.assertEqual(
                     None if mine["move"] is None
                     else (mine["move"]["kind"], mine["move"]["amount"], mine["move"].get("rate")),
                     None if cut.move is None else tuple(cut.move),
                 )
                 self.assertEqual(
                     None if mine["bed"] is None
-                    else (mine["bed"]["s"], mine["bed"]["path"], mine["bed"]["gain"], mine["bed"]["from"]),
+                    else tuple(mine["bed"][key] for key in ("s", "path", "gain", "from", "fade_in", "fade_out")),
                     None if cut.bed is None else tuple(cut.bed),
                 )
                 self.assertEqual(
@@ -3116,6 +3704,98 @@ class CreatorViewsTests(unittest.TestCase):
         )
 
 
+class UnknownAndUnreadTests(unittest.TestCase):
+    """What a storyboard or a file does not say, and how a reading fault is told to its creator."""
+
+    BARE = "# 分镜\n\n## SHOT-EP001-001\n\n- 来源：EP001-SC001\n\n## SHOT-EP001-002 · 回头\n\n- 来源：EP001-SC001\n"
+
+    def read(self, **documents: str) -> dict:
+        return views.read_episode("EP001", {name + ".md": text for name, text in documents.items()}, None)
+
+    def test_a_storyboard_without_lengths_or_sizes_has_no_length_and_no_share(self) -> None:
+        metrics = self.read(分镜=self.BARE)["metrics"]
+        self.assertEqual((metrics["shots"], metrics["untimed"], metrics["unsized"]), (2, 2, 2))
+        self.assertEqual((metrics["seconds"], metrics["avg"], metrics["close"]), (None, None, None))
+
+    def test_the_average_is_taken_over_the_shots_that_state_a_length(self) -> None:
+        metrics = self.read(分镜=self.BARE + "- 时长：4 秒\n")["metrics"]
+        self.assertEqual((metrics["seconds"], metrics["avg"], metrics["untimed"]), (4, 4, 1))
+
+    def test_faults_with_one_cause_are_one_notice_and_the_exact_wording_goes_to_the_assistant(self) -> None:
+        cause = "未并入复制队列（SHOT 标题必须写成 `## SHOT-EP001-NNN · 名称`），按逐镜显示"
+        read = views.reading_notices("EP001", [
+            f"视频提示词.md：GROUP-EP001-001 {cause}",
+            f"视频提示词.md：GROUP-EP001-002 {cause}",
+            "剪辑单.md：CUT-EP001-003 的入点不是数字",
+        ])
+        self.assertEqual([(notice["doc"], notice["open"]) for notice in read],
+                         [("视频提示词.md", "分镜.md"), ("剪辑单.md", "剪辑单.md")])
+        self.assertEqual(read[0]["ids"], ["GROUP-EP001-001", "GROUP-EP001-002"])
+        self.assertTrue(read[0]["text"].startswith("2 组"))
+        for raw in ("SHOT", "`", "##", "GROUP"):
+            self.assertNotIn(raw, read[0]["text"])
+        for exact in ("GROUP-EP001-001", "GROUP-EP001-002", "## SHOT-EP001-NNN"):
+            self.assertIn(exact, read[0]["ask"])
+        self.assertEqual(read[1]["at"], "CUT-EP001-003")
+
+    def test_a_scene_heading_that_cannot_be_read_opens_at_that_scene(self) -> None:
+        parsed = self.read(剧本="# 剧本\n\n## EP001-SC001\n\n他来了。\n")
+        self.assertIsNone(parsed["script"])
+        notice, = views.reading_notices("EP001", parsed["problems"])
+        self.assertEqual((notice["doc"], notice["at"]), ("剧本.md", "EP001-SC001"))
+        self.assertNotIn("##", notice["text"])
+
+    def test_a_film_says_how_long_it_is_or_nothing(self) -> None:
+        for clock, seconds in (((1000, 81667), 81.667), ((0, 0), None), ((600, 0), None), ((600, 0xFFFFFFFF), None)):
+            with self.subTest(clock=clock):
+                data = movie("vide", clock=clock)
+                self.assertEqual(dashboard_server._movie_facts(io.BytesIO(data), len(data))["seconds"], seconds)
+
+    def test_a_notice_about_unnamed_shots_names_them_and_opens_the_first(self) -> None:
+        cause = ["视频提示词.md：GROUP-EP001-001 未并入复制队列（分镜.md: SHOT 标题必须写成 ## SHOT-... · <名称>），按逐镜显示"]
+        parsed = self.read(分镜=self.BARE)
+        notice, = views.reading_notices("EP001", cause, views.unnamed_entries(parsed))
+        self.assertEqual((notice["open"], notice["at"]), ("分镜.md", "SHOT-EP001-001"))
+        self.assertIn("001", notice["text"])
+        self.assertIn("SHOT-EP001-001", notice["ask"])
+        self.assertNotIn("SHOT-EP001-002", notice["ask"])
+        # Too many to read out: how many, and all of them for the assistant.
+        many = [f"SHOT-EP001-{number:03d}" for number in range(1, 31)]
+        notice, = views.reading_notices("EP001", cause, {"分镜.md": many})
+        self.assertIn("30", notice["text"])
+        self.assertNotIn("001", notice["text"])
+        self.assertIn(many[-1], notice["ask"])
+
+    def test_the_series_says_what_of_each_document_can_be_used(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder) / "creator"
+            make_creator_project(project)
+            store = ProjectStore(Path(folder), dashboard_server.load_project_tool(SKILL))
+            identifier = store.discover()[0][0]["id"]
+            whole = store.series(identifier)
+            self.assertEqual((whole["episodes"][0]["unread"], whole["episodes"][0]["titlesOnly"]), ([], []))
+            self.assertGreater(whole["cast"][0]["shots"], 0)
+            episode = project / "剧集/EP001"
+            (episode / "剧本.md").write_text("# 剧本\n\n## EP001-SC001\n\n他来了。\n", encoding="utf-8")
+            (episode / "分镜.md").write_text(self.BARE, encoding="utf-8")
+            (episode / "视频提示词.md").write_text("# 提示词\n\n## MOTION-EP001-001 · 回头\n\n- 分镜：SHOT-EP001-001\n", encoding="utf-8")
+            bare = store.series(identifier)
+            self.assertEqual((bare["episodes"][0]["unread"], bare["episodes"][0]["titlesOnly"]), (["剧本.md"], ["视频提示词.md"]))
+            # No shot says who is in it, which is not "in none".
+            self.assertIsNone(bare["cast"][0]["shots"])
+
+    def test_the_film_says_its_length_in_the_series_and_an_episode_its_notices(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder) / "creator"
+            make_creator_project(project)
+            (project / "剧集/EP001/制作成果/成片/成片.mp4").write_bytes(movie("vide", "soun", clock=(24, 216)))
+            store = ProjectStore(Path(folder), dashboard_server.load_project_tool(SKILL))
+            identifier = store.discover()[0][0]["id"]
+            episode = store.episode(identifier, "EP001")
+            self.assertEqual(store.series(identifier)["episodes"][0]["picture"]["seconds"], 9)
+            self.assertEqual([notice["doc"] for notice in episode["notices"]], [])
+
+
 class StatusFormatTests(unittest.TestCase):
     def test_status_reports_only_a_well_formed_episode_shape(self) -> None:
         tool = dashboard_server.load_project_tool(SKILL)
@@ -3206,6 +3886,369 @@ class DashboardViewEndpointTests(unittest.TestCase):
         self.assertEqual(media["film"], "剧集/EP001/制作成果/成片/成片.mp4")
         self.assertEqual(episode["docs"]["review"], "审查/EP001-审查.md")
         self.assertEqual(episode["docs"]["分镜.md"], "剧集/EP001/分镜.md")
+
+    def drop(self, relative: str, data: bytes) -> Path:
+        path = self.project / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def media(self, episode: str = "EP001") -> dict:
+        return self.get(f"/api/episode?project={self.project_id()}&ep={episode}")[0]["media"]
+
+    def test_an_episode_is_shown_by_its_film_else_by_a_start_frame_that_exists(self) -> None:
+        def pictures() -> list:
+            return [row["picture"] for row in self.get(f"/api/series?project={self.project_id()}")[0]["episodes"]]
+
+        film = self.project / "剧集/EP001/制作成果/成片/成片.mp4"
+        film.write_bytes(movie("vide", "soun", size=(1080, 1920)))
+        first, second = pictures()
+        self.assertEqual((first["path"], first["shape"]), ("剧集/EP001/制作成果/成片/成片.mp4", [1080, 1920]))
+        # Kept beside it, for a film the browser cannot open.
+        self.assertEqual(first["still"]["path"], "剧集/EP001/制作成果/images/001.png")
+        self.assertIsNone(second)
+        # The same file as on the episode's own page, under the same address.
+        self.assertEqual(first["stamp"], self.media()["stamps"][first["path"]])
+        film.write_bytes(movie("vide", size=(1920, 1080)) + b"\x00")
+        replaced = pictures()[0]
+        self.assertNotEqual(replaced["stamp"], first["stamp"])
+        self.assertEqual(replaced["shape"], [1920, 1080])
+        film.unlink()
+        self.assertEqual(pictures()[0]["path"], "剧集/EP001/制作成果/images/001.png")
+        (self.project / "剧集/EP001/制作成果/images/001.png").unlink()
+        self.assertIsNone(pictures()[0])
+
+    def test_a_replaced_media_file_gets_another_address(self) -> None:
+        film = "剧集/EP001/制作成果/成片/成片.mp4"
+        image = "剧集/EP001/制作成果/images/001.png"
+        before = self.media()["stamps"]
+        self.assertEqual(self.media()["stamps"], before)
+        info = f"/api/media?project={self.project_id()}&path={quote(film)}"
+        address = self.get(info)[0]["contentUrl"]
+        self.assertEqual(self.request(address)[1], b"\x00" * 64)
+        for path, data in ((film, b"\x01" * 64), (image, PIXEL)):
+            # As render does it: a finished file of the same size put in the old one's place.
+            fresh = self.drop(f"{path}.new", data)
+            os.utime(fresh, ns=(7_000_000_000, 7_000_000_000))
+            os.replace(fresh, self.project / path)
+        after = self.media()["stamps"]
+        self.assertNotEqual(after[film], before[film])
+        self.assertNotEqual(after[image], before[image])
+        self.assertNotEqual(self.get(info)[0]["contentUrl"], address)
+        self.assertEqual(self.request(self.get(info)[0]["contentUrl"])[1], b"\x01" * 64)
+
+    def test_an_episode_past_the_file_tree_limit_still_finds_its_files(self) -> None:
+        self.drop("剧集/EP001/制作成果/成片/切点预览-10.jpg", PIXEL)
+        self.drop("剧集/EP001/制作成果/成片/切点预览-2.jpg", PIXEL)
+        self.drop("剧集/EP001/制作成果/videos/拉片/reel.mp4", b"0")
+        self.drop("剧集/EP001/制作成果/videos/.half.mp4", b"0")
+        # A crowded episode before it uses the file tree up.
+        for number in range(40):
+            self.drop(f"剧集/EP000/制作成果/videos/take-{number:02d}.mp4", b"0")
+        self.server.store.max_nodes = 30
+        project = self.project_id()
+        tree, _ = self.get(f"/api/tree?project={project}")
+        self.assertTrue(tree["warnings"])
+        self.assertNotIn("001.png", json.dumps(tree, ensure_ascii=False))
+        media = self.media()
+        self.assertIn("剧集/EP001/制作成果/images/001.png", media["stamps"])
+        self.assertNotIn("剧集/EP001/制作成果/images/missing.png", media["stamps"])
+        folder = "剧集/EP001/制作成果"
+        self.assertEqual(media["seams"], [f"{folder}/成片/切点预览-2.jpg", f"{folder}/成片/切点预览-10.jpg"])
+        self.assertEqual(media["loose"], [f"{folder}/videos/SHOT-EP001-002.mp4", f"{folder}/videos/拉片/reel.mp4"])
+
+        os.utime(self.project / folder / "成片/成片.mp4", ns=(5_000_000_000, 5_000_000_000))
+        self.assertFalse(self.media()["seamsStale"])
+        os.utime(self.project / folder / "成片/切点预览-2.jpg", ns=(4_000_000_000, 4_000_000_000))
+        self.assertTrue(self.media()["seamsStale"])
+
+        # Nor does a change in it go unseen.
+        revision = f"/api/revision?project={project}"
+        first, _ = self.get(revision)
+        self.drop("剧集/EP001/制作成果/成片/成片.mp4", b"\x01" * 80)
+        second, _ = self.get(revision)
+        self.assertNotEqual(first["episodes"]["EP001"], second["episodes"]["EP001"])
+        self.assertNotEqual(first["projectRevision"], second["projectRevision"])
+        # What sits outside every episode is told apart, for the ones that name it.
+        self.assertEqual(first["sharedRevision"], second["sharedRevision"])
+        self.drop("设定集/江晨.png", PIXEL)
+        third, _ = self.get(revision)
+        self.assertNotEqual(second["sharedRevision"], third["sharedRevision"])
+        self.assertEqual(second["episodes"], third["episodes"])
+
+    def crowd(self, folder: str) -> None:
+        for number in range(30):
+            self.drop(f"{folder}/videos/00抽帧/{number:03d}.png", PIXEL)
+            self.drop(f"{folder}/videos/{number:03d}.png", PIXEL)
+        self.server.store.max_nodes = 20
+
+    def test_a_folder_full_of_frames_hides_no_change(self) -> None:
+        folder = "剧集/EP001/制作成果"
+        self.crowd(folder)
+        revision = f"/api/revision?project={self.project_id()}"
+        self.drop(f"{folder}/videos/第二批/cup.mp4", b"0")
+        for path in (
+            "剧集/EP001/剪辑单.md", f"{folder}/成片/成片.mp4", f"{folder}/videos/cup.mp4",
+            f"{folder}/videos/第二批/cup.mp4", f"{folder}/images/001.png",
+        ):
+            with self.subTest(path):
+                first = self.get(revision)[0]
+                self.assertEqual(self.get(revision)[0], first)
+                (self.project / path).write_bytes((self.project / path).read_bytes() + b"\n")
+                second = self.get(revision)[0]
+                self.assertNotEqual(first["episodes"]["EP001"], second["episodes"]["EP001"])
+                self.assertNotEqual(first["projectRevision"], second["projectRevision"])
+
+    def test_a_folder_full_of_frames_hides_no_footage(self) -> None:
+        folder = "剧集/EP001/制作成果"
+        before = self.media()["loose"]
+        self.crowd(folder)
+        media = self.media()
+        self.assertEqual(media["loose"], before)
+        self.assertFalse(media["moreTakes"])
+        # More videos than the limit: some are left out, and the page is told.
+        for number in range(25):
+            self.drop(f"{folder}/videos/take-{number:02d}.mp4", b"0")
+        media = self.media()
+        self.assertTrue(media["moreTakes"])
+        self.assertLess(len(media["loose"]), 26)
+
+    def test_a_percent_sign_is_part_of_a_file_name(self) -> None:
+        folder = "剧集/EP001/制作成果/videos"
+        names = ("take%20b.mp4", "100%25.mp4", "速度50%.mp4")
+        for index, name in enumerate(names):
+            self.drop(f"{folder}/{name}", bytes([index + 1]) * 40)
+        self.assertEqual(
+            {PurePosixPath(path).name for path in self.media()["loose"]}, {"SHOT-EP001-002.mp4", *names}
+        )
+        for index, name in enumerate(names):
+            with self.subTest(name):
+                self.assertEqual(self.request(
+                    f"/api/media/content?project={self.project_id()}&path={quote(f'{folder}/{name}')}"
+                )[1], bytes([index + 1]) * 40)
+                info = self.get(f"/api/media?project={self.project_id()}&path={quote(f'{folder}/{name}')}")[0]
+                self.assertEqual(self.request(info["contentUrl"])[1], bytes([index + 1]) * 40)
+                cut_list = self.project / "剧集/EP001/剪辑单.md"
+                cut_list.write_text(CUT_LIST.replace("videos/laugh.mp4", f"videos/{name}"), encoding="utf-8")
+                self.assertEqual(self.media()["clips"]["CUT-EP001-002"], f"{folder}/{name}")
+        note = self.drop("设定集/进度50%25.md", "旧\n".encode("utf-8"))
+        path = quote("设定集/进度50%25.md")
+        self.assertEqual(self.get(f"/api/file?project={self.project_id()}&path={path}")[0]["content"], "旧\n")
+        self.assertEqual(note.read_text(encoding="utf-8"), "旧\n")
+
+    def test_the_film_and_its_clips_say_whether_they_have_sound_and_their_shape(self) -> None:
+        folder = "剧集/EP001/制作成果"
+        text = CUT_LIST.replace("制作成果/videos/tick.mp4", "制作成果/videos/gone.mp4")
+        (self.project / "剧集/EP001/剪辑单.md").write_text(text, encoding="utf-8")
+        self.drop(f"{folder}/videos/laugh.mp4", movie("vide"))
+        self.drop(f"{folder}/成片/成片.mp4", movie("vide", "soun", size=(1080, 1920)))
+        media = self.media()
+        laugh, film = f"{folder}/videos/laugh.mp4", f"{folder}/成片/成片.mp4"
+        # cup.mp4 is not a video anyone can read: nothing is claimed about it.
+        self.assertEqual(media["sound"], {laugh: False, film: True})
+        self.assertEqual(media["shapes"], {laugh: [1920, 1080], film: [1080, 1920]})
+        # Another file in its place is read again.
+        self.drop(f"{folder}/videos/laugh.mp4", movie("vide", "soun", size=(1080, 1080)))
+        media = self.media()
+        self.assertEqual((media["sound"][laugh], media["shapes"][laugh]), (True, [1080, 1080]))
+
+    def test_footage_of_a_cut_that_cannot_be_read_is_not_called_unused(self) -> None:
+        cut_list = self.project / "剧集/EP001/剪辑单.md"
+        spare = "剧集/EP001/制作成果/videos/SHOT-EP001-002.mp4"
+        text = CUT_LIST.replace("制作成果/videos/laugh.mp4", "./制作成果/videos/SHOT-EP001-002.mp4")
+        self.assertEqual(self.media()["loose"], [spare])
+        cut_list.write_text(text, encoding="utf-8")
+        self.assertEqual(self.media()["loose"], [])
+        cut_list.write_text(text.replace("- 时长：4.00", "- 时长：四秒"), encoding="utf-8")
+        episode, _ = self.get(f"/api/episode?project={self.project_id()}&ep=EP001")
+        self.assertEqual(episode["media"]["loose"], [])
+        self.assertEqual([cut["shot"] for cut in episode["cutlist"]["skipped"]], ["SHOT-EP001-002"])
+
+    def test_a_file_still_being_written_is_not_listed(self) -> None:
+        project = self.project_id()
+        before = self.get(f"/api/revision?project={project}")[0]
+        self.drop("剧集/EP001/制作成果/成片/.成片-渲染中.mp4", b"0" * 9)
+        self.assertEqual(self.get(f"/api/revision?project={project}")[0], before)
+        self.assertNotIn("渲染中", self.get(f"/api/tree?project={project}")[1])
+
+    def test_any_footage_of_the_episode_can_be_compared_and_says_which_cuts_use_it(self) -> None:
+        folder = "剧集/EP001/制作成果"
+        self.drop(f"{folder}/images/turntable.webm", b"0")
+        self.drop(f"{folder}/videos/.half.mp4", b"0")
+        self.drop("素材/shared.mp4", b"0")
+        self.drop("素材/nobody.mp4", b"0")
+        # What render writes beside the film is not footage.
+        for name in ("上一版成片.mp4", "分段/CUT-EP001-001.mp4", "成片-含音效.mp4"):
+            self.drop(f"{folder}/成片/{name}", b"0")
+        text = CUT_LIST.replace("制作成果/videos/laugh.mp4", "素材/shared.mp4").replace("制作成果/videos/tick.mp4", "制作成果/videos/cup.mp4")
+        (self.project / "剧集/EP001/剪辑单.md").write_text(text.replace("- 时长：4.00", "- 时长：四秒"), encoding="utf-8")
+        media = self.media()
+        self.assertEqual(media["takes"], [
+            {"path": f"{folder}/videos/cup.mp4", "cuts": ["CUT-EP001-001", "CUT-EP001-003"]},
+            {"path": "素材/shared.mp4", "cuts": ["CUT-EP001-002"]},
+            {"path": f"{folder}/images/turntable.webm", "cuts": []},
+            # Named after a shot; that ties it to nothing.
+            {"path": f"{folder}/videos/SHOT-EP001-002.mp4", "cuts": []},
+        ])
+        self.assertTrue(all(take["path"] in media["stamps"] for take in media["takes"]))
+        self.assertEqual(self.media("EP002")["takes"], [])
+        # A folder full of pictures does not push the footage out of the list.
+        for number in range(12):
+            self.drop(f"{folder}/images/a{number:02d}.png", PIXEL)
+        self.server.store.max_nodes = 10
+        self.assertEqual(self.media()["takes"], media["takes"])
+
+    def previous(self, data: bytes = b"\x02" * 48, **record) -> None:
+        """上一版成片 as the edit tool leaves it; its record only when something is said about it."""
+
+        folder = "剧集/EP001/制作成果/成片"
+        self.drop(f"{folder}/上一版成片.mp4", data)
+        if record:
+            write_render_record(self.project, film_size=len(data), **record)
+            os.replace(self.project / folder / "渲染记录.json", self.project / folder / "上一版渲染记录.json")
+
+    def test_the_film_before_is_offered_beside_the_one_now(self) -> None:
+        folder = "剧集/EP001/制作成果/成片"
+        cut = {"id": "CUT-EP001-001", "start": 0.0, "duration": 3.0}
+        gone = {"id": "CUT-EP001-009", "start": 3.0, "duration": 1.0}
+        self.assertIsNone(self.media()["previous"])
+        self.previous(cuts=[cut, gone])
+        write_render_record(self.project, cuts=[{**cut, "duration": 4.0}])
+        media = self.media()
+        previous = media["previous"]
+        self.assertEqual((media["film"], previous["path"]), (f"{folder}/成片.mp4", f"{folder}/上一版成片.mp4"))
+        self.assertIn(previous["path"], media["stamps"])
+        self.assertEqual([(row["id"], row["change"]) for row in previous["cuts"]["rows"]], [("CUT-EP001-001", "longer"), ("CUT-EP001-009", "removed")])
+        self.assertEqual((previous["unlisted"], previous["partial"], previous["nowPartial"], previous["subtitles"]), ([], False, False, True))
+        # It is neither footage nor the film now.
+        self.assertNotIn(previous["path"], media["loose"])
+        self.assertEqual(self.film(), CURRENT_FILM)
+
+        write_render_record(self.project, partial=True, cuts=[cut])
+        self.assertTrue(self.media()["previous"]["nowPartial"])
+        (self.project / folder / "成片.mp4").unlink()
+        self.assertIsNone(self.media()["previous"])
+
+    def test_two_films_without_cut_lists_can_still_be_watched(self) -> None:
+        folder = self.project / "剧集/EP001/制作成果/成片"
+        cuts = [{"id": "CUT-EP001-001", "start": 0.0, "duration": 3.0}]
+        self.previous()
+        self.assertEqual((self.media()["previous"]["cuts"], self.media()["previous"]["unlisted"]), (None, ["now", "before"]))
+        write_render_record(self.project, cuts=cuts)
+        self.assertEqual(self.media()["previous"]["unlisted"], ["before"])
+        # An older tool's record, one of another file, and one that is broken.
+        for record in ({"partial": False}, {"cuts": cuts, "version": 2}, {"cuts": [{**cuts[0], "start": "0"}]}, {"cuts": 3}):
+            with self.subTest(record):
+                self.previous(**record)
+                write_render_record(self.project, cuts=cuts)
+                self.assertEqual(self.media()["previous"]["unlisted"], ["before"])
+        self.previous(cuts=cuts)
+        write_render_record(self.project, cuts=cuts)
+        self.assertEqual(self.media()["previous"]["unlisted"], [])
+        self.drop("剧集/EP001/制作成果/成片/上一版成片.mp4", b"\x03" * 99)
+        self.assertEqual(self.media()["previous"]["unlisted"], ["before"])
+        for text in ("{", "[]", "null", "[" * 9000, "\ufffd"):
+            (folder / "上一版渲染记录.json").write_text(text, encoding="utf-8")
+            self.assertEqual(self.media()["previous"]["unlisted"], ["before"])
+        (folder / "上一版渲染记录.json").write_bytes(b"\xff\xfe")
+        self.assertEqual(self.media()["previous"]["unlisted"], ["before"])
+
+    def test_a_linked_previous_film_is_not_followed(self) -> None:
+        outside = self.workspace / "outside.mp4"
+        outside.write_bytes(b"0" * 48)
+        link = self.project / "剧集/EP001/制作成果/成片/上一版成片.mp4"
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            self.skipTest("file links unavailable")
+        self.assertIsNone(self.media()["previous"])
+
+    def film(self) -> dict:
+        return self.get(f"/api/series?project={self.project_id()}")[0]["episodes"][0]["film"]
+
+    def test_the_film_is_known_only_through_the_render_record(self) -> None:
+        episode = self.project / "剧集/EP001"
+        clip = episode / "制作成果/videos/cup.mp4"
+        record = episode / "制作成果/成片/渲染记录.json"
+        self.assertEqual(self.film()["match"], "unknown")
+        write_render_record(self.project)
+        self.assertEqual(self.film(), CURRENT_FILM)
+        write_render_record(self.project, partial=True, subtitles_burned=False)
+        self.assertEqual(self.film(), {"match": "current", "partial": True, "subtitles": False})
+        for unreadable in ("{", "[]", "{}", '{"version": 1}'):
+            with self.subTest(unreadable):
+                record.write_text(unreadable, encoding="utf-8")
+                self.assertEqual(self.film()["match"], "unknown")
+        for changes in ({"film_size": 1}, {"version": 2}, {"partial": "false"}, {"sources": [{"path": 3}]}):
+            with self.subTest(changes):
+                write_render_record(self.project, **changes)
+                self.assertEqual(self.film()["match"], "unknown")
+
+        write_render_record(self.project)
+        cut_list = episode / "剪辑单.md"
+        original = cut_list.read_bytes()
+        cut_list.write_bytes(original + b"\n")
+        self.assertEqual(self.film()["match"], "cut")
+        cut_list.write_bytes(original)
+        self.assertEqual(self.film()["match"], "current")
+
+        # Same bytes under a new time are the same footage; another take of the same length is not.
+        os.utime(clip, ns=(1_000_000_000, 1_000_000_000))
+        self.assertEqual(self.film()["match"], "current")
+        clip.write_bytes(b"\x01" * 64)
+        os.utime(clip, ns=(2_000_000_000, 2_000_000_000))
+        self.assertEqual(self.film()["match"], "source")
+        clip.write_bytes(b"\x00" * 65)
+        self.assertEqual(self.film()["match"], "source")
+        clip.unlink()
+        self.assertEqual(self.film()["match"], "source")
+
+    def test_a_render_source_is_hashed_once_and_only_when_its_time_moved(self) -> None:
+        clip = self.project / "剧集/EP001/制作成果/videos/cup.mp4"
+        write_render_record(self.project)
+        hashes = self.server.store._source_hashes
+        self.film()
+        self.assertEqual(hashes, {})
+        os.utime(clip, ns=(1_000_000_000, 1_000_000_000))
+        self.assertEqual(self.film()["match"], "current")
+        (key, (size, mtime, _digest)), = hashes.items()
+        # Answered from memory while size and time stand still.
+        hashes[key] = (size, mtime, "0" * 64)
+        self.assertEqual(self.film()["match"], "source")
+        os.utime(clip, ns=(3_000_000_000, 3_000_000_000))
+        self.assertEqual(self.film()["match"], "current")
+
+    def test_render_sources_outside_the_project_are_never_read(self) -> None:
+        outside = self.workspace / "outside"
+        outside.mkdir()
+        (outside / "take.mp4").write_bytes(b"\x00" * 64)
+        stamp = {"size": 64, "mtime_ns": 0, "sha256": hashlib.sha256(b"\x00" * 64).hexdigest()}
+        paths = ["../outside/take.mp4", (outside / "take.mp4").as_posix(), "..%2Foutside%2Ftake.mp4"]
+        if redirect_directory(self.project / "linked", outside):
+            paths.append("linked/take.mp4")
+        for path in paths:
+            with self.subTest(path):
+                write_render_record(self.project, sources=[{"path": path, **stamp}])
+                # A literal % is a file name, and that file is simply not there.
+                self.assertEqual(self.film()["match"], "source" if "%" in path else "unknown")
+                self.assertEqual(self.server.store._source_hashes, {})
+
+    def test_series_says_what_the_review_covered_and_the_tree_when_files_changed(self) -> None:
+        project = self.project_id()
+        series, _ = self.get(f"/api/series?project={project}")
+        self.assertEqual(series["episodes"][0]["reviewScope"], "剧本、分镜、剪辑单")
+        self.assertEqual(series["episodes"][1]["reviewScope"], "")
+        os.utime(self.project / "剧集/EP002/剧本.md", ns=(5_000_000_000, 5_000_000_000))
+        tree, _ = self.get(f"/api/tree?project={project}")
+
+        def files(nodes):
+            for node in nodes:
+                if node["type"] == "directory":
+                    yield from files(node["children"])
+                else:
+                    yield node
+
+        self.assertEqual({n["path"]: n["mtime"] for n in files(tree["tree"])}["剧集/EP002/剧本.md"], 5000)
 
     def test_episode_endpoint_refuses_what_it_cannot_serve(self) -> None:
         project = self.project_id()
@@ -3318,7 +4361,7 @@ class FrontendLogicTests(unittest.TestCase):
             {"id": "EP002", "has": {**empty, "script": True}, "review": {"must": 0}, "must": []},
             {"id": "EP003", "has": dict(empty), "review": {"must": 0}, "must": []},
             {"id": "EP004", "has": {**empty, "script": True, "review": True}, "review": {"must": 2}, "must": [{"id": "REV-001", "title": "开场慢"}, {"id": "REV-002", "title": "旁白多"}]},
-            {"id": "EP005", "has": dict.fromkeys(empty, True), "review": {"must": 0}, "must": []},
+            {"id": "EP005", "has": dict.fromkeys(empty, True), "film": CURRENT_FILM, "review": {"must": 0}, "must": []},
         ]
         result = self.run_app(
             f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
@@ -3329,6 +4372,197 @@ class FrontendLogicTests(unittest.TestCase):
         self.assertIn("REV-001、REV-002", result["todos"][0][2])
         self.assertIn("视觉设定.md", result["todos"][1][2])
         self.assertEqual(result["done"], "done")
+
+    def test_a_film_is_ready_only_when_it_is_the_whole_current_one_and_was_reviewed(self) -> None:
+        def row(film, scope="") -> dict:
+            has = dict.fromkeys(("script", "settings", "board", "imgp", "vidp", "cut", "film", "review"), True)
+            return {
+                "id": "EP001", "has": has, "film": film, "review": {"must": 0}, "must": [],
+                "reviewTone": "ok", "reviewScope": scope,
+            }
+
+        cases = [
+            (row(CURRENT_FILM), "done"),
+            (row({**CURRENT_FILM, "match": "cut"}), "render"),
+            (row({**CURRENT_FILM, "match": "source"}), "render"),
+            (row({**CURRENT_FILM, "partial": True}), "render"),
+            (row({**CURRENT_FILM, "subtitles": False}), "render"),
+            (row({**CURRENT_FILM, "match": "unknown"}), "review"),
+            (row(CURRENT_FILM, "剧本、分镜、视频提示词"), "review"),
+            (row(CURRENT_FILM, "剧本、分镜（不含成片）"), "review"),
+            *((row(CURRENT_FILM, scope), "done") for scope in (
+                "成片", "全集", "整集", "全部", "EP001 全片", "第1集整片", "剧本、剪辑、成片", "剪辑与声音", "《未央》EP001 成片",
+                "《剧本.md》《成片.mp4》", "成片（未核对字幕）", "成片：画面与声音，未核对字幕", "剧本与成片，不含配乐",
+            )),
+            # 剪辑单 is paper, and a film named only to say it was left out was left out.
+            *((row(CURRENT_FILM, scope), "review") for scope in (
+                "剧本、剪辑单", "剪辑单", "剧本、剪辑单（未看成片）", "视频提示词与剪辑单（纸面）", "全集剧本", "整集的分镜", "剧本、分镜，成片未看",
+                "成片还没审", "成片（未看）", "全部（除成片）", "不含：成片", "全集，没有看成片", "《成片人生》剧本",
+            )),
+        ]
+        rows = [case for case, _ in cases]
+        result = self.run_app(
+            f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
+            "process.stdout.write(JSON.stringify(rows.map((r) => [logic.nextFor(r).kind, logic.stageState(r, 'film'), logic.nextFor(r).ask])));"
+        )
+        self.assertEqual([item[0] for item in result], [kind for _, kind in cases])
+        self.assertEqual([item[1] for item in result[:6]], ["on", "warn", "warn", "warn", "warn", "on"])
+        # Only a render leaves the record that settles an unknown film.
+        self.assertEqual(result[5][2], "请按 EP001 的剪辑单.md 重新渲染整集成片。")
+        self.assertEqual(result[6][2], "请审查 EP001 的成片。")
+
+    def test_the_length_is_the_films_only_when_the_film_is_the_episode(self) -> None:
+        def row(film=None, seconds=None, cut=9, board=62) -> dict:
+            path = "剧集/EP001/制作成果/成片/成片.mp4"
+            return {
+                "id": "EP001", "has": {"film": film is not None}, "film": film, "cutSeconds": cut, "seconds": board,
+                "picture": {"path": path, "stamp": "1", "seconds": seconds} if film else None,
+            }
+
+        rows = [
+            row(CURRENT_FILM, 8.9), row({**CURRENT_FILM, "match": "cut"}, 6), row({**CURRENT_FILM, "match": "unknown"}, 6, cut=None),
+            # A trial of some cuts says nothing of the episode; nor does an old film that does not state a length.
+            row({**CURRENT_FILM, "partial": True}, 6), row({**CURRENT_FILM, "match": "cut"}), row(CURRENT_FILM),
+            row(), row(cut=None), row(cut=None, board=None),
+        ]
+        result = self.run_app(
+            f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
+            "const say = (row) => { const length = logic.episodeLength(row); return length && [length.from, length.sec]; };\n"
+            "const said = rows.map(say);\n"
+            "logic.S.unplayable.add(`${logic.S.apiBase}/api/media/content?${new URLSearchParams({ project: logic.S.project, path: rows[0].picture.path })}`);\n"
+            "process.stdout.write(JSON.stringify([...said, say(rows[0])]));"
+        )
+        self.assertEqual(result, [
+            ["成片", 8.9], ["成片", 6], ["成片", 6], ["剪辑单", 9], ["剪辑单", 9], ["成片", 9],
+            ["剪辑单", 9], ["分镜", 62], None, ["剪辑单", 9],
+        ])
+
+    def test_a_document_that_cannot_be_read_or_has_only_titles_is_not_a_finished_stage(self) -> None:
+        has = dict.fromkeys(("script", "settings", "board", "imgp", "vidp", "cut", "film"), True)
+        base = {"id": "EP001", "has": has, "film": CURRENT_FILM, "review": {"must": 0}, "must": []}
+        rows = [
+            base, {**base, "unread": ["剧本.md", "图片提示词.md", "剪辑单.md"]}, {**base, "titlesOnly": ["视频提示词.md"], "unread": ["视频提示词.md"]},
+            {**base, "has": {**has, "vidp": False}},
+            {**base, "unread": ["剪辑单.md"], "film": {**CURRENT_FILM, "match": "cut"}},
+        ]
+        result = self.run_app(
+            f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
+            "process.stdout.write(JSON.stringify(rows.map((row) => ['script', 'settings', 'prompts', 'film'].map((key) => logic.pageState(row, key)))));"
+        )
+        self.assertEqual(result, [
+            ["on", "on", "on", "on"], ["fault", "on", "fault", "fault"], ["on", "on", "", "on"], ["on", "on", "", "on"],
+            ["on", "on", "on", "warn"],
+        ])
+
+    def test_documents_skipped_before_the_cut_are_never_the_next_step(self) -> None:
+        documents = ("script", "settings", "board", "imgp", "vidp")
+
+        def row(*present: str, **more) -> dict:
+            has = {key: key in present for key in (*documents, "cut", "film", "review")}
+            return {"id": "EP001", "has": has, "review": {"must": 0}, "must": [], **more}
+
+        current = {"film": CURRENT_FILM}
+        passed = {"reviewTone": "ok", "reviewScope": "成片"}
+        cases = [
+            (row("script", "board", "vidp"), "write"),
+            (row("script", "board", "vidp", "cut"), "render"),
+            (row("script", "cut", "film", film={**CURRENT_FILM, "match": "cut"}), "render"),
+            (row("script", "board", "vidp", "cut", "film", **current), "review"),
+            (row("script", "board", "vidp", "cut", "film", "review", **current, **passed), "done"),
+            # What the review says must change still comes first.
+            (row("cut", "film", "review", **{**current, "must": [{"id": "REV-001", "title": "开场慢"}]}), "fix"),
+            # A film without a cut list has nothing to be behind.
+            (row("film", film={**CURRENT_FILM, "match": "unknown"}), "review"),
+            (row("film", "review", film={**CURRENT_FILM, "match": "unknown"}, **passed), "done"),
+        ]
+        rows = [case for case, _ in cases]
+        result = self.run_app(
+            f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
+            "process.stdout.write(JSON.stringify(rows.map((r) =>"
+            " [logic.nextFor(r).kind, ['settings', 'imgp', 'prompts'].map((key) => logic.stageState(r, key))])));"
+        )
+        self.assertEqual([item[0] for item in result], [kind for _, kind in cases])
+        # They still show as not written; 图片提示词 are not owed once 视频提示词 are there.
+        self.assertEqual(result[3][1], ["", "", "on"])
+        self.assertEqual(result[2][1], ["", "", ""])
+
+    def test_when_every_episode_is_done_the_next_one_planned_comes_before_the_export(self) -> None:
+        done = {
+            "title": "一", "has": dict.fromkeys(("script", "settings", "board", "imgp", "vidp", "cut", "film", "review"), True),
+            "film": CURRENT_FILM, "review": {"must": 0, "should": 0, "could": 0}, "must": [], "reviewTone": "ok",
+            "seconds": 60, "cutSeconds": 60, "shots": 1,
+        }
+        rows = [{**done, "id": "EP001"}, {**done, "id": "EP002"}]
+        result = self.run_app(
+            f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
+            "const asks = (episodes, count) => {\n"
+            "  logic.S.series = { title: '剧', format: { episode_count: count }, lifecycle: {}, episodes, cast: [] };\n"
+            "  return [...logic.viewOverview().matchAll(/btn sm primary\" type=\"button\" data-copy=\"([^\"]*)/g)].map((m) => m[1]);\n"
+            "};\n"
+            "process.stdout.write(JSON.stringify([asks([], 2), asks(rows, 3), asks(rows, 2), asks(rows.slice(0, 1), 1),"
+            " asks([rows[0], { ...rows[1], id: 'EP003' }], 4)]));"
+        )
+        self.assertEqual(result, [
+            ["请为这部剧建立 EP001，先写剧本.md。"],
+            ["请为这部剧建立 EP003，先写剧本.md。"],
+            ["请导出全剧的完整制作资料。"],
+            ["请导出 EP001 的完整制作资料。"],
+            # One was left out in between.
+            ["请为这部剧建立 EP002，先写剧本.md。"],
+        ])
+
+    def test_the_header_counts_a_film_that_is_behind_as_a_film(self) -> None:
+        documents = ("script", "settings", "board", "imgp", "vidp", "cut", "review")
+
+        def row(number: int, film=None) -> dict:
+            return {
+                "id": f"EP{number:03d}", "title": "一", "has": {**dict.fromkeys(documents, True), "film": film is not None},
+                "film": film, "review": {"must": 0, "should": 0, "could": 0}, "must": [], "reviewTone": "ok",
+                "seconds": 60, "cutSeconds": 60, "shots": 1,
+            }
+
+        stale, trial = {**CURRENT_FILM, "match": "cut"}, {**CURRENT_FILM, "partial": True}
+        cases = [
+            [row(1)], [row(1, CURRENT_FILM)], [row(1, stale)], [row(1, trial)],
+            [row(1, stale), row(2, trial)], [row(1, CURRENT_FILM), row(2, stale), row(3)],
+        ]
+        result = self.run_app(
+            f"const cases = {json.dumps(cases, ensure_ascii=False)};\n"
+            "process.stdout.write(JSON.stringify(cases.map((rows) => logic.filmFacts(rows, rows.length))));"
+        )
+        self.assertEqual(result, [
+            "还没有成片", "已出成片", "成片待重新渲染", "成片待重新渲染",
+            "2 集成片待重新渲染", "1 集已出成片，1 集待重新渲染",
+        ])
+
+    def test_a_review_that_did_not_see_the_film_is_not_a_finished_stage(self) -> None:
+        def row(scope: str, film: bool = True) -> dict:
+            has = dict.fromkeys(("script", "settings", "board", "imgp", "vidp", "cut", "review"), True)
+            return {
+                "id": "EP001", "has": {**has, "film": film}, "film": CURRENT_FILM, "review": {"must": 0}, "must": [],
+                "reviewTone": "ok", "reviewScope": scope,
+            }
+
+        rows = [row("剧本、分镜"), row("剧本、成片"), row("剧本、分镜", film=False), {**row("剧本、分镜"), "reviewTone": "bad"}]
+        result = self.run_app(
+            f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
+            "process.stdout.write(JSON.stringify(rows.map((row) => logic.stageState(row, 'review'))));"
+        )
+        self.assertEqual(result, ["", "on", "on", "warn"])
+
+    def test_a_line_that_starts_before_its_picture_belongs_to_the_next_shot(self) -> None:
+        still = {"texts": [], "sound": {"lead": 0}}
+        cuts = [
+            {**still, "shot": "SHOT-1", "at": 0, "sec": 4, "subs": [
+                {"s": 0.5, "e": 1.5, "text": "你先说。"}, {"s": 2.9, "e": 4, "text": "尾句拖过切点。"},
+                {"s": 3.45, "e": 4, "text": "轮不到你。"}]},
+            {**still, "shot": "SHOT-2", "at": 4, "sec": 3, "sound": {"lead": 0.5}, "subs": [{"s": 1, "e": 2, "text": "坐下。"}]},
+        ]
+        result = self.run_app(
+            f"const map = logic.lineShots({json.dumps(cuts, ensure_ascii=False)});\n"
+            "process.stdout.write(JSON.stringify([...map.values()]));"
+        )
+        self.assertEqual(result, ["SHOT-1", "SHOT-1", "SHOT-2", "SHOT-2"])
 
     def test_routes_address_every_view(self) -> None:
         result = self.run_app(
@@ -3486,7 +4720,8 @@ class FrontendLogicTests(unittest.TestCase):
             [
                 ["write", "写图片提示词"],
                 ["cut", "出片后写剪辑单"],
-                ["write", "写视频提示词"],
+                # A film is there: the prompts skipped on the way are not asked for any more.
+                ["review", "审查这一集"],
                 ["review", "审查这一集"],
             ],
         )
@@ -3572,6 +4807,7 @@ const mkRow = (id, tone, label) => ({
   id,
   title: id,
   has: fullHas,
+  film: { match: 'current', partial: false, subtitles: true },
   review: { must: 0, should: 0, could: 0 },
   reviewTone: tone,
   reviewLabel: label,
@@ -3698,7 +4934,8 @@ process.stdout.write(JSON.stringify({
         self.assertEqual([item[0] for item in result["nextKinds"]], ["fix", "fix", "review", "done"])
         for kind, text in result["nextKinds"][:3]:
             self.assertNotEqual(text, "可以导出", (kind, text))
-        self.assertEqual(result["nextKinds"][3][1], "可以导出")
+        # A state is not a step.
+        self.assertNotEqual(result["nextKinds"][3][1], "可以导出")
         self.assertEqual(result["reviewStages"], ["warn", "warn", "warn", "on"])
         self.assertEqual(result["reviewPipOn"], [False, False, False, True])
         self.assertTrue(result["ep001OverviewReviewWarn"])
@@ -3908,15 +5145,12 @@ console.log(JSON.stringify({ html, meta, epHome }));
             """
 const fullHas = { script: true, settings: true, board: true, imgp: true, vidp: true, cut: true, film: true, review: true };
 const emptyLifecycle = { artifact_state: {} };
-const doneRow = { id: 'EP001', title: '完成', has: fullHas, seconds: 0, cutSeconds: 62, review: { must: 0, should: 0, could: 0 }, reviewTone: 'ok', reviewLabel: '可以继续', must: [] };
+const doneRow = { id: 'EP001', title: '完成', has: fullHas, film: { match: 'current', partial: false, subtitles: true }, seconds: 0, cutSeconds: 62, review: { must: 0, should: 0, could: 0 }, reviewTone: 'ok', reviewLabel: '可以继续', must: [] };
 const fixRow = { id: 'EP002', title: '待改', has: fullHas, seconds: 0, cutSeconds: 45, review: { must: 1, should: 0, could: 0 }, reviewTone: 'bad', reviewLabel: '需要修改', must: [{ id: 'REV-001', title: '改一处' }] };
 const warnRow = { id: 'EP003', title: '待核', has: fullHas, seconds: 0, cutSeconds: 30, review: { must: 0, should: 0, could: 0 }, reviewTone: 'warn', reviewLabel: '待补材料复核', must: [] };
 const wipRow = { id: 'EP004', title: '写稿', has: { script: true, settings: false, board: false, imgp: false, vidp: false, cut: false, film: false, review: false }, seconds: 0, cutSeconds: null, review: { must: 0, should: 0, could: 0 }, must: [] };
 
-const statusDone = logic.creatorStatus(emptyLifecycle, null, [doneRow]);
-const statusFix = logic.creatorStatus(emptyLifecycle, null, [doneRow, fixRow]);
-const statusWarn = logic.creatorStatus(emptyLifecycle, null, [doneRow, warnRow]);
-const statusWip = logic.creatorStatus(emptyLifecycle, null, [doneRow, wipRow]);
+const standings = [doneRow, fixRow, warnRow, wipRow].map((row) => logic.standing(row));
 
 logic.S.series = {
   title: '测试剧',
@@ -3931,7 +5165,7 @@ const unreadablePrompts = logic.viewPrompts(
   { id: 'EP001', has: { vidp: true, imgp: false, board: false } },
   {
     docs: { '视频提示词.md': '剧集/EP001/视频提示词.md' },
-    problems: ['视频提示词.md 没有按结构读出来'],
+    notices: [{ doc: '视频提示词.md', text: '没有找到视频提示词的条目', shown: '先按原文显示', ask: '请改格式', open: '视频提示词.md', at: '', ids: [] }],
     media: { clips: {}, frames: {} },
     videoPrompts: null,
     videoGroups: [],
@@ -4024,11 +5258,8 @@ const okResp = (data) => ({ ok: true, status: 200, json: async () => data });
   const refApplied = await refReq;
 
   process.stdout.write(JSON.stringify({
-    statusDone,
-    statusFix,
-    statusWarn,
-    statusWip,
-    overviewHasReadyBadge: overviewDone.includes('全剧 · 可以导出'),
+    standings,
+    overviewOffersExport: overviewDone.includes('data-copy="请导出 EP001 的完整制作资料。"'),
     overviewHasCutDuration: overviewDone.includes('1:02'),
     promptsWrapCount: (unreadablePrompts.match(/class="wrap"/g) || []).length,
     promptsNoticeCount: (unreadablePrompts.match(/class="notice"/g) || []).length,
@@ -4046,11 +5277,11 @@ const okResp = (data) => ({ ok: true, status: 200, json: async () => data });
 })();
 """
         )
-        self.assertEqual(result["statusDone"], ["可以导出", "success"])
-        self.assertEqual(result["statusFix"], ["需要修改", "danger"])
-        self.assertEqual(result["statusWarn"], ["待你确认", "warning"])
-        self.assertEqual(result["statusWip"], ["创作中", "neutral"])
-        self.assertTrue(result["overviewHasReadyBadge"])
+        self.assertEqual(
+            [(item["text"], item["tone"]) for item in result["standings"]],
+            [("可以导出", "ok"), ("1 条必须改", "bad"), ("待补材料复核", "warn"), ("写到剧本", "")],
+        )
+        self.assertTrue(result["overviewOffersExport"])
         self.assertTrue(result["overviewHasCutDuration"])
         self.assertEqual(result["promptsWrapCount"], 1)
         self.assertEqual(result["promptsNoticeCount"], 1)

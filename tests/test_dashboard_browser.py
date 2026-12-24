@@ -1,11 +1,14 @@
 """Real-browser regressions for creator-facing Dashboard behaviour."""
 
+import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import unittest
+import wave
 from pathlib import Path
 from urllib.parse import quote
 
@@ -23,7 +26,57 @@ from tests.test_dashboard_server import (
     create_server,
     make_creator_project,
     make_project,
+    movie,
+    write_render_record,
 )
+
+# Speaker, listener, speaker again: the listener's line starts early, over the
+# first cut, and is written there as the format spec asks.
+SPLIT_CUT_LIST = """# EP001 剪辑单
+
+- 画幅与帧率：1080×1920 · 24fps
+- 接镜匹配：无
+- 片尾淡出：0.8 秒
+
+## CUT-EP001-001 · 开口
+
+- 来源：MOTION-EP001-001 · 制作成果/videos/cup.mp4
+- 入点：0.50
+- 出点：3.50
+- 时长：3.00
+- 原声：增益 -6；延后 1.5 秒
+- 字幕 1：0.20-1.40 钥匙在你那里。
+- 字幕 2：2.60-3.00 不在。
+
+## CUT-EP001-002 · 听的人
+
+- 来源：MOTION-EP001-002 · 制作成果/videos/laugh.mp4
+- 入点：1.00
+- 出点：3.00
+- 时长：2.00
+- 原声：提前 0.5 秒
+- 画面：亮度 0.05 饱和 1.1
+
+## CUT-EP001-003 · 追问
+
+- 来源：MOTION-EP001-001 · 制作成果/videos/cup.mp4
+- 入点：4.50
+- 出点：8.50
+- 时长：4.00
+- 原声：静音
+- 重放：他反复想起这一刻
+- 字幕：0.50-2.00 那在谁那里？
+"""
+
+
+def tone(seconds: int) -> bytes:
+    """Something a <video> element can really play and seek, without ffmpeg."""
+
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as track:
+        track.setparams((1, 1, 8000, 0, "NONE", ""))
+        track.writeframes(b"\x80" * 8000 * seconds)
+    return buffer.getvalue()
 
 NO_OVERFLOW = """() => {
   const width = document.documentElement.clientWidth;
@@ -117,24 +170,18 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
 
     def test_overview_lists_every_episode_and_leads_with_what_must_change(self) -> None:
         page = self.open()
-        rows = page.locator(".matrix tbody tr")
+        cards = page.locator(".ep-card")
         self.assertEqual(
-            rows.evaluate_all("nodes => nodes.map((node) => node.dataset.episode)"),
+            cards.evaluate_all("nodes => nodes.map((node) => node.dataset.episode)"),
             [f"EP{number:03d}" for number in range(1, 9)],
         )
-        first = rows.first
-        self.assertEqual(
-            first.locator(".pip[data-on='1']").evaluate_all("nodes => nodes.map((node) => node.dataset.stage)"),
-            ["script", "settings", "board", "imgp", "vidp", "cut", "film", "review"],
-        )
+        expect(cards.first).to_contain_text("1 条必须改")
         todos = page.locator("#nextSteps .todo")
         self.assertEqual(
             todos.evaluate_all("nodes => nodes.map((node) => node.dataset.ep)"), ["EP001", "EP002", "EP003"]
         )
         expect(todos.first).to_contain_text("必须改")
-        # Series status badge derives from actual episode progress instead of staying stuck on 创作中.
-        expect(page.locator(".hero-t .eyebrow")).to_have_text("全剧 · 需要修改")
-        rows.nth(1).click()
+        cards.nth(1).click()
         page.wait_for_function("() => location.hash === '#/EP002'")
 
     def test_creator_first_overview_avoids_redundant_status_fetch_and_shows_cut_only_duration(self) -> None:
@@ -154,8 +201,7 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         page.goto(self.url)
         expect(page.locator("#view")).to_have_attribute("data-state", "ready")
         self.assertEqual(status_requests, [])
-        ep004_row = page.locator('.matrix tbody tr[data-episode="EP004"]')
-        expect(ep004_row).to_contain_text("0:07")
+        expect(page.locator('.ep-card[data-episode="EP004"]')).to_contain_text("0:07")
 
     def test_copy_to_assistant_puts_a_request_on_the_clipboard_instead_of_producing(self) -> None:
         page = self.open()
@@ -199,6 +245,26 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         expect(cards.nth(3)).to_contain_text("留意")
         # The one bound start frame is shown; the others are shot-size diagrams.
         expect(page.locator(".shot .thumb img")).to_have_count(1)
+        # Every colour on the strip has its word under it, and a verdict sits by its own label.
+        colours = "(nodes) => [...new Set(nodes.map((node) => getComputedStyle(node).backgroundColor))].sort()"
+        self.assertEqual(
+            page.locator(".strip-key i:not(.close)").evaluate_all(colours), bars.evaluate_all(colours))
+        gap = cards.nth(2).evaluate(
+            "(node) => node.querySelector('.status').getBoundingClientRect().left - node.querySelector('.k span').getBoundingClientRect().right")
+        self.assertLess(gap, 16)
+
+    def test_shots_without_a_length_are_not_drawn_as_very_short_ones(self) -> None:
+        board = self.project / "剧集/EP001/分镜.md"
+        original = board.read_text(encoding="utf-8")
+        self.addCleanup(board.write_text, original, encoding="utf-8")
+        head, *shots = re.split(r"(?m)^(?=## SHOT-)", original)
+        board.write_text(head + "".join(
+            re.sub(r"(?m)^- 时长：.*\n", "", shot) if index % 2 else shot for index, shot in enumerate(shots)), encoding="utf-8")
+        page = self.open(route="#/EP001/board")
+        expect(page.locator(".shot")).to_have_count(22)
+        bars = page.locator(".strip-bars .sb")
+        expect(bars).to_have_count(11)
+        self.assertGreater(min(bars.evaluate_all("nodes => nodes.map((node) => node.getBoundingClientRect().width)")), 40)
 
     def test_the_shot_drawer_follows_the_strip_and_the_keyboard(self) -> None:
         page = self.open(route="#/EP001/board")
@@ -300,6 +366,17 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         expect(page.locator("#r-CUT-EP001-003")).to_contain_text("静帧 · 固定")
         expect(page.locator("#r-CUT-EP001-002")).to_contain_text("L02.mp3")
 
+    def test_a_self_check_is_not_shown_like_an_independent_review(self) -> None:
+        review = self.project / "审查/EP001-审查.md"
+        original = review.read_text(encoding="utf-8")
+        self.addCleanup(review.write_text, original, encoding="utf-8")
+        said = []
+        for kind in ("独立 reviewer", "自检"):
+            review.write_text(original.replace("独立 reviewer", kind), encoding="utf-8")
+            said.append(self.open(route="#/EP001/review").locator(".verdict .vm").inner_text())
+        self.assertIn("剧本", said[0])
+        self.assertNotEqual(*said)
+
     def test_review_findings_link_to_where_they_are(self) -> None:
         page = self.open(route="#/EP001/review")
         finding = page.locator("#f-REV-001")
@@ -371,9 +448,6 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         self.go(page, "#/EP001/review")
         current = page.locator('#stagebar [aria-current="page"]').bounding_box()
         self.assertLessEqual(current["x"] + current["width"], 390)
-        self.go(page, "#/")
-        expect(page.locator(".ep-cards")).to_be_visible()
-        expect(page.locator(".matrix-wrap")).to_be_hidden()
 
     def test_zenstory_cuts_and_mobile_board_metrics_and_theme_toggle(self) -> None:
         # 1440x900: scene blocking collapsed by default so first shot card enters the fold.
@@ -439,9 +513,12 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         expect(drawer.locator(".ins-media-note.missing")).to_contain_text("起始帧文件缺失")
         expect(drawer.locator(".refstate.missing")).to_contain_text("起始帧文件缺失")
         expect(drawer.locator(".refstate.missing")).to_contain_text("missing-frame.png")
-        # Contrast with an unbound text-to-video shot.
-        self.go(page, "#/EP001/board/SHOT-EP001-005")
+        # Contrast with an unbound text-to-video shot, and with one that has references and no picture yet.
+        self.go(page, "#/EP001/board/SHOT-EP001-006")
         expect(drawer.locator(".ins-media-note")).to_contain_text("文生视频")
+        self.go(page, "#/EP001/board/SHOT-EP001-005")
+        expect(drawer.locator(".refstate.bound, .refstate.pending")).to_have_count(1)
+        expect(drawer.locator(".ins-media-note")).not_to_contain_text("文生视频")
 
     def test_hot_reload_zero_change_silent_in_place_and_drawer_focus_preservation(self) -> None:
         board_path = self.project / "剧集/EP001/分镜.md"
@@ -566,13 +643,12 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         self.assertIn("我的修改", path.read_text(encoding="utf-8"))
 
     def test_round3_zenstory_logo_direct_interactions_and_defect_fixes(self) -> None:
-        # 1. ZenStory SVG logo, favicon Data URI, zero legacy stamp, and matrix pip direct jump.
+        # 1. ZenStory SVG logo, favicon Data URI, zero legacy stamp.
         page = self.open(1440, 900, route="#/")
         expect(page.locator("#topbar .zs-brand svg.zs-logo-mark")).to_have_count(1)
         expect(page.locator(".zs-mark")).to_have_count(0)
         self.assertIn("data:image/svg+xml", page.locator('link[rel="icon"]').get_attribute("href") or "")
-        page.locator('.matrix tbody tr[data-episode="EP001"] a.pip[data-stage="board"]').click()
-        page.wait_for_function("() => location.hash === '#/EP001/board'")
+        self.go(page, "#/EP001/board")
         expect(page.locator("#stagebar .tab-sep")).to_have_count(0)
         expect(page.locator(".strip-card .legend")).to_have_count(0)
 
@@ -624,6 +700,1083 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         gap = theme_box["x"] - (search_box["x"] + search_box["width"])
         self.assertGreaterEqual(gap, 4)
         self.assertLessEqual(gap, 16)
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is unavailable")
+class ProjectHomeBrowserTests(Browser, unittest.TestCase):
+    """The project home over projects of one, a few and many episodes."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.workspace = Path(cls.temporary.name)
+        # Cut and rendered without 视觉设定 and 图片提示词; nothing reviewed yet.
+        solo = cls.make("只有一集", 1, "16:9")
+        cls.episode(solo, 1, film=tone(9), cut_list=SPLIT_CUT_LIST, documents=("剧本.md", "分镜.md", "视频提示词.md"))
+        write_render_record(solo, clips=())
+        broken = cls.make("打不开", 1, "9:16")
+        cls.episode(broken, 1, film=b"not a film" * 200, cut_list=SPLIT_CUT_LIST, documents=("剧本.md",))
+        write_render_record(broken, clips=())
+        begun = cls.make("刚开头", 1, "9:16")
+        cls.episode(begun, 1, documents=("剧本.md",))
+        few = cls.make("八集", 8, "9:16")
+        for number in range(1, 9):
+            cls.episode(few, number, film=tone(2) if number != 7 else None, documents=("剧本.md",) if number < 8 else ())
+        many = cls.make("六十集", 60, "9:16")
+        for number in range(1, 61):
+            cls.episode(many, number, film=tone(1) if number < 20 else None, documents=("剧本.md",) if number < 40 else ())
+        screenplay = many / "剧集/EP005/剧本.md"
+        text = screenplay.read_text(encoding="utf-8")
+        name = re.search(r"^# (.+)$", text, re.MULTILINE).group(1)
+        cls.long_name = "渡口的灯一夜没有熄" * 5
+        screenplay.write_text(text.replace(name, f"EP005 · {cls.long_name}", 1), encoding="utf-8")
+        cls.start(cls.workspace)
+
+    @classmethod
+    def make(cls, title: str, count: int, ratio: str) -> Path:
+        project = cls.workspace / title
+        make_project(project, title)
+        manifest = json.loads((project / "short-drama.json").read_text(encoding="utf-8"))
+        manifest["format"] = {"episode_count": count, "target_seconds_per_episode": 60, "aspect_ratio": ratio}
+        (project / "short-drama.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        shutil.rmtree(project / "剧集", ignore_errors=True)
+        return project
+
+    @staticmethod
+    def episode(project: Path, number: int, *, documents=(), film=None, cut_list=None) -> None:
+        name = f"EP{number:03d}"
+        folder = project / "剧集" / name
+        folder.mkdir(parents=True)
+        for document in documents:
+            text = (EXAMPLE / document).read_text(encoding="utf-8").replace("EP001", name)
+            (folder / document).write_text(text, encoding="utf-8")
+        if cut_list:
+            (folder / "剪辑单.md").write_text(cut_list, encoding="utf-8")
+        if film:
+            (folder / "制作成果/成片").mkdir(parents=True)
+            (folder / "制作成果/成片/成片.mp4").write_bytes(film)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.stop()
+        cls.temporary.cleanup()
+
+    def home(self, title: str, width: int = 1440, height: int = 900):
+        page = self.open(width, height)
+        self.choose(page, title)
+        return page
+
+    @staticmethod
+    def choose(page, title: str) -> None:
+        value = page.locator("#projectSelect option", has_text=title).get_attribute("value")
+        page.select_option("#projectSelect", value, force=True)
+        page.wait_for_function(
+            "(title) => document.title.includes(title) && document.querySelector('#view').dataset.state === 'ready'", arg=title
+        )
+
+    @staticmethod
+    def poll(page) -> None:
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+
+    def test_one_finished_episode_leads_with_its_film_and_asks_for_the_review(self) -> None:
+        page = self.home("只有一集")
+        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", "请审查 EP001。")
+        expect(page.locator("#view .btn.primary")).to_have_count(1)
+        expect(page.locator(".matrix, .ep-cards, .cast, .profile, #view .empty")).to_have_count(0)
+        # What was skipped is still said, and still leads to where it can be asked for.
+        expect(page.locator('.stage[data-stage="settings"]')).to_have_class(re.compile(r"\boff\b"))
+        boxes = page.evaluate(
+            "() => ['#nextSteps', '.solo', '.solo .still', '.home-foot'].map((s) => {"
+            " const b = document.querySelector(s).getBoundingClientRect(); return [b.left, b.right, b.width / b.height]; })"
+        )
+        lefts, rights = [box[0] for box in boxes], [boxes[i][1] for i in (0, 1, 3)]
+        self.assertLess(max(lefts) - min(lefts), 1)
+        self.assertLess(max(rights) - min(rights), 1)
+        self.assertAlmostEqual(boxes[2][2], 16 / 9, delta=0.02)
+        page.locator('.stage[data-stage="settings"]').click()
+        page.wait_for_function("() => location.hash === '#/EP001/settings'")
+
+    def test_one_click_on_the_picture_plays_the_film(self) -> None:
+        page = self.home("只有一集")
+        page.get_by_role("link", name="播放 EP001 成片").click()
+        page.wait_for_function("() => location.hash === '#/EP001/film' && document.querySelector('#film')?.currentTime > 0")
+        # Going there any other way leaves it to the viewer.
+        self.go(page, "#/")
+        self.go(page, "#/EP001/film")
+        self.assertTrue(page.evaluate("() => document.querySelector('#film').paused"))
+
+    def test_a_film_that_will_not_open_is_not_offered_to_play_or_to_review(self) -> None:
+        page = self.home("打不开")
+        lead = page.locator("#view .btn.primary")
+        expect(lead).to_have_attribute("data-copy", re.compile("重新渲染"))
+        expect(page.locator('.stage[data-stage="film"]')).to_have_class(re.compile(r"\bwarn\b"))
+        expect(page.locator(".solo video, .play-mark")).to_have_count(0)
+        # A new file at the same place is tried again.
+        film = self.workspace / "打不开/剧集/EP001/制作成果/成片/成片.mp4"
+        self.addCleanup(film.write_bytes, film.read_bytes())
+        film.write_bytes(tone(3))
+        self.poll(page)
+        expect(page.locator(".solo video")).to_have_count(1)
+        expect(page.locator(".play-mark")).to_have_count(1)
+
+    def test_a_film_that_will_not_open_is_found_on_the_episode_page_too(self) -> None:
+        page = self.home("打不开")
+        page.evaluate("() => { location.hash = '#/EP001'; }")
+        page.reload()
+        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", re.compile("重新渲染"))
+        expect(page.locator(".ep-play, #epFilm")).to_have_count(0)
+        expect(page.locator('#stagebar [data-stage="film"] .dot')).to_have_class(re.compile(r"\bwarn\b"))
+        expect(page.locator('.pl-row[href="#/EP001/film"] .mark')).to_have_class(re.compile(r"\bwarn\b"))
+
+    def test_a_film_that_will_not_open_is_found_in_a_table_without_pictures(self) -> None:
+        film = self.workspace / "六十集/剧集/EP012/制作成果/成片/成片.mp4"
+        self.addCleanup(film.write_bytes, film.read_bytes())
+        film.write_bytes(b"not a film" * 200)
+        page = self.home("六十集")
+        expect(page.locator('tr[data-episode="EP012"] [data-stage="film"]')).to_have_class(re.compile(r"\bwarn\b"))
+        expect(page.locator(".matrix a.pip.warn")).to_have_count(1)
+        expect(page.locator("#view video")).to_have_count(0)
+
+    def test_a_film_is_not_called_broken_because_the_server_did_not_answer(self) -> None:
+        page = self.open()
+        page.route("**/api/media/content?**", lambda route: route.abort())
+        with page.expect_event("requestfailed", lambda request: request.headers.get("range") == "bytes=0-0"):
+            self.choose(page, "只有一集")
+        page.wait_for_timeout(100)
+        expect(page.locator(".play-mark")).to_have_count(1)
+        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", "请审查 EP001。")
+
+    def test_the_focus_ring_of_a_card_picture_is_drawn_inside_the_card(self) -> None:
+        page = self.home("八集")
+        page.locator('.ep-card[data-episode="EP002"] .ttl').focus()
+        page.keyboard.press("Shift+Tab")
+        still = page.locator('.ep-card[data-episode="EP002"] a.still')
+        expect(still).to_be_focused()
+        box = still.bounding_box()
+        edge = {"x": box["x"], "y": box["y"] + box["height"] / 2, "width": 4, "height": 4}
+        focused = page.screenshot(clip=edge)
+        still.evaluate("(node) => node.blur()")
+        self.assertNotEqual(focused, page.screenshot(clip=edge))
+
+    def test_a_few_episodes_are_cards_with_pictures_that_load_when_near(self) -> None:
+        page = self.home("八集")
+        expect(page.locator(".ep-card")).to_have_count(8)
+        expect(page.locator(".ep-card video")).to_have_count(7)
+        expect(page.locator("#view .btn.primary")).to_have_count(1)
+        shapes = page.locator(".ep-card .still").evaluate_all(
+            "nodes => nodes.map((n) => { const b = n.getBoundingClientRect(); return b.width / b.height; })"
+        )
+        for shape in shapes:
+            self.assertAlmostEqual(shape, 9 / 16, delta=0.02)
+        page.locator('.ep-card[data-episode="EP002"] .ttl').focus()
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => location.hash === '#/EP002'")
+        phone = self.home("八集", 390, 844)
+        last = phone.locator('.ep-card[data-episode="EP008"] video')
+        self.assertIsNone(last.get_attribute("src"))
+        last.scroll_into_view_if_needed()
+        expect(last).to_have_attribute("src", re.compile("content"))
+
+    def test_sixty_episodes_are_scanned_as_rows_without_loading_a_picture(self) -> None:
+        page = self.home("六十集")
+        expect(page.locator(".matrix tbody tr")).to_have_count(60)
+        expect(page.locator("#view video, #view img")).to_have_count(0)
+        rows = page.locator(".matrix tbody tr").evaluate_all("nodes => nodes.map((n) => n.getBoundingClientRect().height)")
+        # All but the one with the long name.
+        self.assertLess(sorted(rows)[-2], 44)
+        # Far down the list the stage names are still there to read the marks by.
+        page.locator('tr[data-episode="EP050"]').scroll_into_view_if_needed()
+        self.assertGreaterEqual(page.locator(".matrix th").first.bounding_box()["y"], 40)
+        page.locator('tr[data-episode="EP003"] a.pip[data-stage="script"]').click()
+        page.wait_for_function("() => location.hash === '#/EP003/script'")
+
+    def test_a_row_stays_a_row_at_every_width_even_with_a_long_name(self) -> None:
+        page = self.home("六十集")
+        expect(page.locator('tr[data-episode="EP005"] .ttl')).to_have_text(self.long_name)
+        for width in (1440, 1000, 999, 800, 761, 390):
+            with self.subTest(width=width):
+                page.set_viewport_size({"width": width, "height": 800})
+                heights = page.locator(".matrix tbody tr").evaluate_all(
+                    "nodes => nodes.map((n) => n.getBoundingClientRect().height)"
+                )
+                self.assertLess(max(heights), 60)
+                # Room for a name of ten characters.
+                self.assertGreater(page.locator('tr[data-episode="EP005"] .ttl').bounding_box()["width"], 110)
+                self.assertNoHorizontalOverflow(page)
+
+    def test_every_line_under_the_title_starts_with_words(self) -> None:
+        page = self.home("六十集", 320, 700)
+        facts = page.locator(".hero .facts span").evaluate_all(
+            "nodes => nodes.map((n) => { const box = n.getBoundingClientRect();"
+            " return [box.top, box.left + parseFloat(getComputedStyle(n, '::before').width)]; })"
+        )
+        starts = {}
+        for top, left in facts:
+            starts.setdefault(round(top), left)
+        self.assertGreater(len(starts), 1)
+        # Every line begins with words at the edge of the title: its dot is in the part that is cut off.
+        title = page.locator(".hero h1").bounding_box()["x"]
+        for left in starts.values():
+            self.assertAlmostEqual(left, title, delta=1)
+
+    def test_home_is_rebuilt_only_when_something_it_shows_changed(self) -> None:
+        page = self.home("只有一集")
+        folder = self.workspace / "只有一集/剧集/EP001"
+        page.wait_for_timeout(300)
+        page.evaluate("() => { document.querySelector('.solo').dataset.kept = '1'; }")
+        before = page.locator(".solo video").get_attribute("data-src")
+        (folder / "制作成果/成片/叠层.tmp.json").write_text("{}", encoding="utf-8")
+        self.addCleanup((folder / "制作成果/成片/叠层.tmp.json").unlink)
+        self.poll(page)
+        expect(page.locator("#syncHint")).to_have_class(re.compile("show"))
+        expect(page.locator(".solo[data-kept]")).to_have_count(1)
+        (folder / "制作成果/成片/成片.mp4").write_bytes(tone(8))
+        self.addCleanup((folder / "制作成果/成片/成片.mp4").write_bytes, tone(9))
+        page.wait_for_timeout(200)
+        self.poll(page)
+        expect(page.locator(".solo video")).not_to_have_attribute("data-src", before)
+
+    def test_every_project_shape_fits_both_screens(self) -> None:
+        for width, height in ((1440, 900), (1000, 700), (800, 700), (390, 844)):
+            page = self.home("只有一集", width, height)
+            for title in ("只有一集", "刚开头", "八集", "六十集"):
+                with self.subTest(width=width, project=title):
+                    self.choose(page, title)
+                    self.assertNoHorizontalOverflow(page)
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is unavailable")
+class WatchingTheFilmBrowserTests(Browser, unittest.TestCase):
+    """What a director sees while watching: where the player is, what the film is, what each cut does."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory()
+        workspace = Path(cls.temporary.name)
+        cls.project = workspace / "creator"
+        make_creator_project(cls.project)
+        make_project(workspace / "other", "另一部")
+        cls.episode = cls.project / "剧集/EP001"
+        (cls.episode / "剪辑单.md").write_text(SPLIT_CUT_LIST, encoding="utf-8")
+        cls.outputs = cls.episode / "制作成果"
+        (cls.outputs / "videos/cup.mp4").write_bytes(tone(10))
+        (cls.outputs / "成片/成片.mp4").write_bytes(tone(9))
+        # Footage without any document yet.
+        (cls.project / "剧集/EP003/制作成果/videos").mkdir(parents=True)
+        (cls.project / "剧集/EP003/制作成果/videos/take1.mp4").write_bytes(tone(1))
+        cls.start(workspace)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.stop()
+        cls.temporary.cleanup()
+
+    def desk(self, route: str):
+        page = self.open()
+        value = page.locator("#projectSelect option", has_text="让你管账号").get_attribute("value")
+        if page.locator("#projectSelect").input_value() != value:
+            page.select_option("#projectSelect", value)
+            expect(page.locator("#view")).to_have_attribute("data-state", "ready")
+        self.go(page, route)
+        return page
+
+    def drop(self, relative: str, data: bytes) -> None:
+        path = self.episode / relative
+        path.write_bytes(data)
+        self.addCleanup(path.unlink)
+
+    @staticmethod
+    def poll(page) -> None:
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+
+    def test_a_refresh_never_moves_the_player(self) -> None:
+        state = "(q) => { const v = document.querySelector(q); return [v.currentTime, v.paused, v.muted, v.playbackRate, Boolean(v.dataset.first)]; }"
+        for number, (route, query) in enumerate((
+            ("#/EP001/film?cut=CUT-EP001-003", "#film"), ("#/EP001/board/SHOT-EP001-001", "#inspector video"),
+        )):
+            with self.subTest(route):
+                page = self.desk(route)
+                page.evaluate(
+                    """async (q) => {
+                      const v = document.querySelector(q);
+                      if (v.readyState < 1) await new Promise((done) => v.addEventListener('loadedmetadata', done, { once: true }));
+                      v.dataset.first = '1'; v.muted = true; v.playbackRate = 0.5; v.currentTime = 2;
+                      await v.play();
+                    }""", query,
+                )
+                self.drop(f"制作成果/videos/new-{number}-a.mp4", tone(1))
+                self.poll(page)
+                page.wait_for_timeout(500)
+                at, paused, muted, rate, first = page.evaluate(state, query)
+                self.assertGreater(at, 2)
+                self.assertEqual((paused, muted, rate, first), (False, True, 0.5, True))
+                # Paused, the page catches up and the player stays where it was.
+                stopped = page.evaluate("(q) => { const v = document.querySelector(q); v.pause(); return v.currentTime; }", query)
+                self.poll(page)
+                page.wait_for_function(
+                    "(q) => { const v = document.querySelector(q); return v && !v.dataset.first && v.readyState >= 1; }", arg=query,
+                )
+                at, paused, muted, rate, _ = page.evaluate(state, query)
+                self.assertAlmostEqual(at, stopped, delta=0.1)
+                self.assertEqual((paused, muted, rate), (True, True, 0.5))
+
+    def test_a_new_render_is_the_film_that_plays(self) -> None:
+        film = self.outputs / "成片/成片.mp4"
+        self.addCleanup(film.write_bytes, film.read_bytes())
+        record = self.outputs / "成片/渲染记录.json"
+        self.addCleanup(lambda: record.unlink(missing_ok=True))
+        write_render_record(self.project)
+        page = self.desk("#/EP001/film")
+        length = "(seconds) => { const v = document.querySelector('#film'); return v && v.readyState >= 1 && Math.abs(v.duration - seconds) < 0.1; }"
+        page.wait_for_function(length, arg=9)
+        page.evaluate("() => { const v = document.querySelector('#film'); v.muted = true; v.currentTime = 4; }")
+
+        fresh = film.with_name("next.tmp")
+        fresh.write_bytes(tone(6))
+        os.replace(fresh, film)
+        write_render_record(self.project)
+        self.poll(page)
+        page.wait_for_function(length, arg=6)
+        expect(page.locator("#filmState .status.ok")).to_have_count(1)
+        # The same place in the new version, so a fix is checked where it was asked for.
+        self.assertAlmostEqual(page.evaluate("() => document.querySelector('#film').currentTime"), 4, delta=0.1)
+        self.assertTrue(page.evaluate("() => document.querySelector('#film').muted"))
+
+        # The file's own page follows as well.
+        self.go(page, f"#/file?path={quote('剧集/EP001/制作成果/成片/成片.mp4')}")
+        opened = length.replace("#film", ".media-view video")
+        page.wait_for_function(opened, arg=6)
+        film.write_bytes(tone(3))
+        self.poll(page)
+        page.wait_for_function(opened, arg=3)
+
+    def test_footage_borrowed_from_another_episode_is_replaced_on_the_page(self) -> None:
+        other = self.project / "剧集/EP002"
+        for name in ("分镜.md", "视频提示词.md"):
+            text = (self.episode / name).read_text(encoding="utf-8").replace("EP001", "EP002")
+            (other / name).write_text(text.replace("剧集/EP002/制作成果", "剧集/EP001/制作成果"), encoding="utf-8")
+            self.addCleanup((other / name).unlink)
+        (other / "剪辑单.md").write_text(
+            SPLIT_CUT_LIST.replace("EP001", "EP002").replace("制作成果/videos/cup.mp4", "剧集/EP001/制作成果/videos/cup.mp4"),
+            encoding="utf-8",
+        )
+        self.addCleanup((other / "剪辑单.md").unlink)
+        clip, picture = self.outputs / "videos/cup.mp4", self.outputs / "images/001.png"
+        for path in (clip, picture):
+            self.addCleanup(path.write_bytes, path.read_bytes())
+        page = self.desk("#/EP002/board/SHOT-EP002-001")
+        length = "(seconds) => { const v = document.querySelector('#inspector video'); return v && v.readyState >= 1 && Math.abs(v.duration - seconds) < 0.1; }"
+        page.wait_for_function(length, arg=10)
+        shown = page.locator("#inspector .refs img").get_attribute("src")
+        clip.write_bytes(tone(4))
+        picture.write_bytes(PIXEL + b"\0")
+        self.poll(page)
+        page.wait_for_function(length, arg=4)
+        self.assertNotEqual(page.locator("#inspector .refs img").get_attribute("src"), shown)
+
+        # A change over there that nothing here shows leaves the page as it is, 概况 included.
+        for route in ("#/EP002/film", "#/EP002"):
+            self.go(page, route)
+            page.evaluate("() => { document.querySelector('#view .wrap').dataset.first = '1'; }")
+            note = f"制作成果/note-{route.count('/')}.txt"
+            self.drop(note, b"1")
+            with page.expect_response(lambda response: "/api/episode?" in response.url):
+                self.poll(page)
+            expect(page.locator("#syncHint")).to_have_class(re.compile("show"))
+            page.wait_for_function("() => !S.refreshInFlight")
+            self.assertEqual(page.evaluate("() => document.querySelector('#view .wrap').dataset.first"), "1", route)
+
+    def shape(self, page, selector: str = ".film .frame") -> tuple:
+        box = page.locator(selector).bounding_box()
+        return box["x"], box["y"], box["width"], box["height"]
+
+    def test_a_landscape_film_leads_the_page_with_its_timeline_in_view(self) -> None:
+        film = self.outputs / "成片/成片.mp4"
+        self.addCleanup(film.write_bytes, film.read_bytes())
+        # The project says 9:16; the file knows better, and before the player has loaded anything.
+        film.write_bytes(movie("vide", "soun", size=(1920, 1080)))
+        for theme in ("light", "dark"):
+            page = self.open(1440, 900, color_scheme=theme)
+            self.go(page, "#/EP001/film")
+            x, y, width, height = self.shape(page)
+            self.assertAlmostEqual(width / height, 16 / 9, delta=0.02)
+            self.assertGreater(width, 700)
+            table = page.locator(".film .table-card").bounding_box()
+            self.assertGreater(width, table["width"])
+            self.assertGreaterEqual(table["x"], x + width)
+            timeline = page.locator(".tl").bounding_box()
+            self.assertGreaterEqual(timeline["y"], y + height)
+            self.assertLessEqual(timeline["y"] + timeline["height"], 900)
+            self.assertNoHorizontalOverflow(page)
+        # Following the cuts moves their list, not the picture.
+        cut_list = self.episode / "剪辑单.md"
+        self.addCleanup(cut_list.write_text, SPLIT_CUT_LIST, encoding="utf-8")
+        blocks = SPLIT_CUT_LIST[SPLIT_CUT_LIST.index("## CUT-EP001-003"):]
+        cut_list.write_text(
+            SPLIT_CUT_LIST + "".join("\n" + blocks.replace("CUT-EP001-003", f"CUT-EP001-{n:03d}") for n in range(4, 24)), encoding="utf-8"
+        )
+        self.go(page, "#/")
+        page.evaluate("() => refreshProject()")
+        self.go(page, "#/EP001/film?cut=CUT-EP001-023")
+        row, table = page.locator("#r-CUT-EP001-023").bounding_box(), page.locator(".film .table-card").bounding_box()
+        self.assertGreaterEqual(row["y"], table["y"])
+        self.assertLessEqual(row["y"] + row["height"], table["y"] + table["height"] + 1)
+        self.assertEqual(page.evaluate("() => scrollY"), 0)
+
+        page = self.open(390, 844)
+        self.go(page, "#/EP001/film")
+        x, _, width, height = self.shape(page)
+        self.assertAlmostEqual(width / height, 16 / 9, delta=0.02)
+        self.assertGreater(width, 340)
+        self.assertNoHorizontalOverflow(page)
+        # The picture stays while the cuts under it are read.
+        page.evaluate("() => scrollTo(0, 700)")
+        self.assertGreaterEqual(self.shape(page)[1], 80)
+        self.assertLess(self.shape(page)[1], 110)
+
+    def test_playing_a_landscape_film_never_moves_the_page_or_hides_the_cut_on_screen(self) -> None:
+        cut_list, film = self.episode / "剪辑单.md", self.outputs / "成片/成片.mp4"
+        self.addCleanup(cut_list.write_text, SPLIT_CUT_LIST, encoding="utf-8")
+        self.addCleanup(film.write_bytes, film.read_bytes())
+        wide = SPLIT_CUT_LIST.replace("1080×1920", "1920×1080")
+        last = wide[wide.index("## CUT-EP001-003"):]
+        jump = """async (seconds) => {
+          const v = document.querySelector('#film');
+          v.muted = true;
+          await v.play();
+          v.currentTime = seconds;
+        }"""
+        on = "(id) => document.querySelector('.cuts tr.on')?.id === id"
+
+        # Few cuts, so their list has nothing to scroll: what is being read below stays put.
+        cut_list.write_text(wide, encoding="utf-8")
+        page = self.open(1440, 640)
+        self.go(page, "#/EP001/film")
+        page.evaluate("() => scrollTo(0, 300)")
+        before = page.evaluate("() => scrollY")
+        self.assertGreater(before, 0)
+        page.evaluate(jump, 3.2)
+        page.wait_for_function(on, arg="r-CUT-EP001-002")
+        self.assertEqual(page.evaluate("() => scrollY"), before)
+
+        # On a phone the picture stays on top; going back puts the cut under it, not behind it.
+        cut_list.write_text(
+            wide + "".join("\n" + last.replace("CUT-EP001-003", f"CUT-EP001-{n:03d}") for n in range(4, 16)), encoding="utf-8"
+        )
+        film.write_bytes(tone(57))
+        page = self.open(390, 844)
+        self.go(page, "#/EP001/film")
+        page.evaluate(jump, 54)
+        page.wait_for_function(on, arg="r-CUT-EP001-015")
+        page.evaluate(jump, 3.2)
+        page.wait_for_function(on, arg="r-CUT-EP001-002")
+        _, y, _, height = self.shape(page)
+        self.assertGreaterEqual(page.locator("#r-CUT-EP001-002").bounding_box()["y"], y + height)
+
+    def test_faults_in_other_documents_take_one_line_above_the_film(self) -> None:
+        script, cut_list = self.episode / "剧本.md", self.episode / "剪辑单.md"
+        self.addCleanup(script.write_bytes, script.read_bytes())
+        self.addCleanup(cut_list.write_text, SPLIT_CUT_LIST, encoding="utf-8")
+        script.write_text("# 剧本\n\n## EP001-SC001\n\n走吧。\n", encoding="utf-8")
+        page = self.desk("#/EP001/film")
+        expect(page.locator("#otherNotices summary")).to_contain_text("剧本")
+        expect(page.locator(".notice:visible")).to_have_count(0)
+        page.locator("#otherNotices summary").click()
+        expect(page.locator("#otherNotices .notice:visible")).to_have_count(1)
+        # What is wrong with the cut list itself stays in the open.
+        cut_list.write_text(SPLIT_CUT_LIST.replace("- 时长：2.00", "- 时长：二秒"), encoding="utf-8")
+        page = self.desk("#/EP001/film")
+        expect(page.locator("#view .wrap > .notice:visible").first).to_contain_text("CUT-EP001-002")
+
+    def test_a_portrait_film_keeps_its_place_beside_the_timeline(self) -> None:
+        for size in (None, (1080, 1920)):
+            if size:
+                film = self.outputs / "成片/成片.mp4"
+                self.addCleanup(film.write_bytes, film.read_bytes())
+                film.write_bytes(movie("vide", size=size))
+            page = self.desk("#/EP001/film")
+            x, y, width, height = self.shape(page)
+            self.assertAlmostEqual(width / height, 9 / 16, delta=0.01)
+            self.assertEqual(round(width), 330)
+            timeline = page.locator(".tl").bounding_box()
+            self.assertGreaterEqual(timeline["x"], x + width)
+
+    def test_a_film_nobody_could_read_beforehand_takes_its_shape_from_the_player(self) -> None:
+        page = self.desk("#/EP001/film")
+        self.assertLess(self.shape(page)[2], self.shape(page)[3])
+        page.evaluate(
+            """() => {
+              const video = document.querySelector('#film');
+              Object.defineProperty(video, 'videoWidth', { value: 1280 });
+              Object.defineProperty(video, 'videoHeight', { value: 720 });
+              video.dispatchEvent(new Event('loadedmetadata'));
+            }"""
+        )
+        _, _, width, height = self.shape(page)
+        self.assertAlmostEqual(width / height, 16 / 9, delta=0.02)
+        # Known from then on: coming back starts with the right shape.
+        self.go(page, "#/EP001")
+        self.go(page, "#/EP001/film")
+        self.assertGreater(self.shape(page)[2], self.shape(page)[3])
+
+    def test_a_landscape_clip_is_shown_whole_in_the_drawer(self) -> None:
+        clip = self.outputs / "videos/cup.mp4"
+        self.addCleanup(clip.write_bytes, clip.read_bytes())
+        clip.write_bytes(movie("vide", size=(1920, 1080)))
+        for width in (1440, 390):
+            page = self.open(width, 844)
+            self.go(page, "#/EP001/board/SHOT-EP001-001")
+            _, _, wide, high = self.shape(page, "#inspector .ins-media .thumb")
+            self.assertAlmostEqual(wide / high, 16 / 9, delta=0.02)
+            self.assertGreater(wide, 340)
+            self.assertEqual(
+                page.locator("#inspector .ins-media video").evaluate("(node) => getComputedStyle(node).objectFit"), "contain"
+            )
+            self.assertNoHorizontalOverflow(page)
+
+    def test_a_track_with_nothing_in_it_is_left_out(self) -> None:
+        labels = "nodes => nodes.map((node) => node.textContent)"
+        page = self.desk("#/EP001/film")
+        self.assertEqual(page.locator(".tl-lab").evaluate_all(labels), ["画面", "原声", "字幕", "停顿"])
+        cut_list = self.episode / "剪辑单.md"
+        self.addCleanup(cut_list.write_text, SPLIT_CUT_LIST, encoding="utf-8")
+        cut_list.write_text(SPLIT_CUT_LIST.replace(
+            "- 原声：静音\n", "- 原声：静音\n- 音效：0.50-1.00 制作成果/audio/door.mp3\n- 画面文字：0-1 字卡 三年前\n"
+        ), encoding="utf-8")
+        page = self.desk("#/EP001/film")
+        self.assertEqual(page.locator(".tl-lab").evaluate_all(labels), ["画面", "原声", "字幕", "停顿", "画面文字", "音效"])
+
+    def test_own_sound_is_not_claimed_for_footage_that_has_none(self) -> None:
+        clip = self.outputs / "videos/cup.mp4"
+        self.addCleanup(clip.write_bytes, clip.read_bytes())
+        cut_list = self.episode / "剪辑单.md"
+        self.addCleanup(cut_list.write_text, SPLIT_CUT_LIST, encoding="utf-8")
+        # 001 and 003 use cup.mp4, 002 a file that is not there.
+        cut_list.write_text(SPLIT_CUT_LIST.replace("- 原声：静音\n", "").replace("- 原声：增益 -6；延后 1.5 秒\n", ""), encoding="utf-8")
+        bars = "nodes => nodes.map((node) => [node.className, node.dataset.tip])"
+        for data, first in ((movie("vide"), "silent"), (movie("vide", "soun"), "sound"), (clip.read_bytes(), "unchecked")):
+            with self.subTest(first):
+                clip.write_bytes(data)
+                page = self.desk("#/EP001/film")
+                (one, said), (two, _), (three, _) = page.locator("#ownSound .tl-own").evaluate_all(bars)
+                self.assertIn("missing", two)
+                self.assertEqual(["silent" in one, "silent" in three], [first == "silent"] * 2)
+                # Only a file that was read and has a sound track is said to be heard.
+                self.assertEqual(said == "原声跟着画面", first == "sound")
+                expect(page.locator(".tl-key .missing")).to_have_count(1)
+                expect(page.locator(".tl-key .silent")).to_have_count(1 if first == "silent" else 0)
+
+    def test_a_file_appearing_leaves_the_open_file_list_and_the_film_alone(self) -> None:
+        page = self.desk("#/EP001")
+        page.locator("#episodeFiles summary").click()
+        page.evaluate("() => { document.querySelector('#epFilm').dataset.kept = '1'; document.querySelector('.ephome').dataset.kept = '1'; }")
+        self.drop("制作成果/成片/叠层.tmp.json", b"{}")
+        self.poll(page)
+        expect(page.locator(".ephome[data-kept]")).to_have_count(0)
+        expect(page.locator("#episodeFiles")).to_have_attribute("open", "")
+        expect(page.locator("#epFilm[data-kept]")).to_have_count(1)
+
+    def test_a_film_is_watched_even_when_its_cut_list_cannot_be_read(self) -> None:
+        cut_list = self.episode / "剪辑单.md"
+        self.addCleanup(cut_list.write_text, cut_list.read_text(encoding="utf-8"), encoding="utf-8")
+        cut_list.write_text("# 剪辑\n\n还没想好。\n", encoding="utf-8")
+        page = self.desk("#/EP001/film")
+        page.wait_for_function("() => document.querySelector('#film')?.readyState > 0")
+        expect(page.locator("[data-raw] .doc")).to_contain_text("还没想好。")
+
+    def test_working_files_of_a_render_leave_the_page_alone(self) -> None:
+        page = self.desk("#/EP001/film")
+        page.evaluate("() => { document.querySelector('#film').dataset.first = '1'; }")
+        folder = self.outputs / "成片/分段"
+        folder.mkdir()
+        self.addCleanup(folder.rmdir)
+        self.drop("制作成果/成片/分段/CUT-EP001-001.mp4", tone(1))
+        with page.expect_response(lambda response: "/api/episode?" in response.url):
+            self.poll(page)
+        expect(page.locator("#syncHint")).to_have_class(re.compile("show"))
+        self.assertEqual(page.evaluate("() => document.querySelector('#film').dataset.first"), "1")
+
+    def test_a_large_project_does_not_call_a_picture_missing(self) -> None:
+        self.drop("制作成果/成片/切点预览-1.jpg", PIXEL)
+        page = self.desk("#/")
+        # What /api/tree answers for an episode past its node limit: none of its files.
+        page.route("**/api/tree?*", lambda route: route.fulfill(json={"tree": [], "warnings": ["结果已截断"]}))
+        page.evaluate("() => refreshProject()")
+        self.assertEqual(page.evaluate("() => S.files.length"), 0)
+        self.go(page, "#/EP001/board/SHOT-EP001-001")
+        expect(page.locator("#inspector .refs a.ref img")).to_have_count(1)
+        expect(page.locator("#inspector .missing-badge")).to_have_count(0)
+        page.locator("#inspector .refs a.ref").click()
+        expect(page.locator(".media-view img")).to_have_count(1)
+        self.go(page, "#/EP001/film")
+        expect(page.locator(".seams img")).to_have_count(1)
+        self.go(page, "#/EP001/film/clips")
+        expect(page.locator("#looseClips .cliptile")).to_have_count(1)
+
+    def test_a_cut_that_cannot_be_read_is_not_called_unused(self) -> None:
+        cut_list = self.episode / "剪辑单.md"
+        self.addCleanup(cut_list.write_text, SPLIT_CUT_LIST, encoding="utf-8")
+        (self.outputs / "videos/laugh.mp4").write_bytes(tone(6))
+        self.addCleanup((self.outputs / "videos/laugh.mp4").unlink)
+        cut_list.write_text(SPLIT_CUT_LIST.replace("- 时长：2.00", "- 时长：二秒"), encoding="utf-8")
+        page = self.desk("#/EP001/film/clips")
+        expect(page.locator('[data-shot-tile="SHOT-EP001-002"]')).to_contain_text("剪辑单这一段读不出")
+        expect(page.locator('[data-shot-tile="SHOT-EP001-004"]')).to_contain_text("剪辑单未采用")
+        self.assertEqual(
+            page.locator("#looseClips .m").evaluate_all("nodes => nodes.map((node) => node.title)"), ["SHOT-EP001-002.mp4"]
+        )
+
+    def test_a_bed_says_how_it_comes_in_and_goes(self) -> None:
+        cut_list = self.episode / "剪辑单.md"
+        self.addCleanup(cut_list.write_text, SPLIT_CUT_LIST, encoding="utf-8")
+        beds = (
+            ("- 原声：增益 -6；延后 1.5 秒\n", "- 环境声：-0.4 制作成果/audio/room.mp3（增益：-18；淡入：1.5；淡出：2）\n- 画面文字：0-1 字卡左 三年前\n"),
+            ("- 原声：提前 0.5 秒\n", "- 环境声：0.5 无（淡出：0）\n- 画面文字：0-1 字卡右 三年后\n"),
+        )
+        text = SPLIT_CUT_LIST
+        for before, after in beds:
+            self.assertIn(before, text)
+            text = text.replace(before, after)
+        cut_list.write_text(text, encoding="utf-8")
+        page = self.desk("#/EP001/film")
+        expect(page.locator(".notice:visible")).to_have_count(0)
+        first, second = page.locator("#r-CUT-EP001-001"), page.locator("#r-CUT-EP001-002")
+        for shown in ("room.mp3", "提前 0.4 秒", "-18 dB", "淡入 1.5 秒", "淡出 2 秒", "字卡左｜三年前"):
+            expect(first).to_contain_text(shown)
+        for shown in ("第 0.5 秒停", "直接断", "字卡右｜三年后"):
+            expect(second).to_contain_text(shown)
+        self.assertNoHorizontalOverflow(page)
+
+    def test_refusing_to_leave_keeps_the_draft(self) -> None:
+        page = self.desk(f"#/edit?path={quote('剧集/EP001/分镜.md')}")
+        page.locator("#editor").fill("还没保存的批注")
+        page.on("dialog", lambda dialog: dialog.dismiss())
+        chosen = page.locator("#projectSelect").input_value()
+        other = page.locator("#projectSelect option", has_text="另一部").get_attribute("value")
+        page.select_option("#projectSelect", other)
+        expect(page.locator("#projectSelect")).to_have_value(chosen)
+        page.wait_for_timeout(300)
+        self.assertEqual(page.locator("#editor").input_value(), "还没保存的批注")
+
+    def test_the_film_page_says_which_film_it_is_playing(self) -> None:
+        film = self.outputs / "成片/成片.mp4"
+        self.addCleanup(film.write_bytes, film.read_bytes())
+        record = self.outputs / "成片/渲染记录.json"
+        self.addCleanup(lambda: record.unlink(missing_ok=True))
+        write_render_record(self.project)
+        page = self.desk("#/EP001/film")
+        expect(page.locator("#filmState .status.ok")).to_have_count(1)
+        expect(page.locator("#filmLength")).to_be_hidden()
+
+        film.write_bytes(tone(6))
+        write_render_record(self.project, partial=True, subtitles_burned=False)
+        page = self.desk("#/EP001/film")
+        expect(page.locator("#filmState .status.warn")).to_have_count(2)
+        expect(page.locator("#filmLength")).to_contain_text("成片 6.0 秒，剪辑单 9.0 秒")
+        # Not stretched over a timeline it does not belong to.
+        page.locator("#r-CUT-EP001-002").click()
+        self.assertAlmostEqual(page.evaluate("() => document.querySelector('#film').currentTime"), 3.01, delta=0.05)
+        expect(page.locator('#stagebar [data-stage="film"] .dot')).to_have_class("dot warn")
+
+        record.unlink()
+        page = self.desk("#/EP001/film")
+        expect(page.locator("#filmState .status")).to_have_count(1)
+        expect(page.locator("#filmState .status.ok")).to_have_count(0)
+        self.go(page, "#/EP001")
+        self.assertNotIn("渲染记录", page.locator("#view").inner_text())
+
+    def test_the_film_page_shows_what_each_cut_does_to_sound_and_picture(self) -> None:
+        page = self.desk("#/EP001/film")
+        expect(page.locator("#r-CUT-EP001-001")).to_contain_text("原声 -6 dB / 延后 1.5 秒")
+        expect(page.locator("#r-CUT-EP001-002")).to_contain_text("原声 提前 0.5 秒")
+        expect(page.locator("#r-CUT-EP001-002")).to_contain_text("亮度 0.05 / 饱和 1.1")
+        expect(page.locator("#r-CUT-EP001-003")).to_contain_text("原声 静音")
+        expect(page.locator("#r-CUT-EP001-003")).to_contain_text("他反复想起这一刻")
+        expect(page.locator(".deliv")).to_contain_text("片尾淡出 0.8 秒")
+        expect(page.locator(".deliv")).to_contain_text("接镜匹配 关")
+        self.assertIn("静音", page.locator(".tl-cut").nth(2).get_attribute("data-tip"))
+        self.assertNoHorizontalOverflow(page)
+
+    def test_seam_previews_sit_on_the_film_page_in_order(self) -> None:
+        film = self.outputs / "成片/成片.mp4"
+        self.addCleanup(os.utime, film)
+        for number in (1, 2, 10):
+            self.drop(f"制作成果/成片/切点预览-{number}.jpg", PIXEL)
+        os.utime(film, (1_000_000, 1_000_000))
+        page = self.desk("#/EP001/film")
+        images = page.locator(".seams img")
+        self.assertEqual(
+            images.evaluate_all("nodes => nodes.map((node) => node.alt)"), ["切点预览-1.jpg", "切点预览-2.jpg", "切点预览-10.jpg"]
+        )
+        stale = page.locator(".section-t .status.warn")
+        expect(stale).to_have_count(0)
+        later = (self.outputs / "成片/切点预览-10.jpg").stat().st_mtime + 60
+        os.utime(film, (later, later))
+        page = self.desk("#/EP001/film")
+        # Older than the film now is all that is known: two renders may lie between, and the film before is another file.
+        expect(stale).to_have_count(1)
+        self.assertNotIn("上一版", stale.inner_text())
+        self.assertIn("EP001", page.locator(".section-t [data-copy]").get_attribute("data-copy"))
+        page.locator(".seams a").first.click()
+        expect(page.locator(".media-view img")).to_have_count(1)
+
+    def test_the_drawer_lists_every_cut_of_a_shot_and_its_reference_pictures(self) -> None:
+        page = self.desk("#/EP001/board/SHOT-EP001-001")
+        cuts = page.locator("#insCuts .ins-cut")
+        expect(cuts).to_have_count(2)
+        expect(cuts.nth(0)).to_contain_text("钥匙在你那里。")
+        expect(cuts.nth(1)).to_contain_text("那在谁那里？")
+        video = page.locator("#inspector video")
+        self.assertIn("#t=0.5,3.5", video.get_attribute("src"))
+        cuts.nth(1).locator("button").click()
+        self.assertIn("#t=4.5,8.5", video.get_attribute("src"))
+        expect(cuts.nth(1).locator("button")).to_have_attribute("aria-pressed", "true")
+        # The bound picture is shown beside the clip and opens; it is not just a path.
+        picture = page.locator("#inspector .refs a.ref")
+        expect(picture.locator("img")).to_have_count(1)
+        self.assertIn(quote("剧集/EP001/制作成果/images/001.png", safe=""), picture.get_attribute("href"))
+
+        # The early line is the listener's, though the cut list writes it over the speaker.
+        self.go(page, "#/EP001/board/SHOT-EP001-002")
+        expect(page.locator("#insCuts")).to_contain_text("不在。")
+        expect(page.locator("#insCuts")).to_contain_text("声音先进")
+        expect(page.locator("#inspector .refs .missing-badge")).to_have_count(1)
+        expect(page.locator("#inspector .refs")).to_contain_text("missing.png")
+        self.assertNoHorizontalOverflow(page)
+
+    def test_footage_outside_the_cut_list_is_listed_and_not_called_missing(self) -> None:
+        page = self.desk("#/EP001/film/clips")
+        tile = "[data-shot-tile=\"SHOT-EP001-{}\"]"
+        expect(page.locator(tile.format("001"))).to_have_attribute("data-has-clip", "1")
+        expect(page.locator(tile.format("002"))).to_contain_text("缺素材文件")
+        expect(page.locator(tile.format("004"))).to_contain_text("剪辑单未采用")
+        # Named like a shot, still not attached to it.
+        self.assertEqual(
+            page.locator("#looseClips .m").evaluate_all("nodes => nodes.map((node) => node.title)"), ["SHOT-EP001-002.mp4"]
+        )
+        self.go(page, "#/EP003/film")
+        page.locator('a[href="#/EP003/film/clips"]').click()
+        expect(page.locator("#looseClips .cliptile")).to_have_count(1)
+        page.locator("#looseClips .cliptile").click()
+        expect(page.locator(".media-view video")).to_have_count(1)
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is unavailable")
+class SideBySideBrowserTests(Browser, unittest.TestCase):
+    """Two takes or two versions of the film on one clock; own sound and pauses on the timeline."""
+
+    LENGTHS = "() => [...document.querySelectorAll('.cmp video')].map((v) => v.readyState >= 1 ? v.duration : 0)"
+    AT = "() => [...document.querySelectorAll('.cmp video')].map((v) => v.currentTime)"
+    MUTED = "() => [...document.querySelectorAll('.cmp video')].map((v) => v.muted)"
+    CUTS = (("CUT-EP001-001", 3.0), ("CUT-EP001-002", 2.0), ("CUT-EP001-003", 4.0))
+    BEFORE = (("CUT-EP001-001", 3.0), ("CUT-EP001-009", 1.0), ("CUT-EP001-003", 2.5))
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory()
+        workspace = Path(cls.temporary.name)
+        cls.project = workspace / "creator"
+        make_creator_project(cls.project)
+        cls.episode = cls.project / "剧集/EP001"
+        cls.videos = cls.episode / "制作成果/videos"
+        cls.films = cls.episode / "制作成果/成片"
+        (cls.episode / "剪辑单.md").write_text(SPLIT_CUT_LIST, encoding="utf-8")
+        (cls.videos / "cup.mp4").write_bytes(tone(10))
+        (cls.videos / "SHOT-EP001-002.mp4").write_bytes(tone(4))
+        (cls.films / "成片.mp4").write_bytes(tone(9))
+        cls.start(workspace)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.stop()
+        cls.temporary.cleanup()
+
+    @staticmethod
+    def placed(cuts) -> list:
+        at, listed = 0.0, []
+        for name, seconds in cuts:
+            listed.append({"id": name, "start": at, "duration": seconds})
+            at += seconds
+        return listed
+
+    def versions(self, *, now=CUTS, before=BEFORE, seconds: int = 7, **record) -> None:
+        """The two films and their records, as the edit tool's render leaves them."""
+
+        kept, kept_record = self.films / "上一版成片.mp4", self.films / "上一版渲染记录.json"
+        record_path = self.films / "渲染记录.json"
+        for path in (kept, kept_record, record_path):
+            self.addCleanup(path.unlink, missing_ok=True)
+        kept.write_bytes(tone(seconds))
+        if before:
+            write_render_record(self.project, film_size=kept.stat().st_size, cuts=self.placed(before))
+            os.replace(record_path, kept_record)
+        else:
+            kept_record.unlink(missing_ok=True)
+        write_render_record(self.project, **({"cuts": self.placed(now)} if now else {}), **record)
+
+    def ready(self, page) -> None:
+        expect(page.locator("#cmpPlay")).to_be_enabled()
+
+    def take(self, name: str) -> str:
+        return f"剧集/EP001/制作成果/videos/{name}"
+
+    def compare(self, page, a: str, b: str) -> None:
+        self.go(page, f"#/EP001/film/compare?a={quote(self.take(a))}&b={quote(self.take(b))}")
+        self.ready(page)
+
+    def test_two_takes_are_picked_from_the_clips_page_or_from_a_shot(self) -> None:
+        page = self.open(route="#/EP001/film/clips")
+        page.locator("[data-compare]").click()
+        picks = page.locator(".cmp-side.pick")
+        expect(picks).to_have_count(2)
+        tiles = picks.first.locator("[data-take]")
+        expect(tiles).to_have_count(2)
+        expect(tiles.nth(0)).to_contain_text("剪辑 001、003 · 镜 001")
+        # Named after shot 002, used by no cut.
+        expect(tiles.nth(1)).to_contain_text("未对应到镜头")
+        tiles.nth(1).focus()
+        page.keyboard.press("Enter")
+        expect(picks).to_have_count(1)
+        expect(picks.locator("[data-take]")).to_have_count(1)
+        picks.locator("[data-take]").click()
+        self.ready(page)
+        expect(page.locator(".cmp-side").nth(0)).to_contain_text("未对应到镜头")
+        expect(page.locator(".cmp-side").nth(1)).to_contain_text("剪进去的是 0.5–3.5、4.5–8.5 秒")
+        page.locator(".cmp-side").nth(0).get_by_role("link", name="换一条").click()
+        expect(picks).to_have_count(1)
+        self.ready(page)
+
+        self.go(page, "#/EP001/board/SHOT-EP001-001")
+        page.locator("#inspector [data-compare]").click()
+        expect(page.locator(".cmp-side").nth(0)).to_contain_text("cup.mp4")
+        expect(picks).to_have_count(1)
+        page.locator(".head .btn").click()
+        page.wait_for_function("() => location.hash === '#/EP001/board/SHOT-EP001-001'")
+        # A shot without footage of its own starts with both sides open.
+        self.go(page, "#/EP001/board/SHOT-EP001-004")
+        page.locator("#inspector [data-compare]").click()
+        expect(picks).to_have_count(2)
+
+    def test_a_take_that_is_gone_or_outside_the_episode_is_asked_for_again(self) -> None:
+        page = self.open()
+        for path in ("剧集/EP001/制作成果/videos/gone.mp4", "../outside.mp4", '"><img id="pwn">'):
+            with self.subTest(path):
+                self.go(page, f"#/EP001/film/compare?a={quote(path, safe='')}&b={quote(self.take('cup.mp4'), safe='')}")
+                expect(page.locator(".cmp-side.pick")).to_contain_text("找不到了")
+                expect(page.locator(".cmp video[preload=auto]")).to_have_count(1)
+                self.assertEqual(page.locator("#pwn").count(), 0)
+
+    def test_two_takes_play_seek_and_change_speed_together(self) -> None:
+        page = self.open()
+        self.compare(page, "cup.mp4", "SHOT-EP001-002.mp4")
+        self.assertEqual([round(length) for length in page.evaluate(self.LENGTHS)], [10, 4])
+        expect(page.locator("#cmpNote")).to_contain_text("右边短 6.0 秒")
+        page.locator('[data-rate="0.5"]').click()
+        page.evaluate("() => document.activeElement.blur()")
+        page.keyboard.press("Space")
+        page.wait_for_function("() => [...document.querySelectorAll('.cmp video')].every((v) => v.currentTime > 0.6)")
+        left, right = page.evaluate(self.AT)
+        self.assertAlmostEqual(left, right, delta=0.12)
+        self.assertAlmostEqual(page.evaluate("() => document.querySelector('.cmp video').playbackRate"), 0.5, delta=0.06)
+        # One side is heard at a time, and the switch says which.
+        self.assertEqual(page.evaluate(self.MUTED), [False, True])
+        page.locator('[data-hear="1"]').click()
+        self.assertEqual(page.evaluate(self.MUTED), [True, False])
+        expect(page.locator('[data-hear="1"]')).to_have_attribute("aria-pressed", "true")
+        expect(page.locator('[data-hear="0"]')).to_have_attribute("aria-pressed", "false")
+
+        # The page's own refresh leaves two running players alone.
+        page.evaluate("() => { document.querySelector('#compare').dataset.first = '1'; }")
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_timeout(300)
+        self.assertEqual(page.evaluate("() => document.querySelector('#compare').dataset.first"), "1")
+
+        page.locator('[data-rate="2"]').click()
+        page.locator("#cmpSeek").evaluate("(s) => { s.value = 3.6; s.dispatchEvent(new Event('input')); }")
+        # The shorter one stops on its last frame and says so; the longer one goes on.
+        page.wait_for_function("() => document.querySelector('.cmp video').currentTime > 5")
+        expect(page.locator(".cmp-end").nth(1)).to_be_visible()
+        expect(page.locator(".cmp-end").nth(0)).to_be_hidden()
+        self.assertEqual(page.evaluate("() => [...document.querySelectorAll('.cmp video')].map((v) => v.paused)"), [False, True])
+        self.assertAlmostEqual(page.evaluate(self.AT)[1], 4, delta=0.1)
+        page.wait_for_function("() => !document.querySelector('#compare').hasAttribute('data-playing')")
+        self.assertAlmostEqual(page.evaluate(self.AT)[0], 10, delta=0.1)
+        # Playing again after the end starts over.
+        page.locator("#cmpPlay").click()
+        page.wait_for_function("() => { const [a, b] = document.querySelectorAll('.cmp video'); return !a.paused && !b.paused && a.currentTime < 3; }")
+        page.locator("#cmpPlay").click()
+        self.assertEqual(page.evaluate("() => [...document.querySelectorAll('.cmp video')].map((v) => v.paused)"), [True, True])
+
+    def test_space_plays_right_after_a_cut_a_side_or_a_speed_was_chosen(self) -> None:
+        self.versions()
+        page = self.open(route="#/EP001/film/versions")
+        self.ready(page)
+        root = page.locator("#compare")
+        for control in ('[data-cmp-cut="CUT-EP001-003"]', '[data-hear="1"]', '[data-rate="0.5"]'):
+            with self.subTest(control):
+                page.locator(control).click()
+                page.keyboard.press("Space")
+                expect(root).to_have_attribute("data-playing", "")
+                page.keyboard.press("Space")
+                expect(root).not_to_have_attribute("data-playing", "")
+        # It went on from the chosen cut; Enter still presses the button itself.
+        self.assertGreater(page.evaluate(self.AT)[0], 5)
+        page.locator('[data-cmp-cut="CUT-EP001-001"]').focus()
+        page.keyboard.press("Enter")
+        self.assertAlmostEqual(page.evaluate(self.AT)[0], 0, delta=0.05)
+        expect(root).not_to_have_attribute("data-playing", "")
+
+    def test_a_refresh_keeps_the_place_of_a_comparison(self) -> None:
+        page = self.open()
+        self.compare(page, "cup.mp4", "SHOT-EP001-002.mp4")
+        page.locator('[data-hear="1"]').click()
+        page.locator('[data-rate="0.5"]').click()
+        page.locator("#cmpSeek").evaluate("(s) => { s.value = 2; s.dispatchEvent(new Event('input')); }")
+        page.evaluate("() => { document.querySelector('#compare').dataset.first = '1'; }")
+        extra = self.videos / "third.mp4"
+        extra.write_bytes(tone(1))
+        self.addCleanup(extra.unlink)
+        page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+        page.wait_for_function("() => { const c = document.querySelector('#compare'); return c && !c.dataset.first; }")
+        self.ready(page)
+        self.assertEqual([round(at, 1) for at in page.evaluate(self.AT)], [2, 2])
+        self.assertEqual(page.evaluate(self.MUTED), [True, False])
+        expect(page.locator('[data-rate="0.5"]')).to_have_attribute("aria-pressed", "true")
+
+    def test_choosing_a_cut_takes_each_film_to_its_own_start(self) -> None:
+        self.versions()
+        page = self.open(route="#/EP001/film")
+        expect(page.locator("#film")).to_have_count(1)
+        page.locator("#compareFilms").click()
+        self.ready(page)
+        self.assertEqual([round(length) for length in page.evaluate(self.LENGTHS)], [9, 7])
+        rows = page.locator("[data-change]")
+        self.assertEqual(
+            rows.evaluate_all("nodes => nodes.map((node) => [node.dataset.cmpCut.slice(-3), node.dataset.change])"),
+            [["001", "same"], ["009", "removed"], ["002", "added"], ["003", "longer"]],
+        )
+        expect(page.locator("#cmpSummary")).to_contain_text("加了 1 段，删了 1 段，1 段改了长度")
+        expect(rows.nth(1)).to_contain_text("删掉了")
+        expect(rows.nth(2)).to_contain_text("新加的")
+        expect(rows.nth(3)).to_contain_text("2.5 → 4 秒")
+        expect(rows.nth(3)).to_contain_text("长了 1.5 秒")
+        for name, places in (("003", [5, 4]), ("009", [3, 3]), ("002", [3, 3]), ("001", [0, 0])):
+            with self.subTest(name):
+                page.locator(f'[data-cmp-cut="CUT-EP001-{name}"]').click()
+                for at, place in zip(page.evaluate(self.AT), places):
+                    self.assertAlmostEqual(at, place, delta=0.05)
+        page.locator('[data-cmp-cut="CUT-EP001-009"]').click()
+        expect(page.locator("#cmpNote")).to_contain_text("当前成片里没有剪辑 009")
+        # From there they run together, each at its own place.
+        page.locator('[data-cmp-cut="CUT-EP001-003"]').click()
+        page.locator("#cmpPlay").click()
+        page.wait_for_function("() => document.querySelector('.cmp video').currentTime > 5.6")
+        now, before = page.evaluate(self.AT)
+        self.assertAlmostEqual(now - before, 1, delta=0.12)
+        page.locator("#cmpPlay").click()
+        page.locator('[data-cmp-cut=""]').click()
+        self.assertEqual([round(at, 1) for at in page.evaluate(self.AT)], [0, 0])
+
+    def test_a_trial_does_not_call_the_cuts_it_left_out_deleted(self) -> None:
+        self.versions(now=self.CUTS[:1], partial=True)
+        page = self.open(route="#/EP001/film/versions")
+        self.ready(page)
+        expect(page.locator('[data-change="removed"]').first).to_contain_text("这次没渲染")
+        expect(page.locator("#cmpSummary")).not_to_contain_text("删")
+        expect(page.locator(".cmp-side").first).to_contain_text("局部试剪")
+
+    def test_films_without_cut_lists_are_compared_by_the_second(self) -> None:
+        self.versions(before=None)
+        page = self.open(route="#/EP001/film/versions")
+        self.ready(page)
+        expect(page.locator("#cmpBySecond")).to_contain_text("上一版没有记下")
+        expect(page.locator("[data-cmp-cut]")).to_have_count(0)
+        page.locator("#cmpSeek").evaluate("(s) => { s.value = 5; s.dispatchEvent(new Event('input')); }")
+        self.assertEqual([round(at) for at in page.evaluate(self.AT)], [5, 5])
+        # Neither version is listed as spare footage, nor its record as a file.
+        self.go(page, "#/EP001/film/clips")
+        expect(page.locator("#looseClips .cliptile")).to_have_count(1)
+        self.go(page, "#/files")
+        self.assertNotIn("渲染记录", page.locator("#view").inner_text())
+
+    def test_without_a_version_before_there_is_nothing_to_compare(self) -> None:
+        page = self.open(route="#/EP001/film")
+        expect(page.locator("#film")).to_have_count(1)
+        expect(page.locator("#compareFilms")).to_have_count(0)
+        self.go(page, "#/EP001/film/versions")
+        expect(page.locator(".empty")).to_contain_text("还没有上一版")
+
+    def test_a_file_that_cannot_play_does_not_hold_up_the_other(self) -> None:
+        broken = self.videos / "broken.mp4"
+        broken.write_bytes(b"0" * 64)
+        self.addCleanup(broken.unlink)
+        page = self.open()
+        self.compare(page, "broken.mp4", "cup.mp4")
+        expect(page.locator(".cmp-end").nth(0)).to_contain_text("放不出来")
+        page.locator("#cmpPlay").click()
+        page.wait_for_function("() => document.querySelectorAll('.cmp video')[1].currentTime > 0.3")
+
+    def test_own_sound_shows_where_it_crosses_a_cut_and_where_it_stops(self) -> None:
+        listener = self.videos / "laugh.mp4"
+        listener.write_bytes(tone(6))
+        self.addCleanup(listener.unlink)
+        page = self.open(route="#/EP001/film")
+        track = page.locator("#ownSound .tl-track")
+        box = track.bounding_box()
+
+        def span(selector: str) -> list:
+            found = track.locator(selector).bounding_box()
+            return [round((found["x"] - box["x"]) / box["width"] * 9, 1), round(found["width"] / box["width"] * 9, 1)]
+
+        # 延后 1.5 秒 runs on over the second cut, 提前 0.5 秒 starts under the first; both can be seen.
+        self.assertEqual((span(".tail"), span(".lead")), ([3.0, 1.5], [2.5, 0.5]))
+        self.assertNotEqual(track.locator(".tail").bounding_box()["y"], track.locator(".lead").bounding_box()["y"])
+        self.assertEqual(span(".off"), [5.0, 4.0])
+        self.assertEqual(span(".tl-fade"), [8.2, 0.8])
+        expect(track).to_contain_text("-6 dB")
+        # The click layer of the timeline does not hide what a mark says.
+        tail = track.locator(".tail").bounding_box()
+        page.mouse.move(tail["x"] + tail["width"] / 2, tail["y"] + tail["height"] / 2)
+        expect(page.locator("#tip")).to_contain_text("延后 1.5 秒")
+
+    def test_a_pause_is_marked_across_cuts_and_plays_from_just_before(self) -> None:
+        page = self.open(route="#/EP001/film")
+        marks = page.locator(".tl-pause")
+        self.assertEqual(marks.evaluate_all("nodes => nodes.map((node) => node.textContent)"), ["1.2s", "2.5s", "2s"])
+        expect(page.locator("#pauseUnknown")).to_have_count(0)
+        page.wait_for_function("() => document.querySelector('#film').readyState >= 1")
+        # 3.0 to 5.5 lies over two cuts.
+        marks.nth(1).focus()
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => { const v = document.querySelector('#film'); return !v.paused && v.currentTime > 2; }")
+        self.assertLess(page.evaluate("() => document.querySelector('#film').currentTime"), 2.9)
+
+    def test_a_line_without_a_time_is_said_to_be_unknown(self) -> None:
+        cut_list = self.episode / "剪辑单.md"
+        self.addCleanup(cut_list.write_text, SPLIT_CUT_LIST, encoding="utf-8")
+        cut_list.write_text(SPLIT_CUT_LIST.replace("- 字幕：0.50-2.00 那在谁那里？", "- 字幕：那在谁那里？"), encoding="utf-8")
+        page = self.open(route="#/EP001/film")
+        expect(page.locator(".tl-unknown")).to_have_count(1)
+        expect(page.locator("#pauseUnknown")).to_contain_text("003")
+        self.assertEqual(
+            page.locator(".tl-pause").evaluate_all("nodes => nodes.map((node) => node.textContent)"), ["1.2s", "2s+"]
+        )
+
+    def test_every_comparison_fits_both_screens(self) -> None:
+        self.versions()
+        a, b = quote(self.take("cup.mp4")), quote(self.take("SHOT-EP001-002.mp4"))
+        for width, height in ((1440, 900), (390, 844)):
+            for theme in ("light", "dark"):
+                page = self.open(width, height, color_scheme=theme)
+                for route in ("film", "film/versions", "film/compare", f"film/compare?a={a}", f"film/compare?a={a}&b={b}"):
+                    with self.subTest(width=width, theme=theme, route=route):
+                        self.go(page, f"#/EP001/{route}")
+                        self.assertNoHorizontalOverflow(page)
+                        if route not in ("film", "film/compare"):
+                            # The shared controls are on screen with both films.
+                            self.ready(page)
+                            box = page.locator("#cmpPlay").bounding_box()
+                            self.assertLessEqual(box["y"] + box["height"], height)
 
 
 @unittest.skipUnless(sync_playwright, "Playwright is unavailable")
@@ -816,8 +1969,11 @@ class PlainProjectBrowserTests(Browser, unittest.TestCase):
         page = self.open()
         value = page.locator("#projectSelect option", has_text="空项目").get_attribute("value")
         page.select_option("#projectSelect", value)
-        expect(page.locator(".matrix-wrap, .empty").first).to_contain_text("还没有分集")
         expect(page.locator("#view")).to_have_attribute("data-state", "ready")
+        lead = page.locator("#view .btn.primary")
+        expect(lead).to_have_count(1)
+        expect(lead).to_have_attribute("data-copy", re.compile("EP001"))
+        expect(page.locator("#view .empty, .matrix, .ep-cards, .solo")).to_have_count(0)
 
     def test_invalid_projects_payload_shows_creator_safe_chinese_error(self) -> None:
         context = self.browser.new_context(viewport={"width": 861, "height": 650})
@@ -830,6 +1986,274 @@ class PlainProjectBrowserTests(Browser, unittest.TestCase):
         page.goto(self.url)
         expect(page.locator("#notices")).to_contain_text("无效")
         self.assertNotIn("Cannot read properties", page.locator("#notices").inner_text())
+
+
+# A project taken up from its footage: the storyboard and the prompts only name things, the cut list knows the rest.
+BARE_BOARD = "# 分镜\n" + "".join(
+    f"\n## SHOT-EP001-{number:03d}\n\n- 来源：EP001-SC001\n" for number in range(1, 31)
+)
+BARE_PROMPTS = "# 视频提示词\n" + "".join(
+    f"\n## MOTION-EP001-{number:03d} · 第{number}条\n\n- 分镜：SHOT-EP001-{number:03d}\n"
+    f"\n## GROUP-EP001-{number:03d} · 第{number}组\n\n- 成员：MOTION-EP001-{number:03d}\n"
+    for number in (1, 2, 3, 30)
+)
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is unavailable")
+class BareEpisodeBrowserTests(Browser, unittest.TestCase):
+    """What the pages of an episode say when most of its documents say little, and what a complete one keeps."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory()
+        workspace = Path(cls.temporary.name)
+        cls.project = project = workspace / "bare"
+        make_creator_project(project, rhythm=False)
+        manifest = json.loads((project / "short-drama.json").read_text(encoding="utf-8"))
+        manifest["title"] = "素材先行"
+        manifest["format"].update(aspect_ratio="16:9", target_seconds_per_episode=9)
+        (project / "short-drama.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        episode = project / "剧集/EP001"
+        for name in ("视觉设定.md", "图片提示词.md"):
+            (episode / name).unlink()
+        (project / "审查/EP001-审查.md").unlink()
+        scenes = "".join(f"\n## EP001-SC{number:03d}\n\n" + "他把门推开，又停住。\n\n" * 6 for number in (1, 2))
+        (episode / "剧本.md").write_text("# 剧本\n" + scenes, encoding="utf-8")
+        (episode / "分镜.md").write_text(BARE_BOARD, encoding="utf-8")
+        (episode / "视频提示词.md").write_text(BARE_PROMPTS, encoding="utf-8")
+        (episode / "剪辑单.md").write_text(
+            SPLIT_CUT_LIST.replace("1080×1920", "1920×1080").replace("MOTION-EP001-002", "MOTION-EP001-030"),
+            encoding="utf-8")
+        for name in ("cup", "laugh"):
+            (episode / f"制作成果/videos/{name}.mp4").write_bytes(tone(12))
+        (episode / "制作成果/成片/成片.mp4").write_bytes(tone(9))
+        write_render_record(project, clips=[f"剧集/EP001/制作成果/videos/{name}.mp4" for name in ("cup", "laugh")])
+        make_creator_project(workspace / "full")
+        cls.start(workspace)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.stop()
+        cls.temporary.cleanup()
+
+    def visit(self, title: str, route: str, **options):
+        width = options.pop("width", 1440)
+        page = self.open(**options)
+        page.select_option("#projectSelect", label=f"《{title}》")
+        expect(page.locator("#view")).to_have_attribute("data-state", "ready")
+        # A phone has no project menu, so the project is chosen first.
+        page.set_viewport_size({"width": width, "height": options.get("height", 900)})
+        self.go(page, route)
+        return page
+
+    def bare(self, view: str = "", **options):
+        return self.visit("素材先行", f"#/EP001{view}", **options)
+
+    def test_each_page_shows_its_own_faults_openly_and_folds_or_drops_the_rest(self) -> None:
+        page = self.bare("/script")
+        expect(page.locator("#view .notice:visible")).to_have_count(1)
+        # The place to put it right is the first scene heading that could not be read.
+        page.locator("#view .notice").get_by_role("link").click()
+        page.wait_for_function("() => location.hash.startsWith('#/edit')")
+        self.assertIn("EP001-SC001", page.evaluate("() => decodeURIComponent(location.hash)"))
+        for view, folded in (("/settings", 0), ("/review", 0), ("/board", 1), ("/film", 1), ("/prompts", 0)):
+            with self.subTest(view=view):
+                self.go(page, f"#/EP001{view}")
+                expect(page.locator("#view .notice:visible")).to_have_count(0)
+                expect(page.locator("#otherNotices")).to_have_count(folded)
+        page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.origin)
+        self.go(page, "#/EP001/film")
+        page.locator("#otherNotices summary").click()
+        # Four groups with one cause are one notice; the assistant is told which four.
+        expect(page.locator("#otherNotices .notice")).to_have_count(2)
+        page.locator("#otherNotices .notice").nth(1).get_by_role("button").click()
+        expect(page.locator("#toast")).to_contain_text("已复制")
+        asked = page.evaluate("() => navigator.clipboard.readText()")
+        self.assertEqual(re.findall(r"GROUP-EP001-\d{3}", asked)[:4], [f"GROUP-EP001-{number:03d}" for number in (1, 2, 3, 30)])
+
+    def test_a_storyboard_without_lengths_shows_none_and_takes_them_from_the_cut_list(self) -> None:
+        page = self.bare("/board")
+        expect(page.locator(".shot")).to_have_count(30)
+        for absent in ("#boardMetrics", ".strip-card", ".shot .chain", ".shot .pill"):
+            with self.subTest(absent=absent):
+                expect(page.locator(absent)).to_have_count(0)
+        # Shot 1 is cut twice, 3 s and 4 s; shot 30 once; the others are not in the film.
+        self.assertEqual(
+            page.locator(".shot").evaluate_all("nodes => nodes.map((node) => node.querySelector('.sec')?.textContent ?? '')"),
+            ["剪出 7s"] + [""] * 28 + ["剪出 2s"],
+        )
+        self.assertNotRegex(page.locator("#view").inner_text(), r"(?<![\d.:])0 ?(秒|s\b|%)")
+        page.locator("#view .seg").get_by_text("列表").click()
+        self.assertEqual(
+            page.locator(".shot-table tbody tr").evaluate_all(
+                "nodes => nodes.map((node) => node.querySelector('.col-sec').textContent)"),
+            ["剪出 7s"] + [""] * 28 + ["剪出 2s"],
+        )
+        # Nor is there a column in which no row has anything.
+        self.assertEqual(page.evaluate("""() => {
+          const rows = [...document.querySelectorAll('.shot-table tbody tr')].map((row) => [...row.children]);
+          return rows[0].filter((_cell, i) => rows.every((row) => !row[i].textContent.trim() && !row[i].querySelector('img, video, svg'))).length;
+        }"""), 0)
+        headings = page.locator(".shot-table thead th").count()
+        self.assertEqual(page.locator(".shot-table tbody tr").first.locator("td").count(), headings)
+
+    def test_a_shot_without_a_start_frame_shows_its_footage_and_only_loads_what_is_near(self) -> None:
+        page = self.bare("/board", height=420)
+        expect(page.locator(".shot .from")).to_have_count(2)
+        first, last = page.locator(".shot").first.locator("video"), page.locator(".shot").last.locator("video")
+        expect(first).to_have_attribute("src", re.compile(r"cup\.mp4.*#t=0\.5$"))
+        self.assertIsNone(last.get_attribute("src"))
+        last.scroll_into_view_if_needed()
+        expect(last).to_have_attribute("src", re.compile(r"laugh\.mp4.*#t=1$"))
+
+    def test_the_drawer_leaves_out_what_the_shot_does_not_say(self) -> None:
+        page = self.bare("/board/SHOT-EP001-001")
+        drawer = page.locator("#inspector")
+        self.assertEqual(
+            drawer.locator(".fact .k").all_inner_texts(), ["时长", "场次"])
+        expect(drawer.locator(".fact .v").first).to_contain_text("7 秒")
+        expect(drawer.locator(".timeline3")).to_have_count(0)
+        self.assertEqual([text for text in drawer.locator(".ins-sec").all_inner_texts() if text.strip().endswith("—")], [])
+
+    def test_prompts_that_are_only_titles_are_counted_listed_and_not_offered_for_copying(self) -> None:
+        page = self.bare("/prompts")
+        shown = page.locator("[data-prompt-id]")
+        expect(shown).to_have_count(4)
+        expect(page.locator('#stagebar [data-stage="prompts"] .meta')).to_contain_text("4 条")
+        expect(page.locator("#copyProgress")).to_have_count(0)
+        expect(page.locator("#view").get_by_role("button", name="复制给助手")).to_have_count(1)
+        # A film that is finished needs none of them, so nothing here asks to be pressed.
+        expect(page.locator("#view .btn.primary")).to_have_count(0)
+
+    def test_the_tabs_of_a_complete_project_count_what_the_page_lists(self) -> None:
+        page = self.visit("让你管账号", "#/EP001/prompts")
+        listed = 0
+        for tab in ("video", "keyframe", "image"):
+            self.go(page, f"#/EP001/prompts/{tab}")
+            listed += page.locator("#view [data-prompt-id]").count()
+        self.assertGreater(listed, 40)
+        expect(page.locator('#stagebar [data-stage="prompts"] .meta')).to_have_text(f"{listed} 条")
+
+    def test_the_episode_page_leads_with_the_film_and_one_next_step(self) -> None:
+        page = self.bare()
+        expect(page.locator(".ep-head h2")).to_have_text("EP001")
+        expect(page.locator(".ep-head")).to_contain_text("成片 0:09")
+        expect(page.locator("#view .btn.primary")).to_have_count(1)
+        # Written once, with the fault where it belongs, and no notice box.
+        self.assertEqual(page.locator(".pl-row .nm").all_inner_texts(), ["剧本", "分镜", "提示词", "剪辑与成片"])
+        expect(page.locator(".pl-row").first.locator(".fault")).to_have_count(1)
+        self.assertEqual(page.locator(".pl-absent a").all_inner_texts(), ["视觉设定", "审查"])
+        picture, column = (page.locator(selector).bounding_box() for selector in (".ep-picture", ".ep-next"))
+        self.assertAlmostEqual(picture["width"] / picture["height"], 16 / 9, delta=0.05)
+        self.assertGreater(picture["width"], column["width"] * 1.5)
+        self.assertGreater(column["x"], picture["x"] + picture["width"])
+        play = page.locator(".ep-play")
+        play.focus()
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => !document.querySelector('#epFilm').paused")
+        expect(play).to_have_count(0)
+        expect(page.locator("#epFilm")).to_be_focused()
+        self.assertTrue(page.locator("#epFilm").evaluate("(node) => node.controls"))
+        # A refresh behind the page leaves the player where it was; coming back to the page starts over.
+        page.evaluate("() => { const film = document.querySelector('#epFilm'); film.pause(); film.currentTime = 4; }")
+        page.evaluate("() => refreshProject().then(() => render({ silent: true }))")
+        page.wait_for_function("() => Math.abs(document.querySelector('#epFilm').currentTime - 4) < 0.1")
+        expect(play).to_have_count(0)
+        self.go(page, "#/EP001/script")
+        self.go(page, "#/EP001")
+        expect(play).to_have_count(1)
+
+    def test_the_picture_keeps_its_shape_and_nothing_overflows_on_a_phone(self) -> None:
+        page = self.bare(width=390, height=844)
+        head, picture, step = (
+            page.locator(selector).bounding_box() for selector in (".ep-head", ".ep-picture", ".ep-next"))
+        self.assertLess(head["y"], picture["y"])
+        self.assertLess(picture["y"], step["y"])
+        self.assertLess(step["y"] + step["height"], 844)
+        for view in ("", "/script", "/settings", "/board", "/board/SHOT-EP001-001", "/prompts", "/film/clips", "/review"):
+            with self.subTest(view=view):
+                self.go(page, f"#/EP001{view}")
+                self.assertNoHorizontalOverflow(page)
+
+    def test_a_complete_episode_keeps_its_parts_and_a_begun_one_has_no_empty_frame(self) -> None:
+        page = self.visit("让你管账号", "#/EP001")
+        expect(page.locator(".ep-head h2")).to_have_text("四个号，四个粉")
+        self.assertEqual(page.locator(".pl-row .nm").count(), 6)
+        expect(page.locator(".pl-absent")).to_have_count(0)
+        expect(page.locator(".gauges .gauge")).to_have_count(4)
+        tall = page.locator(".ep-picture").bounding_box()
+        self.assertAlmostEqual(tall["width"] / tall["height"], 9 / 16, delta=0.02)
+        self.go(page, "#/EP002")
+        # Nothing to show yet: no empty frame, and the written list is what there is.
+        expect(page.locator(".ep-picture")).to_have_count(0)
+        self.assertEqual(page.locator(".pl-row .nm").all_inner_texts(), ["剧本"])
+        expect(page.locator(".pl-absent a")).to_have_count(5)
+
+    def test_a_page_is_in_the_same_state_in_the_list_and_in_the_stage_bar(self) -> None:
+        for title in ("素材先行", "让你管账号"):
+            with self.subTest(project=title):
+                page = self.visit(title, "#/EP001")
+                rows = dict(page.locator(".pl-row").evaluate_all(
+                    "nodes => nodes.map((n) => [n.getAttribute('href').split('/').pop(), n.querySelector('.mark').className.slice(5)])"))
+                bar = dict(page.locator("#stagebar .tab:not([data-stage=home])").evaluate_all(
+                    "nodes => nodes.map((n) => [n.dataset.stage, n.querySelector('.dot').className.slice(4)])"))
+                same = {"on": "", "": "part", "warn": "warn", "fault": "warn"}
+                self.assertEqual(rows, {key: same[bar[key]] for key in rows})
+        self.assertEqual(self.bare().locator('#stagebar [data-stage="script"] .dot.fault').count(), 1)
+
+    def test_who_is_in_how_many_shots_is_left_out_until_the_storyboard_says_so(self) -> None:
+        page = self.visit("让你管账号", "#/EP001/settings")
+        expect(page.locator(".presence")).to_have_count(7)
+        board = self.project.parent / "full/剧集/EP001/分镜.md"
+        self.addCleanup(board.write_text, board.read_text(encoding="utf-8"), encoding="utf-8")
+        board.write_text(BARE_BOARD, encoding="utf-8")
+        page = self.visit("让你管账号", "#/EP001/settings")
+        expect(page.locator(".asset")).to_have_count(7)
+        expect(page.locator(".presence")).to_have_count(0)
+        self.go(page, "#/EP001/prompts/image")
+        self.assertNotRegex(page.locator("#view").inner_text(), r"(?<!\d)0 ?镜")
+
+    def test_prompts_that_cannot_be_read_are_shown_as_written_and_not_as_missing(self) -> None:
+        episode = self.project.parent / "full/剧集/EP001"
+        for name in ("图片提示词.md", "视频提示词.md"):
+            document = episode / name
+            self.addCleanup(document.write_text, document.read_text(encoding="utf-8"), encoding="utf-8")
+            document.write_text(f"# 随便写\n\n{name}里的一段说明。\n", encoding="utf-8")
+        page = self.visit("让你管账号", "#/EP001/prompts")
+        expect(page.locator("#view .notice:visible")).to_have_count(1)
+        expect(page.locator("[data-raw] .doc")).to_contain_text("视频提示词.md里的一段说明")
+        self.go(page, "#/EP001/prompts/image")
+        expect(page.locator("[data-raw] .doc")).to_contain_text("图片提示词.md里的一段说明")
+        expect(page.locator("#view .to-come")).to_have_count(0)
+
+    def test_a_scene_link_reaches_its_heading_in_a_script_shown_as_written(self) -> None:
+        page = self.bare("/script/EP001-SC002", height=500)
+        page.wait_for_function(
+            "() => { const at = [...document.querySelectorAll('.doc h2')].find((n) => n.textContent.startsWith('EP001-SC002'))"
+            "?.getBoundingClientRect().top; return at > 80 && at < 250; }")
+
+    def test_a_page_without_its_document_offers_one_action_and_asks_for_it_only_when_it_is_needed(self) -> None:
+        page = self.bare("/settings")
+        expect(page.locator("#view button")).to_have_count(1)
+        expect(page.locator("#view .btn.primary")).to_have_count(0)
+        self.go(page, "#/EP001/review")
+        expect(page.locator("#view .btn.primary")).to_have_count(1)
+        for view in ("settings", "board", "prompts", "film", "review"):
+            with self.subTest(view=view):
+                self.go(page, "#/EP002/" + view)
+                expect(page.locator("#view button.primary")).to_have_count(1)
+                expect(page.locator("#view h2")).to_have_count(1)
+
+    def test_a_script_read_as_raw_text_keeps_a_readable_line(self) -> None:
+        for width in (1440, 2560):
+            with self.subTest(width=width):
+                page = self.bare("/script", width=width)
+                line = page.locator("[data-raw] .doc p").first
+                expect(line).to_be_visible()
+                box = line.bounding_box()
+                size = line.evaluate("(node) => parseFloat(getComputedStyle(node).fontSize)")
+                self.assertLessEqual(box["width"] / size, 46)
+                self.assertAlmostEqual(box["x"] + box["width"] / 2, width / 2, delta=12)
 
 
 @unittest.skipUnless(sync_playwright, "Playwright is unavailable")

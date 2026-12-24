@@ -1525,24 +1525,15 @@ class Round3ParserAndProbeTests(unittest.TestCase):
         self.assertEqual(delivery.loudness_lufs, -14.0)
         self.assertEqual(delivery.true_peak_dbtp, -1.0)
 
-        fake_stderr = json.dumps(
-            {
-                "input_i": "-18.2",
-                "input_tp": "-3.1",
-                "input_lra": "6.5",
-                "input_thresh": "-28.4",
-                "target_offset": "0.2",
-            }
-        )
+        fake_stderr = json.dumps({"input_i": "-18.2", "input_tp": "-3.1"})
         completed = subprocess.CompletedProcess(["ffmpeg"], 0, "", fake_stderr)
-        with patch.object(edit.subprocess, "run", return_value=completed) as run_mock:
-            filt = edit._loudnorm_filter(
+        with patch.object(edit.subprocess, "run", return_value=completed):
+            levelled = edit._loudness_filter(
                 "ffmpeg", Path("dummy.mp4"), delivery.loudness_lufs, delivery.true_peak_dbtp
             )
-        self.assertIsNotNone(filt)
-        assert filt is not None
-        self.assertIn("I=-14.0:TP=-1:LRA=11", filt)
-        self.assertIn("TP=-1:LRA=11", run_mock.call_args[0][0][run_mock.call_args[0][0].index("-af") + 1])
+        assert levelled is not None
+        # The declared -1 dBTP, less the room kept for AAC.
+        self.assertIn(f"limit={10 ** (-2 / 20):.4f}", levelled[0])
 
         with self.assertRaises(edit.EditError):
             edit._parse_delivery(["- 交付响度：-14 LUFS · 真峰 +2.0 dBTP"])

@@ -34,7 +34,7 @@
 
 ## 批次预览与确认
 
-- `prepare-batch <project> --jobs <job1.json> <job2.json> ... [--batch-id <batch_id>]`：逐条校验任务单并生成批次清单（写入 `.short-drama/production/batches/<hash>.json`），返回本批条数、目标 `adapter` / 模型汇总、时长与画幅/尺寸摘要、全部 `outputs` 预览以及整批一次性确认口令 `"CONFIRM BATCH <batch_id> <code>"`。
+- `prepare-batch <project> --jobs <job1.json> <job2.json> ... [--batch-id <batch_id>]`：逐条校验任务单并生成批次清单（写入 `.short-drama/production/batches/<hash>.json`），返回本批条数、目标 `adapter` 与 `models` 汇总、全部 `outputs` 预览以及整批一次性确认口令 `"CONFIRM BATCH <batch_id> <code>"`。`jobs` 逐条列出型号（没写 `parameters.model` 的标明由运行环境决定）、完整 `parameters`（含 `input`）、参考素材的名称与用途；视频没写的 `duration`、`resolution` 列在 `left_to_provider_default`。带参考绑定时，`prompt_note` 说明内置接口可能在提示词末尾补参考说明。
 - `confirm <project> [--batch-id <batch_id>] --confirmation "CONFIRM BATCH <batch_id> <code>"`（或 `confirm-batch <project> [--batch-id <batch_id>] --confirmation "CONFIRM BATCH <batch_id> <code>"`）：核验整批任务单与各自输入摘要未变动后，一次性为批内全部任务写入确认回执。
 - `run-batch <project> (--batch-id <batch_id> | --job-ids <id>...) --adapter-config <config.json> [--continue-on-error]`：按顺序依次执行各条已确认任务并返回汇总状态；默认遇错即停，传 `--continue-on-error` 时继续执行剩余项；指定 `--batch-id` 中断重跑时，自动跳过当前任务指纹下已成功且本地产出完好的条目。
 - `status <project> (--job-id <id> | --batch-id <batch_id>)`：查询单条任务或整批任务汇总状态。
@@ -93,7 +93,7 @@
 ## 硬门禁与软门禁边界
 
 - **硬门禁（阻断执行，提交前失败且不核销确认码）**：仅保留 100% 确定性的财务与安全约束——精确确认码与指纹校验、项目路径/符号链接/工作区边界、密钥键名拦截、输出扩展名与覆写保护、待补参考图拦截、以及 `reference_roles` / `audio_capable` 能力核验。
-- **软门禁（`warnings` 数组提醒 Agent 核查，不阻断）**：启发式与提示性检查通过结构化 `warnings` 返回，提醒 Agent 重点确认后再推进，包括 `overwrite_existing_output`（`overwrite: true` 且目标文件已存在）、`music_whole_file_hash`（`music` 读取 `视频提示词.md` 但未指定 `MUSIC-*` 条目）、`missing_prompt_language`（含参考绑定但未传 `prompt_language`）以及 `unpinned_remote_adapter`（检测到 `uvx`/`pipx`/`npx` 未锁定精确版本号）。
+- **软门禁（`warnings` 数组提醒 Agent 核查，不阻断）**：启发式与提示性检查通过结构化 `warnings` 返回，提醒 Agent 重点确认后再推进，包括 `overwrite_existing_output`（`overwrite: true` 且目标文件已存在）、`music_whole_file_hash`（`music` 读取 `视频提示词.md` 但未指定 `MUSIC-*` 条目）、`missing_prompt_language`（含参考绑定但未传 `prompt_language`）、`model_from_environment`（没写 `parameters.model`）、`duration_unset` / `duration_mismatch`（视频没写时长，或与源条目 `- 时长：` 不等；`-1` 不比）、`frame_mismatch`（写明的固定画幅与项目画幅不同；首帧视频和 `adaptive` 不比，图片只比 `SHOT-*` 首帧）、`sound_mismatch`（项目定为音画同出或任务挂了参考音频，却关掉声音）、`voice_unset`（配音没写声线）、`output_format_unknown`（不清楚该型号默认返回什么格式）以及 `unpinned_remote_adapter`（检测到 `uvx`/`pipx`/`npx` 未锁定精确版本号）。
 
 ## 标准输入协议（stdin）
 
@@ -102,7 +102,7 @@
 - `run_id`：单次运行请求的唯一标识（`collect` 时沿用原 `run_id`）。
 - `project_root`：`run` 专属临时只读快照目录（含已确认的 `source` 与 `references` 副本，结束后自动清理）。
 - `output_root`：当次运行的临时中转目录，产出文件须直接写成该目录下的普通文件。
-- `handle_path`：异步接口拿到远端任务号后，必须在**开始轮询之前**先原子写入 `{"provider_job_id": "<id>"}`，以便断连后通过 `collect` 找回结果。
+- `handle_path`：异步接口拿到远端任务号后，必须在**开始轮询之前**先原子写入 `{"provider_job_id": "<id>"}`（可加 `"model"`，记下这次请求实际用的型号），以便断连后通过 `collect` 找回结果。
 - `collect_provider_job_id`：仅在 `collect` 时传入；只查询下载该既有远端任务结果，严禁重新提交生成请求。
 
 内置请求拼装器会在核验文件头签名与体积上限（单图 30MB、单视频 50MB、单音频 15MB、Base64 合计 64MB）后编码本地参考素材；当提示词正文尚未完整声明目标接口的原生参考槽位（或原生多段参考结构，各内置接口判定细则见 [内置生成接口说明](builtin-providers.md)）时，按 `parameters.prompt_language` 自动追加参考素材用途说明，已完整声明时不再重复追加。
@@ -119,11 +119,12 @@
       "source": "<OUTPUT_ROOT>/result.png"
     }
   ],
-  "provider_job_id": "optional-public-id"
+  "provider_job_id": "optional-public-id",
+  "model": "optional-model-id"
 }
 ```
 
-`outputs` 的 `target` 顺序须与确认任务单完全一致；`source` 须为 `output_root` 下直接生成的普通文件（禁止符号链接）。
+`outputs` 的 `target` 顺序须与确认任务单完全一致；`source` 须为 `output_root` 下直接生成的普通文件（禁止符号链接）。`model`（可选）填这次请求实际发出的型号，写入运行记录，供事后核对；内置接口都会填。
 
 生成失败时，只允许向标准输出打印白名单内的脱敏错误摘要（严禁包含密钥、请求头、长响应报文、提示词原文或本机绝对路径）：
 
@@ -144,6 +145,7 @@
 
 - `detail`（可选字符串）：仅限单行简短参数或配置错误说明（不超过 160 字符，且已剔除任何密钥/Token、Authorization 头、URL 与本机路径），帮助定位缺了哪个参数或环境变量。
 - `submitted`（可选布尔值）：当接口在本地参数/环境变量预检阶段即报错返回 `submitted: false`（且未产生 `http_status` 与 `handle_path`）时，`run` 不会作废当次确认回执，修复本地配置后可直接重跑；一旦远端请求已发出，确认码立即核销。
+- `task_finished`（可选布尔值）：供应商明确判定任务失败、没有成品时填 `true`。`run` 会直接报告失败原因，`audit` 不再提示 `collect`。查询超时、断网或状态不明时不要填。没填时，无论 `retryable` 是什么，都按“远端任务可能还有成品”处理，修好原因后可以再次 `collect`。
 
 ## 运行记录核查（audit）
 

@@ -61,6 +61,13 @@ SHARED_TARGETS: dict[str, tuple[str, tuple[str, ...]]] = {
             "skills/short-drama-produce/scripts/production_tool.py",
         ),
     ),
+    "output_format": (
+        "src/_shared/output_format.py",
+        (
+            "skills/short-drama-produce/scripts/provider_adapters.py",
+            "skills/short-drama-produce/scripts/production_tool.py",
+        ),
+    ),
     "scene_source": (
         "src/_shared/scene_source.py",
         (

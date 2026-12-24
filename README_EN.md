@@ -1,4 +1,4 @@
-<!-- Last synced with README.md: 2026-12-22 -->
+<!-- Last synced with README.md: 2026-12-24 -->
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/zenstory-ai/zenstory/main/apps/web/public/brand/zenstory-ai-mark.svg" alt="" width="76" height="76">
@@ -264,7 +264,7 @@ flowchart LR
 | `short-drama-storyboard` | Scene staging and multi-angle comparisons, script-to-shot breakdown, start/end frames, and first/end-frame prompts |
 | `short-drama-video-prompts` | Single-shot motion, multi-character staging and eyeline shifts, camera moves, sound, `GROUP-*` multi-shot groups, pickup notes, and cross-shot music cues |
 | `short-drama-produce` | Preview single or batched image/video (including `GROUP-*` groups)/voice/music jobs, run provider APIs after explicit confirmation with resume support, and archive outputs; built-in profiles for Seedance, OpenAI GPT Image, and MiniMax H3 / Speech / Music |
-| `short-drama-edit` | Select usable ranges from single shots or `GROUP-*` clips, record in/out rationale, verify dialogue, burn subtitles, normalize loudness, and render finished episodes |
+| `short-drama-edit` | Select usable ranges from single shots or `GROUP-*` clips, record in/out rationale, verify dialogue, burn subtitles, normalize loudness, and render finished episodes; inspect footage before cutting, control each clip's own sound (mute, gain, J/L-cuts) and the end fade, preview every cut point, and keep the previous film |
 | `short-drama-breakdown` | Measure benchmark dramas (episode/shot length, dialogue density, hooks/cliffhangers) against your project; reverse-engineer reference episodes into scripts, settings, and prompts |
 | `short-drama-review` | Structural and dramatic quality review; project-wide calibration and revision advice from real generated outputs |
 
@@ -279,6 +279,8 @@ Launch with one line inside your agent (Claude Code and Antigravity as shown; Co
 <img src="docs/assets/dashboard-zh.png" alt="Storyboard view of the creator workspace: stage bar, four metrics checked against the rhythm target, a rhythm strip sized by duration and coloured by shot size, and shot cards" width="680">
 
 Runs natively on macOS, Linux, WSL, and Windows. The server runs in the background with `--detach` so its link stays live across your session; `--status` prints the active URL and `--stop` shuts it down. It listens on loopback only and never uploads project files.
+
+It picks up project changes automatically without interrupting playback, plays two clips or the current and previous film side by side in sync, and marks clip sound and pauses on the timeline. Documents you skipped do not block you: once the film is cut, the next step is review and export.
 
 When ready to hand off, `project_tool.py export <project> --out <dir-outside-project>` packages each episode's existing five creator documents, `剪辑单.md`, and `制作成果/` into a delivery directory with a manifest and checksums (pass `--no-media` for a text-only handoff), and `project_tool.py verify <export-dir>` re-checks the manifest and file checksums.
 
