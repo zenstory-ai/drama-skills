@@ -819,6 +819,21 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
         expect(page.locator(".solo video")).to_have_count(1)
         expect(page.locator(".play-mark")).to_have_count(1)
 
+    def test_a_background_refresh_leaves_the_top_bar_alone(self) -> None:
+        page = self.home("打不开")
+        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", re.compile("重新渲染"))
+        page.evaluate("() => { window.searchButton = document.querySelector('.search-trigger'); }")
+        film = self.workspace / "打不开/剧集/EP001/制作成果/成片/成片.mp4"
+        self.addCleanup(film.write_bytes, film.read_bytes())
+        film.write_bytes(tone(3))
+        self.poll(page)
+        expect(page.locator(".solo video")).to_have_count(1)
+        self.assertTrue(page.evaluate("() => window.searchButton.isConnected"))
+        # What it says still follows the choice of theme.
+        before = page.locator(".theme-btn").get_attribute("aria-label")
+        page.locator(".theme-btn").click()
+        self.assertNotEqual(page.locator(".theme-btn").get_attribute("aria-label"), before)
+
     def test_a_film_that_will_not_open_is_found_on_the_episode_page_too(self) -> None:
         page = self.home("打不开")
         page.evaluate("() => { location.hash = '#/EP001'; }")

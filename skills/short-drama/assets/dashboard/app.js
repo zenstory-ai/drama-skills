@@ -1012,6 +1012,7 @@ const S = {
   edit: null,
   lastHash: "",
   homeHtml: "",
+  topHtml: "",
   triedFilms: new Set(),
   tryingFilms: false,
   playNext: "",
@@ -1162,7 +1163,7 @@ function applyTheme() {
   else document.documentElement.dataset.theme = S.theme;
 }
 
-function renderTop(route) {
+function renderTop(route, silent = false) {
   const rows = S.series?.episodes || [];
   // A raw document or its editor still sits inside its episode.
   const crumbEp = route.ep || episodeName(route.q.get("path") || "");
@@ -1173,7 +1174,7 @@ function renderTop(route) {
     ? `<select id="projectSelect" aria-label="选择短剧项目">${S.projects.map((item) => `<option value="${esc(item.id)}" ${item.id === S.project ? "selected" : ""}>《${esc(creatorTitle(item.title))}》</option>`).join("")}</select>`
     : `<span class="t">《${esc(title)}》</span>`;
   const viewKey = route.page === "episode" ? route.view : "";
-  $("#topbar").innerHTML = `
+  const html = `
     <a class="zs-brand" href="#/" aria-label="回到全剧">${ZENSTORY_MARK_SVG}</a>
     <nav class="crumbs" aria-label="位置">
       ${S.projects.length > 1 ? `<span class="crumb proj">${project}</span>` : `<a class="crumb proj" href="#/">${project}</a>`}
@@ -1188,6 +1189,9 @@ function renderTop(route) {
       <button class="search-trigger" type="button" data-act="search" aria-label="搜索">${icon("search")}<span>搜索…</span><kbd>⌘K</kbd></button>
       <button class="icon-btn theme-btn" type="button" data-act="theme" aria-label="${isDark() ? "切换到浅色" : "切换到深色"}">${icon(isDark() ? "sun" : "moon")}</button>
     </div>`;
+  // A refresh in the background must not take away the button being pressed or the list being read.
+  if (!silent || html !== S.topHtml) $("#topbar").innerHTML = html;
+  S.topHtml = html;
   const bar = $("#stagebar");
   bar.hidden = !(route.page === "episode" && row) || Boolean(row?.legacy);
   document.body.classList.toggle("has-stagebar", !bar.hidden);
@@ -3309,7 +3313,7 @@ async function render({ silent = false } = {}) {
     catch (error) { if (sequence === S.renderSequence && !silent) showError(friendlyFailure(error.message)); return; }
     if (sequence !== S.renderSequence) return;
   }
-  renderTop(route);
+  renderTop(route, silent);
   let html;
   if (route.page === "files") html = viewFiles();
   else if (route.page === "file") html = viewFile(route.q);
