@@ -29,6 +29,8 @@ records and integrity evidence stay outside product navigation.
 - Let creators read and edit story content without understanding its storage format.
 - Keep save semantics explicit: saving persists the current Markdown and does not launch production.
 - Explain problems in terms of audience or production impact.
+- Keep the work in front: a page shows openly only the faults of its own document; those of documents it borrows from fold into one line, and the rest go unsaid.
+- Never show what is not known as a number. A length, share or strip nobody wrote is left out and named once.
 - Hand off writing, generation, rendering, review, and export steps with copyable assistant prompts.
 
 ## Information architecture
@@ -39,10 +41,11 @@ records and integrity evidence stay outside product navigation.
 ├── 阶段栏 #stagebar（分集内常驻横排 7 个标签）
 │   └── 概况 · 剧本 · 设定 · 分镜 · 提示词 · 成片 · 审查
 ├── 主画布 #view
-│   ├── 全剧总览（#/）：项目状态与 4 项指标 · 下一步待办（最多 3 条） · 8 格分集进度矩阵 · 节奏目标 · 人物卡 · 项目文件入口
-│   ├── 本集阶段视图（#/EP001/…）：纸面剧本、视觉设定卡、分镜节奏条与卡片/表格、可复制提示词、9:16 成片与五轨剪辑时间线、分级审查卡
+│   ├── 项目首页（#/）：剧名与一行概要 · 下一步（一件主要的，最多再列两件） · 分集（一集整块、几集卡片、多集表格） · 有内容才出现的人物、节奏目标、项目文件 · 全部文件入口
+│   ├── 本集阶段视图（#/EP001/…）：概况（画面、时长、下一步、写了什么）、纸面剧本、视觉设定卡、分镜节奏条与卡片/表格、可复制提示词、成片播放器与剪辑时间线（竖屏片在左侧，横屏片在时间线上方）、分级审查卡
+│   ├── 对比页（从成片页、逐镜素材或镜头抽屉进入）：两条素材（#/EP001/film/compare?a=…&b=…） · 当前成片和上一版（#/EP001/film/versions）
 │   └── 次级页面：全部文件目录（#/files） · 原文阅读（#/file?path=…） · 原文编辑（#/edit?path=…&at=…）
-└── 镜头抽屉 #inspector：在分镜视图右侧查看起始帧、成片片段、台词、出场设定、提示词与关联审查意见
+└── 镜头抽屉 #inspector：在分镜视图右侧查看这一镜用到的每段剪辑、参考图、台词、出场设定、提示词与关联审查意见
 ```
 
 Episode navigation lives in the horizontal `#topbar` + `#stagebar` chrome rather than a permanent
@@ -51,24 +54,72 @@ Hash routes support browser history, deep links to a specific asset/shot/finding
 
 ### Creator-facing progress and next actions
 
-For modern creator-first projects, series status badges derive four plain-Chinese states directly
-from episode progress and review findings (`创作中`、`需要修改`、`待你确认`、`可以导出`); `已采用`
-and `需要更新` remain as legacy lifecycle compatibility fallbacks for older projects with tracked
-artifact/lifecycle records. Episode progress is inferred directly from the five authoring
-documents, post-production outputs, and review findings across **8 progress pips**:
+The project home answers which project, how far, and what next, in that order, down one column with shared edges:
+
+- Each fact is said once. There are no totals cards and no status badge; the header has the shape, the episodes, the
+  target length and the films in one line of text: how many are out, and how many wait to be rendered again
+  (`2 集已出成片，1 集待重新渲染`). `还没有成片` only when no episode has a film file. Older projects that keep lifecycle
+  records also show what those say (`已采用`, `需要更新`…).
+- `下一步` leads with one thing and the page's only primary button, with the reason or the sentence it copies under
+  it; at most two more follow, smaller. When every episode is done it is the first planned episode that does not exist yet (a gap in the
+  numbers counts), or the export.
+- Pictures lead. An episode is shown by its film, else by the first start frame that exists. One click on a film
+  goes to the film page and plays it there.
+  - One episode: one block with its picture, length and every stage in words, each a link. No picture yet: no frame for one.
+  - Up to 12 episodes, at least one with a picture: cards in the project's shape, with a plain placeholder where
+    there is none. A film is read only when its card comes near the screen.
+  - More, or no picture at all: a table with one compact row each, marks per stage, and no pictures. A name takes two
+    lines at most. Below 1000px the stage marks go, and a row is the number, the name on one line, the length and where
+    it stands.
+  - A film the browser fails to open is not offered to play: the start frame takes its place, the stage says so, and
+    the next step is to render it again. That holds on every page of the episode, wherever the film was first tried;
+    the table tries its films out of sight, one at a time. A server that does not answer is not taken for a broken film.
+- A review that passed without covering the film reads `已通过，没看成片` and has no check mark.
+- An episode says where it stands (`写到分镜`、`已剪，待渲染`、`成片已过期`、`2 条必须改`、`可以导出`), not what to do.
+- A length is the same everywhere: the film's own, unless it is only a trial of some cuts or will not open, else the
+  cut list's, else the storyboard's. The one-episode block and the episode home name which.
+- A stage is `on`, not finished (hollow: missing, titles without text, a review that skipped the film), `fault` in
+  amber (written, but part of it cannot be read) or `warn` in red (must be put right). The home page, the stage bar
+  and the episode's written list all take it from `stageState()` / `pageState()`.
+- `人物`, `节奏目标` and `项目文件` appear only when there are some. A missing rhythm target is one quiet line at the foot
+  with its request to copy.
+- A background refresh rebuilds the page only when something on it changed, so pictures do not load again.
+
+Episode progress is inferred directly from the five authoring documents, post-production outputs, and
+review findings across **8 stages**:
 
 `剧本 · 设定 · 分镜 · 图片词 · 视频词 · 剪辑 · 成片 · 审查`
 
 Each episode's `nextFor()` action names the concrete next task instead of abstract readiness states:
 
-- `未开始`（五份创作文档均未建立时在进度表弱化显示）
 - `处理 N 条必须改的审查意见`（存在 `必须改` 审查项时最高优先）
-- `写剧本` / `写视觉设定` / `写分镜` / `写图片提示词` / `写视频提示词`（按缺口顺序推进；已有视频提示词、剪辑单或成片时不再回头催补图片提示词）
+- `写剧本` / `写视觉设定` / `写分镜` / `写图片提示词` / `写视频提示词`（按缺口顺序推进；已有视频提示词时不再回头催补图片提示词。已有剪辑单或成片时，缺的上游文档都不再是下一步，直接往渲染、重新渲染、审成片、导出走；它们仍显示为没写，仍可点进去复制请求）
 - `出片后写剪辑单` / `按剪辑单渲染成片` / `审查这一集`
-- `可以导出`（五份文档、剪辑单、成片与通过且无阻塞的审查齐全；旧版目录回退为 `旧版格式，按原文阅读`）
+- `重新渲染成片` / `渲染整集成片`（成片旁的渲染记录表明剪辑单或素材改过，或只是局部试剪、无字幕试看；首页试过、浏览器打不开的成片也算）
+- `成片还没审`（审查写明了范围，范围里没有成片、剪辑或全集，或写明没看成片；只审剪辑单不算看过成片） / `确认成片是当前版`（有剪辑单而没有渲染记录，不猜；请求是重新渲染一次，由此留下记录）
+- `导出这一集`（现状写 `可以导出`；完整的当前版成片，加上看过成片、通过且没有必须改的审查；缺的上游文档不挡导出；旧版目录回退为 `旧版格式，按原文阅读`）
 
 Actions that need writing, image/video generation, rendering, review, or export provide a
 `复制给助手` button so creators confirm and execute them in conversation.
+
+### Episode home
+
+`#/EP001` answers four things, each once: what the episode looks like, how long it is, what is next, and what is
+written. There is one primary button, the next step.
+
+- The picture is the film in its own shape, played in place with one press. Without a film it is the first start
+  frame, else a frame of bound footage, and says so. Without either there is no empty frame.
+- The length comes from the film file, else from the cut list, else from the storyboard, and names its source.
+- The written list carries what the stage bar does not: the parts of each document, the half of 提示词 that is not
+  written, and its reading fault. What is missing takes one last line. Once a film exists, missing earlier documents are called optional.
+- An episode without a title is called by its ID.
+- Landscape: the picture leads, the rest beside it. Portrait: the picture keeps the width it has on the film page.
+  At `<=1100px` (landscape) or `<=900px` (portrait) the title comes first and everything stacks.
+
+### Pages without their document
+
+One line on what the page will hold and why that helps, and one action. The button is primary while the document is
+needed and plain once the film exists, except for the review, which is still wanted then.
 
 ## Interaction rules
 
@@ -83,7 +134,79 @@ Actions that need writing, image/video generation, rendering, review, or export 
 - Structured stage views stay read-only; `编辑原文` opens the owning Markdown file at the matching heading or ID.
 - Requests to write, revise, review, render, or export copy a clear Chinese instruction to send in conversation.
 
+### Watch
+
+- Background refresh never moves a player: while a video plays or is full screen the page waits, and an
+  in-place refresh afterwards puts position, speed and volume back. Files that change nothing on the
+  page, such as a render's working files, do not rebuild it.
+- The opened list of other files stays open through a refresh, and the same film is not loaded again.
+- Every media address carries the file's version, so a replaced film, clip or picture is the one shown.
+- That holds for footage and pictures borrowed from another episode: a change anywhere in the project makes the
+  open episode read its files again, and only a page that shows something different is rebuilt.
+- The player has the film's own shape. The server reads it from the file, so the page is laid out once, before the
+  player loads; a file that does not say uses the declared frame until the browser knows better.
+  - Portrait: the player stays on the left, the timeline and the cuts beside it.
+  - Landscape: the picture leads, the cuts scroll in their own list beside it, and the timeline runs under both. The
+    picture takes the height the timeline leaves, so both are on screen at 1440×900; following the cuts moves their
+    list and never the picture. At `<=1100px` they stack, and the picture stays in view above the timeline and cuts.
+  - The shot drawer shows a landscape clip whole, over the full width; thumbnails follow the declared frame.
+- The film page says which film it is playing, from `制作成果/成片/渲染记录.json` that render writes; without
+  one it says it cannot tell. These are notes, not locks.
+- Footage no `来源` line uses is listed as such and never attached to a shot by its file name. Footage named
+  by a cut that cannot be read is not called unused. When an episode has more videos than are listed, the page says so.
+- Seam previews older than the film are only said to be older; which film they show is not known.
+- Whether an episode's file exists is asked of its folder, never of the all-files list, which stops at a limit.
+
+### Compare
+
+- Comparison is its own page behind one button (`对比两条素材` / `和上一版对比`), so the film page keeps one
+  dominant player. Both players share one play/pause, seek bar and speed; `Space` toggles play, also right after
+  choosing a cut, a side or a speed.
+- One side is heard at a time. The switch sits on the side it controls and reads `正在听` / `听这边`.
+- Both start from second 0. The shorter file stops on its last frame, says so, and the longer one goes on.
+- Any two videos of the episode can be picked, by picture. Each says which cuts and shots use it by the cut
+  list alone; footage no cut uses is `未对应到镜头`, whatever its file name says. What render writes is not footage.
+- `上一版成片.mp4` is the film the latest render replaced. When both `渲染记录.json` and `上一版渲染记录.json` list
+  their `cuts`, choosing a cut takes each film to that cut's own start, and the page says which cuts were added,
+  removed or changed length. A cut only one film has points the other at the join where it would be. A trial's
+  missing cuts are `这次没渲染`, not removed. Without both lists the page says so and compares by the second.
+
+### Timeline
+
+- `原声` is the clips' own sound under the picture: muted, gain, the parts that start before or run past their
+  picture (neighbours sit on two levels so an overlap shows), and the ending fade. A clip without a sound track and
+  a missing file are drawn as empty frames. A file that does not say whether it has sound is called unchecked.
+- `停顿` marks stretches without dialogue and their seconds, from the times the subtitles state, across cut
+  boundaries. A cut where they cannot tell is hatched and named with the reason (no time written, written wrong, or a
+  recording without a subtitle); a pause beside it reads as at least that long (`2s+`).
+  Clicking a mark plays from one second before it.
+- These are measurements. No verdict, target or score goes beside them. Pauses under one second are left out
+  only because they are too narrow to draw and click, and the page says so.
+- `画面文字`, `音效` and `配音` appear only when the cut list has some.
+- A label that does not fit its bar is dropped, not cut off; the tip and the cut table carry the same words.
+
 ### Problems
+
+A document part that cannot be read is named in a notice instead of silently left out. For `剪辑单.md` that
+is anything the edit tool would refuse while reading it. `reading_notices()` words them: faults with one cause are
+one notice, in plain words, with two ways to act: `复制给助手` carries the exact wording and the entries concerned, and
+`去改这一处` opens the source at the place; entries without a name are named by number, or counted when many. The episode home puts a fault on its document's own row instead.
+
+### Storyboard and prompts
+
+- A shot shows its start frame, else a frame of the footage the cut list gives it (marked `素材`, read only when it
+  comes near the screen), else a diagram of its shot size. Fields the storyboard does not fill are not drawn. When
+  no shot says what happens in it, the pictures take the room of the text.
+- The rhythm strip draws only the shots that state a length, and one line under it says what its colours and the
+  top dash mean. The settings page says once what the blocks of its 出现在 strips mean; without any 出场设定 in the
+  storyboard there is no strip and no count.
+- A shot without a `时长` shows the seconds cut for it alone, marked `剪出`; a group's footage has no length per shot.
+  Averages are taken over the shots that state a length, and the rhythm strip needs at least one.
+- The stage bar counts the prompts the page lists. Entries with a title but no text are listed as such and are never
+  part of the copy queue. A tab whose document cannot be read says `读不出`, not 0, and shows it as written.
+- A document whose structure cannot be read is shown on the same narrow sheet as a screenplay; a link to a scene
+  scrolls to its heading. When it is the cut list, the film still plays, with the document beside or below it.
+- A review always says whether it was independent or a self-check, then its scope.
 
 Review finding cards (`必须改` / `建议改` / `可以更好`) present:
 
@@ -113,13 +236,14 @@ Do not display internal severity tokens, reviewer identities, storage paths, has
 - Visible keyboard focus plus `Cmd/Ctrl+S` save, `⌘K` / `/` search palette, `←/→` or `j/k` shot
   drawer stepping, and `Esc` dismissal.
 - No state depends on color alone: stage dots, progress pips, rhythm checks, and review severities
-  pair icons and text labels with color.
+  pair icons and text labels with color; timeline marks differ by pattern and text.
 - Desktop uses the sticky `#topbar` + `#stagebar` header above a full-width `#view` canvas, with
   contextual rails where helpful (scene/speaker rails in `剧本`, sticky right `#inspector` drawer
-  in `分镜`, sticky 9:16 player beside the five-track timeline in `成片`).
-- Narrow viewports (`<=1280px` / `<=900px` / `<=760px`) progressively stack multi-column views,
-  collapse the 8-column episode matrix into `.ep-cards`, convert `#inspector` into a full-width
-  overlay sheet, keep `#stagebar` horizontally scrollable (`44px` tab bar height at `<=760px`),
+  in `分镜`, sticky portrait player beside the timeline, or a landscape one above it, in `成片`).
+- Narrow viewports (`<=1280px` / `<1000px` / `<=900px` / `<=760px`) progressively stack multi-column views,
+  drop the stage columns of the episode table (below 1000px) and lay episode cards out as rows, convert `#inspector` into a full-width
+  overlay sheet, keep two compared videos side by side with their controls in view, keep `#stagebar`
+  horizontally scrollable (`44px` tab bar height at `<=760px`),
   and size controls compactly (`28px` `.btn.sm` / `.step-btn` / `.seg` items, `32px` `.btn`, `34px` `.icon-btn`).
 - Honor `prefers-reduced-motion`.
 

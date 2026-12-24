@@ -79,6 +79,9 @@ class DeliverySpecEdgeTests(unittest.TestCase):
         ("颗粒", "无（数字清晰风格）", {"grain": None}),
         ("字幕", "无（默片）", {"burn": False}),
         ("接镜匹配", "关（每镜独立调色）", {"shot_match": False}),
+        ("接镜匹配", "不做", {"shot_match": False}),
+        ("接镜匹配", "不需要。", {"shot_match": False}),
+        ("接镜匹配", "开启，同场", {"shot_match": True}),
         ("画幅与帧率", "1080X1920 · 24fps", {"frame": (1080, 1920), "fps": 24.0}),
         ("成片目标时长", "约 1:30", {"target": 90.0}),
     )
@@ -88,6 +91,13 @@ class DeliverySpecEdgeTests(unittest.TestCase):
             with self.subTest(field=name, value=value):
                 self.assertEqual(edit.read_delivery_field(name, value), expected)
                 self.assertEqual(views.read_delivery_field(name, value), expected)
+
+    def test_an_unreadable_shot_match_is_refused_not_left_on(self) -> None:
+        for reader in (edit, views):
+            with self.subTest(reader=reader.__name__), self.assertRaises(ValueError):
+                reader.read_delivery_field("接镜匹配", "看情况")
+        self.assertTrue(views._delivery([])["shot_match"])
+        self.assertIsNone(views._delivery(["- 接镜匹配：看情况"])["shot_match"])
 
     def test_zero_size_or_rate_is_refused(self) -> None:
         for value in ("00×00 · 24fps", "1080×1920 · 0fps"):

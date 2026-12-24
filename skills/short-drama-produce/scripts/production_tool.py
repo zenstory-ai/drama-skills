@@ -56,6 +56,19 @@ PUBLIC_ERROR_CATEGORIES = {
     "timeout",
 }
 PUBLIC_ERROR_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}")
+MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@-]{0,199}")
+REFERENCE_NOTE = (
+    "内置接口可能在提示词末尾补一段参考说明，逐项写明每份素材叫什么、控制什么、不得控制什么，"
+    "内容就是这里列出的参考绑定；正文已逐项写出接口要求的素材编号时不补"
+)
+MODEL_NOT_IN_JOB = "由运行环境决定，本预览看不到"
+# Model names of the built-in direct adapters, which always ask for the target's
+# own file type. A gateway ID carries a `/` or an `@`.
+DIRECT_FORMAT_MODEL_RE = re.compile(r"(?:gpt-image|music-|speech-)[^/@]*", re.IGNORECASE)
+DURATION_FIELD_RE = re.compile(
+    r"(\d+(?:\.\d+)?)[ \t\u3000]*(?:s|秒)?(?:[ \t\u3000]*(?:（[^（）\n]*）|\([^()\n]*\)))?",
+    re.IGNORECASE,
+)
 ALLOWED_JOB_KEYS = {
     "schema_version",
     "job_id",
@@ -2107,6 +2120,188 @@ def _rendered_board_images_for_source(root: Path, source: str) -> dict[str, str]
     return rendered
 
 
+def _job_parameter(job: Mapping[str, Any], *names: str) -> Any:
+    """The first of `names` the job sets, at the top level or in `parameters.input`."""
+    params = job.get("parameters")
+    if not isinstance(params, Mapping):
+        return None
+    nested = params.get("input")
+    for scope in (params, nested if isinstance(nested, Mapping) else {}):
+        for name in names:
+            if scope.get(name) is not None:
+                return scope[name]
+    return None
+
+
+def _job_model(job: Mapping[str, Any]) -> str | None:
+    params = job.get("parameters")
+    model = params.get("model") if isinstance(params, Mapping) else None
+    return model.strip() if isinstance(model, str) and model.strip() else None
+
+
+def _has_role(job: Mapping[str, Any], *roles: str) -> bool:
+    return any(
+        binding.get("role") in roles for binding in job.get("reference_bindings") or []
+    )
+
+
+def _project_choices(root: Path) -> tuple[object, Mapping[str, Any]]:
+    """The project's frame ratio and its accepted production profile, as far as readable."""
+    try:
+        project = json.loads(_read_project_input_bytes(root, PROJECT_FILE))
+    except (OSError, ValueError):
+        return None, {}
+    if not isinstance(project, Mapping):
+        return None, {}
+    frame = project.get("format")
+    authority = project.get("creator_authority")
+    profile = (
+        authority.get("production_profile") if isinstance(authority, Mapping) else None
+    )
+    choices = (
+        profile.get("choices")
+        if isinstance(profile, Mapping) and profile.get("status") == "accepted"
+        else None
+    )
+    return (
+        frame.get("aspect_ratio") if isinstance(frame, Mapping) else None,
+        choices if isinstance(choices, Mapping) else {},
+    )
+
+
+def _fixed_ratio(value: object) -> float | None:
+    """`9:16` or `1088x1920` as width / height; None for `adaptive`, `2K` and the like."""
+    match = (
+        re.fullmatch(r"\s*(\d+)\s*[:xX×*]\s*(\d+)\s*", value)
+        if isinstance(value, str)
+        else None
+    )
+    if match is None or not int(match.group(1)) or not int(match.group(2)):
+        return None
+    return int(match.group(1)) / int(match.group(2))
+
+
+def _entry_seconds(root: Path, job: Mapping[str, Any]) -> float | None:
+    """The one `- 时长：` the job's source entry declares, when it reads as seconds."""
+    source, entry = job.get("source"), job.get("source_entry")
+    if not isinstance(source, str) or not isinstance(entry, str):
+        return None
+    try:
+        section = _markdown_section(_read_project_markdown_text(root, source), entry)
+    except (OSError, ValueError):
+        return None
+    values = _field_values(section, "时长")
+    match = DURATION_FIELD_RE.fullmatch(values[0].strip()) if len(values) == 1 else None
+    return float(match.group(1)) if match else None
+
+
+def _spec_warnings(root: Path, job: Mapping[str, Any]) -> list[dict[str, str]]:
+    """What the creator cannot see, or would not expect, in the job about to be paid for."""
+    found: list[tuple[str, str]] = []
+    modality = job.get("modality")
+    project_ratio, choices = _project_choices(root)
+    model = _job_model(job)
+    routed_model = routed_model_id(model or "", _job_parameter(job, "route"))
+    if model is None:
+        target = choices.get("target_video_model")
+        found.append(
+            (
+                "model_from_environment",
+                "任务单没写型号，实际用哪个型号由运行环境决定，本预览看不到。"
+                + (
+                    f"本项目按 {target} 写提示词；"
+                    if modality == "video" and isinstance(target, str)
+                    else ""
+                )
+                + "请核对环境里设的型号，或写进 parameters.model 再确认",
+            )
+        )
+    elif (
+        _job_parameter(job, "output_format", "audio_format", "format") is None
+        and output_format_rule(routed_model) is None
+        and DIRECT_FORMAT_MODEL_RE.fullmatch(routed_model) is None
+        and not (modality == "video" and str(job["outputs"][0]).casefold().endswith(".mp4"))
+    ):
+        found.append(
+            (
+                "output_format_unknown",
+                f"不清楚 {model} 默认返回什么格式。返回的格式和输出文件"
+                f" {PurePosixPath(str(job['outputs'][0])).suffix} 对不上时，"
+                "付了钱也取不回来：先查该型号的说明，能指定格式就写进参数",
+            )
+        )
+    if modality == "video":
+        duration = _job_parameter(job, "duration")
+        declared = _entry_seconds(root, job)
+        if duration is None:
+            found.append(
+                (
+                    "duration_unset",
+                    "任务单没写时长 duration，出片秒数由接口默认值决定"
+                    + (
+                        f"；提示词条目写的是 {declared:g} 秒"
+                        if declared is not None
+                        else ""
+                    ),
+                )
+            )
+        elif (
+            declared is not None
+            and isinstance(duration, (int, float))
+            and duration not in (-1, declared)
+        ):
+            found.append(
+                (
+                    "duration_mismatch",
+                    f"任务单要 {duration:g} 秒，提示词条目写的是 {declared:g} 秒；"
+                    "短了会丢台词和反应停顿，请核对",
+                )
+            )
+        sound_off = _job_parameter(job, "generate_audio", "audio", "sound") is False
+        if sound_off and _has_role(job, AUDIO_REFERENCE_ROLE):
+            found.append(
+                ("sound_mismatch", "任务挂了角色音色参考，却关掉了声音，出来的片子没有对白")
+            )
+        elif sound_off and choices.get("audio_generation") == "same_pass":
+            found.append(
+                ("sound_mismatch", "本项目定的是音画同出，这条任务却关掉了声音，出来的是无声片")
+            )
+    # A character or scene board is free to use another frame than the film; a
+    # shot's own keyframe is not. A start frame decides the frame by itself.
+    if (modality == "video" and not _has_role(job, "first_frame", "start_frame")) or (
+        modality == "image" and str(job.get("source_entry") or "").startswith("SHOT-")
+    ):
+        frame = _job_parameter(job, "ratio", "aspect_ratio", "size")
+        width, height = _job_parameter(job, "width"), _job_parameter(job, "height")
+        if width is not None and height is not None:
+            frame = f"{width}x{height}"
+        wanted, asked = _fixed_ratio(project_ratio), _fixed_ratio(frame)
+        # Pixel sizes are rounded to the provider's step, so 1088x1920 is 9:16.
+        if wanted and asked and abs(asked / wanted - 1) > 0.02:
+            found.append(
+                (
+                    "frame_mismatch",
+                    f"任务单的画幅是 {frame}，本项目是 {project_ratio}；"
+                    "画幅不合的片子剪辑前要另行裁切或重出",
+                )
+            )
+    if (
+        modality == "tts"
+        and _job_parameter(job, "voice_id", "voice", "dialogue_turns", "dialogue") is None
+        and not _has_role(job, AUDIO_REFERENCE_ROLE)
+    ):
+        found.append(
+            (
+                "voice_unset",
+                "这条配音没写用哪个声线，接口可能用默认声线念；请按《视觉设定.md》登记的声线填写",
+            )
+        )
+    return [
+        {"code": code, "severity": "warning", "message": message}
+        for code, message in found
+    ]
+
+
 def _preview_warnings(root: Path, job: Mapping[str, Any]) -> list[dict[str, str]]:
     """Soft-gate advisory reminders for the Agent/creator to inspect before confirming."""
     warnings: list[dict[str, str]] = []
@@ -2128,6 +2323,20 @@ def _preview_warnings(root: Path, job: Mapping[str, Any]) -> list[dict[str, str]
                     ),
                 }
             )
+    job_id = str(job["job_id"])
+    waiting = _uncollected_provider_runs(root, job, _read_run_history(root, job_id))
+    if waiting:
+        numbers = "、".join(handle for _, handle in waiting)
+        warnings.append(
+            {
+                "code": "uncollected_provider_job",
+                "severity": "warning",
+                "message": (
+                    f"这条任务之前已经付费提交过（编号 {numbers}），成品还没取回："
+                    f"先运行 collect --job-id {job_id} 取回，再决定要不要重新付费"
+                ),
+            }
+        )
     source = job.get("source")
     if (
         job.get("modality") == "music"
@@ -2198,7 +2407,7 @@ def _preview_warnings(root: Path, job: Mapping[str, Any]) -> list[dict[str, str]
                         ),
                     }
                 )
-    return warnings
+    return warnings + _spec_warnings(root, job)
 
 
 def _preview(
@@ -2207,10 +2416,11 @@ def _preview(
     warnings: Sequence[Mapping[str, str]] = (),
 ) -> dict[str, Any]:
     confirmation = f"CONFIRM {job['job_id']} {str(job['fingerprint'])[:12]}"
-    return {
+    preview: dict[str, Any] = {
         "job_id": job["job_id"],
         "modality": job["modality"],
         "adapter": job["adapter"],
+        "model": _job_model(job) or MODEL_NOT_IN_JOB,
         "count": len(job["outputs"]),
         "prompt": job["prompt"],
         "source": job["source"],
@@ -2224,6 +2434,9 @@ def _preview(
         "state": "needs_confirmation",
         "warnings": [dict(item) for item in warnings],
     }
+    if job["reference_bindings"] and job["modality"] != "tts":
+        preview["prompt_note"] = REFERENCE_NOTE
+    return preview
 
 
 def confirm_job(root: Path, *, job_id: str, confirmation: str) -> dict[str, Any]:
@@ -2439,6 +2652,65 @@ def safe_error_detail(value: object) -> str | None:
 # END SHARED: error_detail
 
 
+# BEGIN SHARED: output_format
+# HiAPI models whose returned file type is known: the input field that selects
+# it, and the value for each file type. None means the default already returns
+# that type. A name ending in `/` or `-` is a prefix; any other is exact. An
+# `@route` with fields of its own is listed with its suffix, any other route
+# reads like the plain ID. A model that is not listed gets nothing derived and
+# `prepare` says so.
+_PNG_JPEG: dict[str, str | None] = {"png": "png", "jpeg": "jpeg"}
+_PNG_JPEG_WEBP: dict[str, str | None] = {**_PNG_JPEG, "webp": "webp"}
+_MP4_MOV: dict[str, str | None] = {"mp4": None, "mov": "mov"}
+_ELEVEN: dict[str, str | None] = {"mp3": None, "opus": "opus_48000_128"}
+OUTPUT_FORMAT_RULES: dict[str, tuple[str, dict[str, str | None]]] = {
+    "gpt-image-2.5-flare@pro": ("output_format", _PNG_JPEG_WEBP),
+    "gpt-image-2.5-sunburst@pro": ("output_format", _PNG_JPEG_WEBP),
+    "gpt-image-2.6-": ("output_format", _PNG_JPEG_WEBP),
+    "nano-banana-3": ("output_format", _PNG_JPEG_WEBP),
+    "seedream-5.5": ("output_format", _PNG_JPEG),
+    "hunyuan-image-3.0/": ("output_format", _PNG_JPEG),
+    "qwen-image-3.0/": ("output_format", _PNG_JPEG),
+    "qwen-image-3.0-pro/": ("output_format", _PNG_JPEG),
+    "seedance-2.5/": ("output_format", _MP4_MOV),
+    "seedance-2.5-flash/": ("output_format", _MP4_MOV),
+    "seedance-2.6/": ("output_format", _MP4_MOV),
+    "seedance-2.6-flash/": ("output_format", _MP4_MOV),
+    "minimax-music-1.5": ("audio_format", {"mp3": "mp3", "wav": "wav"}),
+    "minimax-music-2.6": ("audio_format", {"mp3": "mp3", "wav": "wav"}),
+    "eleven-v4": ("output_format", _ELEVEN),
+    "eleven-v4-turbo": ("output_format", _ELEVEN),
+    "qwen-audio-3.0-": ("format", {"mp3": "mp3", "wav": "wav", "opus": "opus"}),
+}
+
+
+def routed_model_id(model: str, route: object) -> str:
+    """The lower-case ID with its `@route`, whether the route is in the ID or beside it."""
+    name = model.strip().casefold()
+    beside = route.strip().casefold() if isinstance(route, str) else ""
+    return name if "@" in name or beside in {"", "default"} else f"{name}@{beside}"
+
+
+def output_format_rule(model: str) -> tuple[str, dict[str, str | None]] | None:
+    """The `(field, {file type: value})` rule of one model ID, or None when unknown."""
+    name = model.casefold()
+    exact = OUTPUT_FORMAT_RULES.get(name)
+    if exact is not None:
+        return exact
+    name = name.split("@", 1)[0]
+    for key, rule in OUTPUT_FORMAT_RULES.items():
+        if name == key or (key.endswith(("/", "-")) and name.startswith(key)):
+            return rule
+    return None
+
+
+def output_file_type(path: str) -> str:
+    """`a/b.JPG` -> `jpeg`: the file type a target path asks for."""
+    suffix = path.rsplit(".", 1)[-1].casefold()
+    return "jpeg" if suffix == "jpg" else suffix
+# END SHARED: output_format
+
+
 def _safe_error_detail(value: object) -> str | None:
     return safe_error_detail(value)
 
@@ -2507,6 +2779,7 @@ def _parse_public_adapter_error(
         "retryable",
         "submitted",
         "detail",
+        "task_finished",
     }:
         return fallback
     provider = error.get("provider")
@@ -2554,7 +2827,43 @@ def _parse_public_adapter_error(
         safe_detail = _safe_error_detail(detail)
         if safe_detail is not None:
             result["detail"] = safe_detail
+    task_finished = error.get("task_finished")
+    if task_finished is not None:
+        if not isinstance(task_finished, bool):
+            return fallback
+        result["task_finished"] = task_finished
     return result
+
+
+def _provider_ended_task(public_error: object) -> bool:
+    """True when the provider said the task failed for good: nothing is left to collect."""
+    return isinstance(public_error, Mapping) and public_error.get("task_finished") is True
+
+
+def _ended_task_message(provider_job_id: str, public_error: Mapping[str, Any]) -> str:
+    reason = str(public_error.get("detail") or public_error.get("code")).rstrip("。.")
+    return (
+        f"任务已提交（编号 {provider_job_id}），平台判定生成失败：{reason}。"
+        "没有成品可取，处理原因后再重新确认"
+    )
+
+
+FAILURE_REASONS = {
+    "authentication": "平台不认这把密钥",
+    "configuration": "本机配置有问题",
+    "invalid_request": "平台没有接受这次请求",
+    "network": "网络中断",
+    "permission": "平台拒绝了这次访问",
+    "rate_limit": "请求太频繁",
+    "server": "平台服务出错",
+    "timeout": "等待超时",
+}
+
+
+def _failure_reason(public_error: Mapping[str, Any]) -> str:
+    """What went wrong, for the creator; a missing detail falls back to the code."""
+    label = FAILURE_REASONS.get(str(public_error.get("category")), "平台返回的内容用不了")
+    return f"{label}：{public_error.get('detail') or public_error.get('code')}"
 
 
 def _confirmation_note(consumes_confirmation: bool) -> str:
@@ -2863,6 +3172,29 @@ def _active_run(root: Path, job_id: str) -> dict[str, Any] | None:
     return running[-1] if running else None
 
 
+def _read_handle_document(root: Path, job_id: str, run_id: str) -> Mapping[str, Any]:
+    try:
+        document = _metadata_read_json(
+            root, ("handles", _job_key(job_id)), f"{run_id}.json",
+            maximum=MAX_RUN_RECORD_BYTES,
+        )
+    except (FileNotFoundError, ValueError, json.JSONDecodeError):
+        return {}
+    return document if isinstance(document, Mapping) else {}
+
+
+def _submitted_model(*candidates: object) -> str | None:
+    """The first model ID an adapter reported for the request it really sent.
+
+    Evidence only: an unreadable value is dropped, never a reason to fail a
+    generation that is already paid for.
+    """
+    for value in candidates:
+        if isinstance(value, str) and MODEL_ID_RE.fullmatch(value) is not None:
+            return value
+    return None
+
+
 def _read_provider_handle(root: Path, job_id: str, run_id: str) -> str | None:
     """The provider job id an adapter recorded before it started polling.
 
@@ -2875,19 +3207,42 @@ def _read_provider_handle(root: Path, job_id: str, run_id: str) -> str | None:
     outlives the process that created it.
     """
 
-    try:
-        document = _metadata_read_json(
-            root, ("handles", _job_key(job_id)), f"{run_id}.json",
-            maximum=MAX_RUN_RECORD_BYTES,
-        )
-    except (FileNotFoundError, ValueError, json.JSONDecodeError):
-        return None
-    if not isinstance(document, Mapping):
-        return None
-    value = document.get("provider_job_id")
+    value = _read_handle_document(root, job_id, run_id).get("provider_job_id")
     if isinstance(value, str) and PUBLIC_ERROR_TOKEN_RE.fullmatch(value) is not None:
         return value
     return None
+
+
+def _uncollected_provider_runs(
+    root: Path, job: Mapping[str, Any], history: Sequence[dict[str, Any]]
+) -> list[tuple[dict[str, Any], str]]:
+    """Attempts at this exact job whose paid task may still have a file to fetch.
+
+    In history order. An attempt is settled by a later success, or by the
+    provider ending its task (`collected`).
+    """
+    waiting: list[tuple[dict[str, Any], str]] = []
+    for run in history:
+        if run["fingerprint"] != job["fingerprint"]:
+            continue
+        if run["status"] == "succeeded":
+            waiting = []
+            continue
+        if run.get("collected") is True:
+            continue
+        handle = run.get("provider_job_id") or _read_provider_handle(
+            root, str(job["job_id"]), str(run["run_id"])
+        )
+        if handle:
+            waiting.append((run, str(handle)))
+    return waiting
+
+
+def _collect_was_answered(run: Mapping[str, Any]) -> bool:
+    """True when an earlier `collect` reached the provider and still got no file."""
+    error = run.get("error")
+    answer = error.get("adapter_error") if isinstance(error, Mapping) else None
+    return isinstance(answer, Mapping) and answer.get("submitted") is not False
 
 
 def _handle_metadata_path(root: Path, job_id: str, run_id: str) -> Path:
@@ -3013,10 +3368,17 @@ def run_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, Any]:
                     and PUBLIC_ERROR_TOKEN_RE.fullmatch(provider_job_id) is not None
                 ):
                     run["provider_job_id"] = provider_job_id
+                model = _submitted_model(
+                    response.get("model"),
+                    _read_handle_document(root, job_id, run_id).get("model"),
+                )
+                if model is not None:
+                    run["model"] = model
                 _write_run(root, job_id, run)
         except Exception as exc:
             already_succeeded = False
             unsubmitted_preflight = False
+            orphan: str | None = None
             public_error = (
                 exc.public_error
                 if isinstance(exc, AdapterError) and exc.public_error is not None
@@ -3059,6 +3421,14 @@ def run_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, Any]:
                         # say "collect this" instead of the creator paying twice.
                         if orphan is not None:
                             run["provider_job_id"] = orphan
+                            model = _submitted_model(
+                                _read_handle_document(root, job_id, run_id).get("model")
+                            )
+                            if model is not None:
+                                run["model"] = model
+                            # Already settled, the way a failed `collect` settles it.
+                            if _provider_ended_task(public_error):
+                                run["collected"] = True
                         _write_run(root, job_id, run)
             if not already_succeeded and unsubmitted_preflight:
                 detail = public_error.get("detail") if public_error else None
@@ -3068,6 +3438,18 @@ def run_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, Any]:
                     f"confirmation remains valid{reason}",
                     public_error=public_error,
                 ) from exc
+            if orphan is not None and isinstance(exc, AdapterError):
+                if public_error is not None and _provider_ended_task(public_error):
+                    raise AdapterError(
+                        _ended_task_message(orphan, public_error),
+                        public_error=public_error,
+                    ) from exc
+                reason = f"；{_failure_reason(public_error)}" if public_error else ""
+                raise AdapterError(
+                    f"任务已提交（编号 {orphan}），成品可能已经生成：先运行 collect 取回，"
+                    f"不要重新确认付费（{exc}{reason}）",
+                    public_error=public_error,
+                ) from exc
             raise
     result: dict[str, Any] = {
         "job_id": job_id,
@@ -3075,6 +3457,8 @@ def run_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, Any]:
         "state": "succeeded",
         "outputs": run["outputs"],
     }
+    if "model" in run:
+        result["model"] = run["model"]
     if command_warnings:
         result["warnings"] = command_warnings
     return result
@@ -3109,24 +3493,10 @@ def collect_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, A
             command, timeout, _, _ = _load_adapter(
                 adapter_config, str(job["adapter"]), root
             )
-            current = [
-                run
-                for run in _read_run_history(root, job_id)
-                if run.get("fingerprint") == job.get("fingerprint")
-            ]
-            target_run = None
-            for run in reversed(current):
-                if run.get("status") == "succeeded" or (
-                    run.get("status") == "failed" and run.get("collected") is True
-                ):
-                    break
-                handle = run.get("provider_job_id") or _read_provider_handle(
-                    root, job_id, str(run["run_id"])
-                )
-                if handle:
-                    target_run = (run, handle)
-                    break
-            if target_run is None:
+            waiting = _uncollected_provider_runs(
+                root, job, _read_run_history(root, job_id)
+            )
+            if not waiting:
                 raise RuntimeError(
                     "no unfinished attempt of this job carries a provider job id; "
                     "there is nothing to collect"
@@ -3138,7 +3508,10 @@ def collect_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, A
                         raise FileExistsError(
                             f"output exists and overwrite is false: {output}"
                         )
-            run, provider_job_id = target_run
+            # The newest task first. One the provider already failed to hand over
+            # goes to the back, so it cannot stand in front of an earlier one.
+            fresh = [item for item in waiting if not _collect_was_answered(item[0])]
+            run, provider_job_id = fresh[-1] if fresh else waiting[0]
 
         payload = {key: job[key] for key in ALLOWED_JOB_KEYS if key in job}
         payload.update(
@@ -3153,10 +3526,13 @@ def collect_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, A
                 command, timeout, payload, root, consumes_confirmation=False
             )
         except AdapterError as exc:
-            if (
-                isinstance(exc.public_error, dict)
-                and exc.public_error.get("retryable") is False
+            ended = _provider_ended_task(exc.public_error)
+            if isinstance(exc.public_error, dict) and (
+                ended or exc.public_error.get("retryable") is False
             ):
+                # The attempt is over either way, but only the provider's own
+                # verdict settles the task. A missing key, a refused query or a
+                # broken download says nothing about a task already paid for.
                 with _project_lock(root):
                     if _run_status(root, job_id, str(run["run_id"])) in {
                         "running",
@@ -3166,13 +3542,24 @@ def collect_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, A
                         failed_run["status"] = "failed"
                         failed_run["finished_at"] = utc_now()
                         failed_run["provider_job_id"] = provider_job_id
-                        failed_run["collected"] = True
+                        if ended:
+                            failed_run["collected"] = True
                         failed_run["error"] = {
                             "message": str(exc),
                             "adapter_error": exc.public_error,
                         }
                         _write_run(root, job_id, failed_run)
-            raise
+            if ended and exc.public_error is not None:
+                raise AdapterError(
+                    _ended_task_message(provider_job_id, exc.public_error),
+                    public_error=exc.public_error,
+                ) from exc
+            reason = _failure_reason(exc.public_error) if exc.public_error else str(exc)
+            raise AdapterError(
+                f"这次没有取回任务 {provider_job_id}（{reason}）。平台没有说它失败，"
+                "处理好原因后再运行 collect，不要重新确认付费",
+                public_error=exc.public_error,
+            ) from exc
         adapter_outputs = _validate_adapter_outputs(
             job, response, output_root, consumes_confirmation=False
         )
@@ -3206,6 +3593,13 @@ def collect_job(root: Path, *, job_id: str, adapter_config: Path) -> dict[str, A
             collected["outputs"] = written
             collected["provider_job_id"] = provider_job_id
             collected["collected"] = True
+            model = _submitted_model(
+                run.get("model"),
+                _read_handle_document(root, job_id, str(run["run_id"])).get("model"),
+                response.get("model"),
+            )
+            if model is not None:
+                collected["model"] = model
             collected.pop("error", None)
             _write_run(root, job_id, collected)
     return {
@@ -3389,35 +3783,7 @@ def audit_project(root: Path) -> dict[str, Any]:
             for index, run in enumerate(current_completed)
             if run["status"] == "failed"
         ]
-        last_succeeded_index = max(succeeded_indexes) if succeeded_indexes else -1
-        for index, run in enumerate(current_completed):
-            if (
-                run.get("status") == "succeeded"
-                or run.get("collected") is True
-                or index < last_succeeded_index
-            ):
-                continue
-            handle = run.get("provider_job_id") or _read_provider_handle(
-                root, job_id, str(run["run_id"])
-            )
-            if not handle:
-                continue
-            problems.append(
-                {
-                    "code": "orphaned_provider_job",
-                    "job_id": job_id,
-                    "run_id": run["run_id"],
-                    "provider_job_id": handle,
-                    "action": "collect_before_retry",
-                    "note": "status 为 running 时它可能仍在正常轮询；collect 会先确认再写",
-                }
-            )
-        for run in current_running:
-            handle = run.get("provider_job_id") or _read_provider_handle(
-                root, job_id, str(run["run_id"])
-            )
-            if not handle:
-                continue
+        for run, handle in _uncollected_provider_runs(root, job, history):
             problems.append(
                 {
                     "code": "orphaned_provider_job",
@@ -3593,6 +3959,7 @@ def _job_spec_summary(job: Mapping[str, Any]) -> dict[str, Any]:
         "job_id": job["job_id"],
         "modality": job["modality"],
         "adapter": job["adapter"],
+        "model": _job_model(job) or MODEL_NOT_IN_JOB,
         "source_entry": job["source_entry"],
         "count": len(job["outputs"]),
         "outputs": list(job["outputs"]),
@@ -3600,9 +3967,29 @@ def _job_spec_summary(job: Mapping[str, Any]) -> dict[str, Any]:
         "confirmation": f"CONFIRM {job['job_id']} {str(job['fingerprint'])[:12]}",
     }
     if isinstance(params, Mapping):
-        for key in ("model", "duration", "ratio", "resolution", "size", "width", "height"):
+        for key in ("duration", "ratio", "resolution", "size", "width", "height"):
             if key in params:
                 summary[key] = params[key]
+        # Everything the code confirms, `input` included: a field left out here
+        # is one the creator pays for without having seen it.
+        summary["parameters"] = dict(params)
+    if job["modality"] == "video":
+        unset = [
+            key for key in ("duration", "resolution") if _job_parameter(job, key) is None
+        ]
+        if unset:
+            summary["left_to_provider_default"] = unset
+    if job["reference_bindings"]:
+        summary["references"] = [
+            {
+                key: binding[key]
+                for key in ("label", "role", "character", "path")
+                if key in binding
+            }
+            for binding in job["reference_bindings"]
+        ]
+    elif job["references"]:
+        summary["references"] = [{"path": path} for path in job["references"]]
     return summary
 
 
@@ -3675,17 +4062,21 @@ def prepare_batch(
         for job in jobs
         for warning in _preview_warnings(root, job)
     ]
-    return {
+    result = {
         "batch_id": resolved_batch_id,
         "job_count": len(jobs),
         "output_count": len(all_outputs),
         "adapters": adapters,
+        "models": sorted({_job_model(job) or MODEL_NOT_IN_JOB for job in jobs}),
         "jobs": [_job_spec_summary(job) for job in jobs],
         "outputs": all_outputs,
         "confirmation": f"CONFIRM BATCH {resolved_batch_id} {batch_fingerprint[:12]}",
         "state": "needs_confirmation",
         "warnings": batch_warnings,
     }
+    if any(job["reference_bindings"] and job["modality"] != "tts" for job in jobs):
+        result["prompt_note"] = REFERENCE_NOTE
+    return result
 
 
 def _read_batch(root: Path, batch_id: str) -> dict[str, Any]:

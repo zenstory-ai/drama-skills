@@ -22,14 +22,14 @@ import threading
 import time
 import uuid
 import webbrowser
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import Any, BinaryIO, Union
-from urllib.parse import parse_qs, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 # Creators run these scripts on whatever interpreter their machine provides, so
@@ -77,6 +77,8 @@ MEDIA_TYPES = {
     ".flac": "audio/flac",
     ".opus": "audio/ogg",
 }
+# The preview sheets `verify` of the edit stage leaves beside the film.
+SEAM_SHEET_RE = re.compile(r"切点预览-([0-9]+)\.jpg")
 DEFAULT_MAX_DEPTH = 8
 DEFAULT_MAX_NODES = 2_000
 SKIPPED_DIRECTORIES = frozenset(
@@ -89,7 +91,9 @@ REQUEST_OVERHEAD_BYTES = 64 * 1024
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 SESSION_SCHEMA = "1.0"
 SESSION_RELATIVE = PurePosixPath(".short-drama/dashboard.json")
+WINDOWS = os.name == "nt"
 SESSION_LOCK_SUFFIX = ".lock"
+DEFAULT_PORT = 8765
 DETACH_TIMEOUT_SECONDS = 20.0
 STOP_TIMEOUT_SECONDS = 10.0
 STATIC_ROOT = SKILL_ROOT / "assets/dashboard"
@@ -182,6 +186,93 @@ def _version(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _stamp(details: os.stat_result) -> str:
+    """One version of a media file. A browser keeps playing what it loaded from
+    an address, so the address of a replaced file has to change."""
+
+    return f"{details.st_mtime_ns}-{details.st_size}"
+
+
+def _movie_facts(handle: BinaryIO, size: int) -> dict[str, Any]:
+    """What an mp4/mov says of itself: ``sound`` (has it a sound track), ``shape`` (width, height as shown), ``seconds``.
+
+    Each is None when the file does not say. Only box headers are read, and a
+    bounded number of them; nothing is decoded.
+    """
+
+    facts: dict[str, Any] = {"sound": None, "shape": None, "seconds": None}
+    left = 4096
+
+    def boxes(start: int, end: int) -> Iterator[tuple[bytes, int, int]]:
+        nonlocal left
+        while start + 8 <= end and left > 0:
+            left -= 1
+            handle.seek(start)
+            head = handle.read(16)
+            length, kind, body = int.from_bytes(head[:4], "big"), head[4:8], start + 8
+            if length == 1:
+                length, body = int.from_bytes(head[8:16], "big"), start + 16
+            elif length == 0:
+                length = end - start
+            if length < body - start or start + length > end:
+                raise ValueError("box runs past what holds it")
+            yield kind, body, start + length
+            start += length
+
+    def shape(body: int) -> list[float] | None:
+        """Track header: the size ends it, after the matrix that may turn the picture on its side."""
+
+        handle.seek(body)
+        head = handle.read(96)
+        at = 52 if head[:1] == b"\x01" else 40
+        cells = [int.from_bytes(head[i:i + 4], "big", signed=True) for i in range(at, at + 44, 4)]
+        width, height = cells[9] / 65536, cells[10] / 65536
+        if width <= 0 or height <= 0:
+            return None
+        return [height, width] if cells[0] == 0 == cells[4] and cells[1] else [width, height]
+
+    def length(body: int) -> float | None:
+        """Movie header: a time scale and a duration, after two dates; version 1 writes the long numbers in 8 bytes."""
+
+        handle.seek(body)
+        head = handle.read(32)
+        at, wide = (20, 8) if head[:1] == b"\x01" else (12, 4)
+        scale, units = int.from_bytes(head[at:at + 4], "big"), int.from_bytes(head[at + 4:at + 4 + wide], "big")
+        # All ones is how a muxer writes that it does not know.
+        return round(units / scale, 3) if scale and 0 < units < (1 << 8 * wide) - 1 else None
+
+    try:
+        kinds: list[bytes] = []
+        for top, start, end in boxes(0, size):
+            if top != b"moov":
+                continue
+            for kind, track, track_end in boxes(start, end):
+                if kind == b"mvhd":
+                    facts["seconds"] = length(track)
+                if kind != b"trak":
+                    continue
+                shown, handler = None, b""
+                for inner, body, body_end in boxes(track, track_end):
+                    if inner == b"tkhd":
+                        shown = shape(body)
+                    elif inner == b"mdia":
+                        for media, content, _ in boxes(body, body_end):
+                            if media == b"hdlr":
+                                handle.seek(content + 8)
+                                handler = handle.read(4)
+                kinds.append(handler)
+                if handler == b"vide" and facts["shape"] is None:
+                    facts["shape"] = shown
+        # A file cut off or stranger than this reader says nothing, rather than "no sound".
+        if b"soun" in kinds:
+            facts["sound"] = True
+        elif b"vide" in kinds and b"" not in kinds and left > 0:
+            facts["sound"] = False
+    except (OSError, ValueError, IndexError):
+        pass
+    return facts
+
+
 def _validate_structured_text(path: PurePosixPath, content: str) -> None:
     suffix = path.suffix.casefold()
     if suffix == ".json":
@@ -217,6 +308,12 @@ def _is_link_or_reparse(details: os.stat_result) -> bool:
     attributes = getattr(details, "st_file_attributes", 0)
     reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
     return stat.S_ISLNK(details.st_mode) or bool(attributes & reparse_flag)
+
+
+def _is_working_file(name: str) -> bool:
+    """A dotfile: what a tool is still writing (the film mid-render) or a system leaves behind."""
+
+    return name.startswith(".")
 
 
 def _entry_is_link(entry: os.DirEntry[str]) -> bool:
@@ -532,6 +629,10 @@ class ProjectStore:
             )
         self._workspace = self.backend.open_root(workspace)
         self._write_lock = threading.Lock()
+        # (project, path) -> (size, mtime_ns, sha256) of render sources read so far.
+        self._source_hashes: dict[tuple[str, str], tuple[int, int, str]] = {}
+        # (project, path) -> (stamp, what the file says of itself) of videos on the film page.
+        self._movies: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
 
     def close(self) -> None:
         self._workspace.close()
@@ -547,7 +648,12 @@ class ProjectStore:
         depth_truncated = False
         node_truncated = False
 
-        def walk(directory: Directory, parts: tuple[str, ...], depth: int) -> None:
+        def walk(
+            directory: Directory,
+            parts: tuple[str, ...],
+            depth: int,
+            skill_assets: bool = False,
+        ) -> None:
             nonlocal depth_truncated, node_truncated, nodes
             if nodes >= self.max_nodes:
                 return
@@ -564,6 +670,10 @@ class ProjectStore:
                     entry.is_dir(follow_symlinks=False)
                     and entry.name.casefold() in SKIPPED_DIRECTORIES
                 ):
+                    continue
+                if skill_assets and entry.name == "project-template":
+                    # The blank project a skill installed in this workspace
+                    # copies from. It is part of the skill, not a drama.
                     continue
                 if nodes >= self.max_nodes:
                     node_truncated = True
@@ -601,7 +711,13 @@ class ProjectStore:
                 except OSError:
                     continue
                 try:
-                    walk(child, (*parts, entry.name), depth + 1)
+                    walk(
+                        child,
+                        (*parts, entry.name),
+                        depth + 1,
+                        entry.name == "assets"
+                        and any(item.name == "SKILL.md" for item in entries),
+                    )
                 finally:
                     child.close()
 
@@ -673,12 +789,16 @@ class ProjectStore:
 
     @staticmethod
     def _safe_relative(relative: str) -> PurePosixPath:
-        raw = unquote(relative).replace("\\", "/")
+        # Every path arrives decoded: a percent sign left in it belongs to the file's name.
+        raw = relative.replace("\\", "/")
         pure = PurePosixPath(raw)
         if (
             not raw
             or pure.is_absolute()
             or any(part in ("", ".", "..") for part in pure.parts)
+            # There "C:" names a drive, and joining it leaves the project; "a:b" is a
+            # stream of a. No Windows file name holds a colon, so nothing real is refused.
+            or (WINDOWS and ":" in raw)
         ):
             raise DashboardError(HTTPStatus.BAD_REQUEST, "unsafe project-relative path")
         # Run state and the dashboard session live here; no document may point the page at them.
@@ -732,6 +852,8 @@ class ProjectStore:
                 relative = "/".join((*parts, entry.name))
                 if parts == () and entry.name.casefold() == ".short-drama":
                     continue
+                if _is_working_file(entry.name) and not entry.is_dir(follow_symlinks=False):
+                    continue
                 if nodes >= self.max_nodes:
                     node_truncated = True
                     break
@@ -763,9 +885,10 @@ class ProjectStore:
                 if suffix not in TEXT_EXTENSIONS and suffix not in MEDIA_EXTENSIONS:
                     continue
                 try:
-                    size = entry.stat(follow_symlinks=False).st_size
+                    details = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
+                size = details.st_size
                 limit = (
                     self.max_file_bytes
                     if suffix in TEXT_EXTENSIONS
@@ -782,6 +905,7 @@ class ProjectStore:
                         "path": relative,
                         "type": "text" if suffix in TEXT_EXTENSIONS else "media",
                         "size": size,
+                        "mtime": details.st_mtime_ns // 1_000_000,
                         "oversize": size > limit,
                         "writable": suffix in TEXT_EXTENSIONS
                         and not self._is_protected(PurePosixPath(relative)),
@@ -1061,8 +1185,11 @@ class ProjectStore:
     ) -> dict[str, Any]:
         """Lightweight content/stat fingerprint for silent incremental polling."""
         with self._pinned_project(project_id) as (directory, _root):
-            nodes = 0
+            # Each top folder, and every folder of an episode, has its own node limit:
+            # one large folder must not hide what changes elsewhere.
+            nodes: dict[tuple[str, ...], int] = {}
             all_records: list[str] = []
+            shared_records: list[str] = []
             episode_buckets: dict[str, list[str]] = {}
             manifest_token = ""
 
@@ -1083,10 +1210,19 @@ class ProjectStore:
                 episode_buckets.setdefault(ep_id, []).append(entry_record)
 
             def scan(parent: Directory, parts: tuple[str, ...], depth: int) -> None:
-                nonlocal nodes, manifest_token
+                nonlocal manifest_token
+                part = parts if parts[:1] and parts[0] in EPISODE_ROOTS else parts[:1]
+
+                def order(entry: os.DirEntry[str]) -> tuple[int, str]:
+                    # Pictures last: frames taken from footage come by the thousand.
+                    if entry.is_dir(follow_symlinks=False):
+                        return 1, entry.name.casefold()
+                    kind = MEDIA_TYPES.get(PurePosixPath(entry.name).suffix.casefold(), "")
+                    return 2 if kind.startswith("image/") else 0, entry.name.casefold()
+
                 try:
                     with parent.scandir() as iterator:
-                        entries = sorted(iterator, key=lambda item: item.name.casefold())
+                        entries = sorted(iterator, key=order)
                 except OSError:
                     return
                 for entry in entries:
@@ -1097,9 +1233,11 @@ class ProjectStore:
                         continue
                     if parts == () and entry.name.casefold() == ".short-drama":
                         continue
-                    if nodes >= self.max_nodes:
+                    if _is_working_file(entry.name) and not is_dir:
+                        continue
+                    if nodes.get(part, 0) >= self.max_nodes:
                         break
-                    nodes += 1
+                    nodes[part] = nodes.get(part, 0) + 1
                     rel = "/".join((*parts, entry.name))
                     if is_dir:
                         all_records.append(f"d:{rel}")
@@ -1133,6 +1271,8 @@ class ProjectStore:
                         match = re.fullmatch(r"(.+)-审查\.md", entry.name)
                         if match and views.EPISODE_ID_RE.fullmatch(match.group(1)):
                             record_episode(match.group(1), rec)
+                    else:
+                        shared_records.append(rec)
 
             scan(directory, (), 0)
             episodes_rev: dict[str, str] = {}
@@ -1154,6 +1294,8 @@ class ProjectStore:
                 "projectRevision": project_rev,
                 "episodes": episodes_rev,
                 "filesRevision": files_rev,
+                # Files no episode owns, which any of them may name.
+                "sharedRevision": hashlib.sha256("\n".join(shared_records).encode("utf-8")).hexdigest()[:16],
             }
             if file_path:
                 file_ver: str | None = None
@@ -1193,6 +1335,20 @@ class ProjectStore:
             return data.decode("utf-8"), None
         except UnicodeDecodeError:
             return None, f"{pure.name} 不是 UTF-8 文本。"
+
+    def _file_stamp(self, directory: Directory, relative: str) -> str | None:
+        """Which file is at a path now, for its media address; None when none can be opened there."""
+
+        try:
+            with _open_parent_directory(directory, self._safe_relative(relative)) as (parent, name):
+                descriptor = parent.open_regular(name, os.O_RDONLY)
+        except (DashboardError, OSError):
+            return None
+        try:
+            details = os.fstat(descriptor)
+        finally:
+            os.close(descriptor)
+        return _stamp(details) if stat.S_ISREG(details.st_mode) else None
 
     def _media_available(self, directory: Directory, relative: str) -> bool:
         try:
@@ -1302,37 +1458,283 @@ class ProjectStore:
                 unreadable.append(problem)
         parsed = views.read_episode(episode, texts, review_text)
         parsed["problems"] = unreadable + parsed["problems"]
+        parsed["notices"] = views.reading_notices(
+            episode, parsed["problems"], views.unnamed_entries(parsed)
+        )
         parsed["hasReviewText"] = review_text is not None
         return parsed, paths, unreadable
 
     def _episode_media(
-        self, directory: Directory, root: str, episode: str, parsed: dict[str, Any]
+        self, directory: Directory, project_id: str, root: str, episode: str, parsed: dict[str, Any]
     ) -> dict[str, Any]:
         """Media the documents bind, and only those that are really there.
 
         A thumbnail is the shot's own 起始帧 REF; a clip is a cut list 来源 line;
-        the film is what the edit stage renders. Nothing is matched by filename.
+        the film is what the edit stage renders. Nothing is matched by filename:
+        footage no 来源 names is ``loose``.
         """
+
+        base = f"{root}/{episode}"
+        stamps: dict[str, str] = {}
+
+        def note(path: str) -> bool:
+            stamp = self._file_stamp(directory, path)
+            if stamp is not None:
+                stamps[path] = stamp
+            return stamp is not None
+
+        def footage(media: str) -> str | None:
+            # The edit tool resolves a 来源 against the episode first, then the
+            # project root; the dashboard finds the same file it would cut.
+            tried = (PurePosixPath(path).as_posix() for path in (f"{base}/{media}", media))
+            return next(filter(note, tried), None)
 
         frames: dict[str, str] = {}
         for shot in (parsed.get("board") or {}).get("shots", []):
+            for slot in shot["refs"]:
+                if slot.get("path"):
+                    note(slot["path"])
             path = views.start_frame(shot)
             if path and self._media_available(directory, path):
                 frames[shot["id"]] = path
+        cut_list = parsed.get("cutlist") or {}
         clips: dict[str, str] = {}
-        for cut in (parsed.get("cutlist") or {}).get("cuts", []):
-            # The edit tool resolves a 来源 against the episode first, then the
-            # project root; the dashboard finds the same file it would cut.
-            for candidate in (f"{root}/{episode}/{cut['media']}", cut["media"]):
-                if self._media_available(directory, candidate):
-                    clips[cut["id"]] = candidate
-                    break
-        film = f"{root}/{episode}/{views.FILM}"
+        for cut in cut_list.get("cuts", []):
+            found = footage(cut["media"])
+            if found is not None and self._media_available(directory, found):
+                clips[cut["id"]] = found
+        takes, more = self._takes(directory, base, cut_list, footage, note)
+        film = f"{base}/{views.FILM}"
+        has_film = self._media_available(directory, film) and note(film)
+        numbered = sorted(
+            (int(match.group(1)), path)
+            for path in self._files_below(
+                directory, str(PurePosixPath(film).parent), nested=False,
+                keep=lambda path: SEAM_SHEET_RE.fullmatch(PurePosixPath(path).name) is not None,
+            )[0]
+            for match in [SEAM_SHEET_RE.fullmatch(PurePosixPath(path).name)]
+            if match
+        )
+        seams = [path for _, path in numbered if note(path)]
+        previous = f"{base}/{views.PREVIOUS_FILM}"
+        has_previous = self._media_available(directory, previous) and note(previous)
+        shown = {*clips.values(), *([film] if has_film else []), *([previous] if has_previous else [])}
+        movies = {
+            path: self._movie(directory, project_id, path, stamps[path])
+            for path in shown if MEDIA_TYPES[PurePosixPath(path).suffix.casefold()].startswith("video/")
+        }
         return {
             "frames": frames,
             "clips": clips,
-            "film": film if self._media_available(directory, film) else None,
+            "film": film if has_film else None,
+            "seams": seams,
+            # A sheet older than the film shows the cuts of the film before it.
+            "seamsStale": has_film and any(
+                int(stamps[path].split("-")[0]) < int(stamps[film].split("-")[0]) for path in seams
+            ),
+            "loose": [
+                take["path"] for take in takes
+                if not take["cuts"] and take["path"].startswith(f"{base}/制作成果/videos/")
+            ],
+            "takes": takes,
+            # The episode has more videos than are listed.
+            "moreTakes": more,
+            # What the files say of themselves; one that does not say is not in here.
+            "sound": {path: facts["sound"] for path, facts in movies.items() if facts["sound"] is not None},
+            "shapes": {path: facts["shape"] for path, facts in movies.items() if facts["shape"]},
+            # The film the latest render replaced, and what changed since it.
+            "previous": self._previous_film(directory, base) if has_film and has_previous else None,
+            # Every file above and every reference picture that is there now.
+            "stamps": stamps,
         }
+
+    def _takes(
+        self, directory: Directory, base: str, cut_list: dict[str, Any],
+        footage: Callable[[str], str | None], note: Callable[[str], bool],
+    ) -> tuple[list[dict[str, Any]], bool]:
+        """Every video a creator can put beside another, with the cuts that use it, and whether there are more.
+
+        Footage the cut list names comes first, in film order. What render wrote
+        is not footage. A file no 来源 names has no cuts, whatever it is called.
+        """
+
+        used: dict[str, list[str]] = {}
+        for cut in (*cut_list.get("cuts", []), *cut_list.get("skipped", [])):
+            found = footage(cut["media"])
+            if found is not None:
+                used.setdefault(found, []).append(cut["id"])
+        rendered = f"{base}/{PurePosixPath(views.FILM).parent}/"
+
+        def is_take(path: str) -> bool:
+            kind = MEDIA_TYPES.get(PurePosixPath(path).suffix.casefold(), "")
+            return kind.startswith("video/") and not path.startswith(rendered)
+
+        below, more = self._files_below(directory, base, keep=is_take)
+        return [
+            {"path": path, "cuts": used.get(path, [])}
+            for path in dict.fromkeys([*filter(is_take, used), *below])
+            if self._media_available(directory, path) and note(path)
+        ], more
+
+    def _movie(self, directory: Directory, project_id: str, path: str, stamp: str) -> dict[str, Any]:
+        known, facts = self._movies.get((project_id, path), ("", {}))
+        if known != stamp:
+            try:
+                handle, _, size = self._open_media(directory, PurePosixPath(path))
+            except DashboardError:
+                return {"sound": None, "shape": None, "seconds": None}
+            with handle:
+                facts = _movie_facts(handle, size)
+            self._movies[(project_id, path)] = (stamp, facts)
+        return facts
+
+    def _film_record(self, directory: Directory, record: str, film: str) -> dict[str, Any]:
+        """What a film's own record says it is; the plain defaults when it has none that fits."""
+
+        found = {"partial": False, "subtitles": True, "cuts": None}
+        text, _ = self._read_document(directory, record)
+        try:
+            handle, _, size = self._open_media(directory, PurePosixPath(film))
+        except DashboardError:
+            return found
+        handle.close()
+        try:
+            read = json.loads(text or "")
+        except (ValueError, RecursionError):
+            return found
+        # A record of another file says nothing about this one.
+        if not isinstance(read, dict) or read.get("version") != 1 or read.get("film_size") != size:
+            return found
+        return {
+            "partial": read.get("partial") is True,
+            "subtitles": read.get("subtitles_burned") is not False,
+            "cuts": views.record_cuts(read),
+        }
+
+    def _previous_film(self, directory: Directory, base: str) -> dict[str, Any]:
+        """上一版成片 beside the film now: ``cuts`` is None unless both records list theirs."""
+
+        path = f"{base}/{views.PREVIOUS_FILM}"
+        now = self._film_record(directory, f"{base}/{views.RENDER_RECORD}", f"{base}/{views.FILM}")
+        before = self._film_record(directory, f"{base}/{views.PREVIOUS_RECORD}", path)
+        listed = now["cuts"] is not None and before["cuts"] is not None
+        return {
+            "path": path,
+            "nowPartial": now["partial"],
+            "partial": before["partial"],
+            "subtitles": before["subtitles"],
+            # Which of the two cannot be read cut by cut.
+            "unlisted": [name for name, record in (("now", now), ("before", before)) if record["cuts"] is None],
+            "cuts": views.compare_films(now["cuts"], before["cuts"]) if listed else None,
+        }
+
+    def _files_below(
+        self, directory: Directory, folder: str, *, nested: bool = True,
+        keep: Callable[[str], bool],
+    ) -> tuple[list[str], bool]:
+        """The files of one episode folder to keep, by name, and whether the limit left some out.
+
+        Links are not followed.
+
+        Read directly: the file tree stops at its node limit, and an episode
+        past it would look as if its files were missing.
+        """
+
+        found: list[str] = []
+
+        def scan(parent: Directory, path: str, depth: int) -> None:
+            for name, kind in sorted(self._names(parent).items(), key=lambda item: item[0].casefold()):
+                if len(found) > self.max_nodes:
+                    return
+                if kind == "file" and not _is_working_file(name) and keep(f"{path}/{name}"):
+                    found.append(f"{path}/{name}")
+                elif kind == "dir" and nested and depth < self.max_depth and name.casefold() not in SKIPPED_DIRECTORIES:
+                    try:
+                        child = parent.child(name)
+                    except OSError:
+                        continue
+                    try:
+                        scan(child, f"{path}/{name}", depth + 1)
+                    finally:
+                        child.close()
+
+        try:
+            with _open_parent_directory(directory, PurePosixPath(folder) / "-") as (parent, _name):
+                scan(parent, folder, len(PurePosixPath(folder).parts))
+        except OSError:
+            return [], False
+        return found[: self.max_nodes], len(found) > self.max_nodes
+
+    def _film_state(
+        self, directory: Directory, project_id: str, root: str, episode: str
+    ) -> dict[str, Any] | None:
+        """What the episode's film is, by the record render leaves beside it.
+
+        ``match`` is ``current``, ``cut`` (the cut list changed since),
+        ``source`` (footage changed since) or ``unknown`` (nothing to go by).
+        """
+
+        base = f"{root}/{episode}"
+        try:
+            handle, _, film_size = self._open_media(directory, PurePosixPath(f"{base}/{views.FILM}"))
+        except DashboardError:
+            return None
+        handle.close()
+        unknown = {"match": "unknown", "partial": False, "subtitles": True}
+        text, _ = self._read_document(directory, f"{base}/{views.RENDER_RECORD}")
+        cut_list, _ = self._read_document(directory, f"{base}/{views.CUT_LIST}")
+        if text is None or cut_list is None:
+            return unknown
+        try:
+            record = json.loads(text)
+            partial, subtitles = record["partial"], record["subtitles_burned"]
+            if (
+                record["version"] != 1
+                or record["film_size"] != film_size
+                or not (isinstance(partial, bool) and isinstance(subtitles, bool))
+            ):
+                return unknown
+            state = {"match": "current", "partial": partial, "subtitles": subtitles}
+            if record["cut_list_sha256"] != _version(cut_list.encode("utf-8")):
+                state["match"] = "cut"
+            elif any(
+                self._source_changed(directory, project_id, source) for source in record["sources"]
+            ):
+                state["match"] = "source"
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError, DashboardError, OSError):
+            return unknown
+        return state
+
+    def _source_changed(self, directory: Directory, project_id: str, source: dict[str, Any]) -> bool:
+        """Whether one recorded source is no longer the file that was rendered.
+
+        A file that is gone has changed; one that cannot be opened without
+        leaving the project raises, and the film's state is then unknown.
+        """
+
+        pure = self._safe_relative(source["path"])
+        try:
+            with _open_parent_directory(directory, pure) as (parent, name):
+                descriptor = parent.open_regular(name, os.O_RDONLY)
+        except FileNotFoundError:
+            return True
+        with os.fdopen(descriptor, "rb") as handle:
+            details = os.fstat(handle.fileno())
+            if not stat.S_ISREG(details.st_mode):
+                raise OSError("render source is not a regular file")
+            if details.st_size != source["size"]:
+                return True
+            if details.st_mtime_ns == source["mtime_ns"]:
+                return False
+            key = (project_id, pure.as_posix())
+            size, mtime, digest = self._source_hashes.get(key, (-1, -1, ""))
+            if (size, mtime) != (details.st_size, details.st_mtime_ns):
+                hasher = hashlib.sha256()
+                for block in iter(lambda: handle.read(1024 * 1024), b""):
+                    hasher.update(block)
+                digest = hasher.hexdigest()
+                self._source_hashes[key] = (details.st_size, details.st_mtime_ns, digest)
+        return bool(digest != source["sha256"])
 
     def episode(self, project_id: str, episode: str) -> dict[str, Any]:
         if views.EPISODE_ID_RE.fullmatch(episode) is None:
@@ -1343,8 +1745,30 @@ class ProjectStore:
                 raise DashboardError(HTTPStatus.NOT_FOUND, "episode not found")
             parsed, paths, _ = self._read_episode(directory, root, episode)
             parsed["docs"] = paths
-            parsed["media"] = self._episode_media(directory, root, episode, parsed)
+            parsed["media"] = self._episode_media(directory, project_id, root, episode, parsed)
         return parsed
+
+    def _episode_picture(
+        self, directory: Directory, project_id: str, base: str, parsed: dict[str, Any], has_film: bool
+    ) -> dict[str, Any] | None:
+        """The one picture that stands for an episode: its film, else the first 起始帧 that is really there.
+
+        A film also brings its length and that frame as ``still``, for when the browser cannot open the film.
+        """
+
+        def first(paths: Iterable[str | None]) -> dict[str, Any] | None:
+            for path in filter(None, paths):
+                stamp = self._file_stamp(directory, path) if self._media_available(directory, path) else None
+                if stamp is not None:
+                    return {"path": path, "stamp": stamp, "shape": None}
+            return None
+
+        frame = first(map(views.start_frame, (parsed.get("board") or {}).get("shots", [])))
+        film = first([f"{base}/{views.FILM}"]) if has_film else None
+        if film is None:
+            return frame
+        facts = self._movie(directory, project_id, film["path"], film["stamp"])
+        return {**film, "shape": facts["shape"], "seconds": facts["seconds"], "still": frame}
 
     def _creator_status(self, directory: Directory, root: Path) -> dict[str, Any]:
         status = directory.status(self.project_tool, str(root))
@@ -1360,6 +1784,7 @@ class ProjectStore:
                 assert episode_root is not None
                 files = self._episode_files(directory, episode_root, episode)
                 parsed, paths, _ = self._read_episode(directory, episode_root, episode)
+                film = self._film_state(directory, project_id, episode_root, episode)
                 has = {
                     "script": paths[views.SCREENPLAY] is not None,
                     "settings": paths[views.SETTINGS] is not None,
@@ -1367,9 +1792,7 @@ class ProjectStore:
                     "imgp": paths[views.IMAGE_PROMPTS] is not None,
                     "vidp": paths[views.VIDEO_PROMPTS] is not None,
                     "cut": paths[views.CUT_LIST] is not None,
-                    "film": self._media_available(
-                        directory, f"{episode_root}/{episode}/{views.FILM}"
-                    ),
+                    "film": film is not None,
                     "review": paths["review"] is not None,
                 }
                 creator_documents = any(files.get(name) for name in views.CREATOR_DOCUMENTS)
@@ -1392,6 +1815,10 @@ class ProjectStore:
                         "id": episode,
                         "title": parsed["title"],
                         "has": has,
+                        "film": film,
+                        "picture": self._episode_picture(
+                            directory, project_id, f"{episode_root}/{episode}", parsed, film is not None
+                        ),
                         "legacy": legacy,
                         "shots": parsed["metrics"]["shots"],
                         "seconds": parsed["metrics"]["seconds"],
@@ -1400,18 +1827,23 @@ class ProjectStore:
                         "reviewTone": review_tone,
                         "reviewLabel": review_label,
                         "reviewKind": review_kind,
+                        "reviewScope": str((review_doc or {}).get("scope") or ""),
                         "must": [
                             {"id": item["id"], "title": item["title"]} for item in musts
                         ],
                         "problems": len(parsed["problems"]),
+                        # The documents with something in them that could not be read, once per notice.
+                        "unread": [notice["doc"] for notice in parsed["notices"]],
+                        "titlesOnly": views.titles_only(parsed),
                     }
                 )
                 for item in (parsed.get("settings") or {}).get("items", []):
                     if item["cat"] != "人物" or item["name"] in cast:
                         continue
+                    board_shots = (parsed.get("board") or {}).get("shots", [])
                     shots = [
                         shot["id"]
-                        for shot in (parsed.get("board") or {}).get("shots", [])
+                        for shot in board_shots
                         if any(
                             entry["cat"] == "人物" and entry["name"] == item["name"]
                             for entry in shot["basis"]
@@ -1427,7 +1859,8 @@ class ProjectStore:
                         "name": item["name"],
                         "ep": episode,
                         "desc": item_desc,
-                        "shots": len(shots),
+                        # Not known while no shot says who is in it.
+                        "shots": len(shots) if any(shot["basis"] for shot in board_shots) else None,
                     }
         rhythm = status.get("rhythm_profile") or None
         return {
@@ -1464,6 +1897,7 @@ class ProjectStore:
         pure = self._safe_relative(relative)
         with self._pinned_project(project_id) as (directory, _root):
             handle, content_type, size = self._open_media(directory, pure)
+            stamp = _stamp(os.fstat(handle.fileno()))
             handle.close()
             lifecycle = directory.lifecycle(self.project_tool, pure.as_posix())
         kind = "image"
@@ -1477,7 +1911,7 @@ class ProjectStore:
             "contentType": content_type,
             "size": size,
             "readOnly": True,
-            "contentUrl": f"/api/media/content?{urlencode({'project': project_id, 'path': pure.as_posix()})}",
+            "contentUrl": f"/api/media/content?{urlencode({'project': project_id, 'path': pure.as_posix(), 'v': stamp})}",
             "status": "ready",
         }
         if lifecycle is not None:
@@ -2039,6 +2473,66 @@ def session_matches(session: Mapping[str, Any], workspace: Path) -> bool:
     return session.get("fingerprint") == workspace_fingerprint(workspace)
 
 
+def code_identity(root: Path = SKILL_ROOT) -> str:
+    """Name the code and page this installed skill would serve right now.
+
+    An upgrade replaces the files under a dashboard that keeps running: the new
+    page then talks to the old server. Contents only, so a copy, a touched file
+    or a compiled cache does not look like an upgrade. Empty when unreadable.
+    """
+    digest = hashlib.sha256()
+    files = [
+        *(root / "scripts").glob("*.py"),
+        *(path for path in (root / "assets/dashboard").glob("[!.]*") if path.is_file()),
+    ]
+    try:
+        for path in sorted(files, key=lambda item: item.relative_to(root).as_posix()):
+            content = path.read_bytes()
+            name = path.relative_to(root).as_posix()
+            digest.update(f"{name}\0{len(content)}\0".encode("utf-8"))
+            digest.update(content)
+    except OSError:
+        return ""
+    return digest.hexdigest()[:16]
+
+
+def session_is_outdated(session: Mapping[str, Any]) -> bool:
+    """Was this dashboard started from other code than is installed now?
+
+    A record from before identities were written has none, so it is outdated.
+    """
+    current = code_identity()
+    return bool(current) and session.get("code") != current
+
+
+class _PortProbe(ThreadingHTTPServer):
+    """Binds only where nothing else is serving.
+
+    Windows lets SO_REUSEADDR take a port in use, and so does SO_REUSEPORT
+    elsewhere; without the first, a port only winding down looks taken on POSIX.
+    """
+
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
+
+
+def port_after_upgrade(
+    session: Mapping[str, Any], host: str, requested: int | None
+) -> int:
+    """The port for a replaced dashboard: the old one, unless another was asked for."""
+    recorded = session.get("port")
+    if (
+        requested in (None, 0)
+        and isinstance(recorded, int)
+        and not isinstance(recorded, bool)
+        and 0 < recorded < 65536
+    ):
+        with contextlib.suppress(OSError):
+            _PortProbe((host, recorded), SimpleHTTPRequestHandler).server_close()
+            return recorded
+    return DEFAULT_PORT if requested is None else requested
+
+
 def watch_workspace(server: Any, workspace: Path, interval: float = 5.0) -> None:
     """Shut the server down if its workspace stops existing.
 
@@ -2083,6 +2577,9 @@ def stop_session(path: Path) -> bool:
             deadline = time.monotonic() + STOP_TIMEOUT_SECONDS
             while time.monotonic() < deadline and session_is_live(path):
                 time.sleep(0.1)
+        if session_is_live(path):
+            # It did not stop. Its record is the only way to reach it again.
+            return live
     with contextlib.suppress(OSError):
         path.unlink()
     return live
@@ -2152,7 +2649,7 @@ def create_server(
     workspace: Path,
     *,
     host: str = "127.0.0.1",
-    port: int = 8765,
+    port: int = DEFAULT_PORT,
     suite_root: Path | None = None,
     max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = DEFAULT_MAX_NODES,
@@ -2187,7 +2684,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--host", default="127.0.0.1", help="loopback address (default: 127.0.0.1)"
     )
-    parser.add_argument("--port", default=8765, type=int)
+    parser.add_argument(
+        "--port", type=int, help=f"port to serve on (default: {DEFAULT_PORT})"
+    )
     parser.add_argument(
         "--open",
         action="store_true",
@@ -2222,6 +2721,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.status and args.stop:
         parser.error("--status and --stop cannot be combined")
 
+    # A console code page without these characters must not break a restart.
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="backslashreplace")
+
+    requested_port: int = DEFAULT_PORT if args.port is None else args.port
     workspace = args.workspace.expanduser().resolve()
     session_path = session_file_for(workspace, args.session_file)
     if not (args.status or args.stop) and not workspace.is_dir():
@@ -2251,6 +2756,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.stop:
         stopped = stop_session(session_path)
+        if stopped and session_is_live(session_path):
+            print("the dashboard did not stop in time; run --stop again", file=sys.stderr)
+            return 1
         print("Dashboard stopped" if stopped else "No dashboard was running", flush=True)
         return 0
 
@@ -2262,6 +2770,14 @@ def main(argv: list[str] | None = None) -> int:
     ):
         if args.restart:
             stop_session(session_path)
+        elif session_is_outdated(existing):
+            stop_session(session_path)
+            if not session_is_live(session_path):
+                requested_port = port_after_upgrade(existing, args.host, args.port)
+                print(
+                    "技能已更新，旧的创作台已关闭并换成新版，之前打开的页面请改用下面的链接",
+                    flush=True,
+                )
         else:
             url = str(existing["url"])
             print(f"Dashboard: {url}", flush=True)
@@ -2273,7 +2789,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.detach:
         try:
             session = start_detached(
-                workspace, host=args.host, port=args.port, session_path=session_path
+                workspace, host=args.host, port=requested_port, session_path=session_path
             )
         except SessionUnavailable as exc:
             print(f"{exc}", file=sys.stderr)
@@ -2332,7 +2848,14 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
-        server = create_server(workspace, host=args.host, port=args.port)
+        if recordable:
+            # Holding the lock, so whatever is recorded has ended. Another start
+            # must not take that process number for this server and stop it.
+            with contextlib.suppress(OSError):
+                session_path.unlink()
+        # Before the server is built, so files replaced later still differ.
+        identity = code_identity()
+        server = create_server(workspace, host=args.host, port=requested_port)
         raw_host, port = server.server_address[:2]
         host = raw_host.decode("ascii") if isinstance(raw_host, bytes) else raw_host
         display_host = f"[{host}]" if ":" in host else host
@@ -2349,6 +2872,7 @@ def main(argv: list[str] | None = None) -> int:
                         "host": host,
                         "port": port,
                         "pid": os.getpid(),
+                        "code": identity,
                         "token": server.access_token,
                         "url": url,
                         "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

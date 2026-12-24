@@ -5,6 +5,7 @@ against what `check` reports or what the parser returns.
 """
 
 import importlib.util
+import re
 import tempfile
 import unittest
 import unittest.mock
@@ -154,6 +155,86 @@ class ScreenTextFidelityTests(unittest.TestCase):
         self.assertFalse([item for item in findings if "画面文字在" in item], findings)
         findings, _, _ = check(HEAD + "- 画面文字：0.2-2.0 字卡 现金 10 万\n")
         self.assertTrue(any("画面文字在" in item for item in findings), findings)
+
+
+class FieldNameTests(unittest.TestCase):
+    """A misspelt field must not vanish without a word."""
+
+    def test_a_numbered_single_field_is_refused_and_other_unknown_names_are_noticed(self) -> None:
+        for name in ("环境声 1", "原声2", "字幕时间 1"):
+            with self.subTest(name=name):
+                findings, notices, _ = check(HEAD + f"- {name}：无\n")
+                self.assertTrue(any(f"「{name}」" in item for item in findings), findings)
+                self.assertFalse([item for item in notices if "不认识" in item])
+        findings, notices, _ = check(HEAD + "- 音乐：0 a.wav\n- 原音：静音\n")
+        self.assertEqual([item for item in findings if "音乐" in item or "原音" in item], [])
+        (notice,) = [item for item in notices if "不认识" in item]
+        self.assertIn("「音乐」（CUT-EP001-001）", notice)
+        self.assertIn("「原音」", notice)
+
+    def test_numbered_remarks_do_not_stop_a_render(self) -> None:
+        plain = check(HEAD)[:2]
+        noted = check(HEAD + "- 声音 1：对白保留原声\n- 声音 2：关门声外部补\n- 取舍 1：看手\n")[:2]
+        self.assertEqual([len(items) for items in noted], [len(items) for items in plain], noted)
+
+    def test_an_unknown_delivery_field_is_noticed_but_a_note_after_the_cuts_is_not(self) -> None:
+        listed = HEAD.replace("- 交付响度", "- 响度：-14 LUFS\n- 交付响度")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            episode = write_episode(root, listed + "\n## 备忘\n\n- 待办：听一遍\n")
+            delivery, cuts, _ = edit.parse_cut_list(episode / "剪辑单.md")
+            self.assertEqual(delivery.unknown_fields, ("响度",))
+            notices = edit.collect_notices(episode, cuts, root, delivery=delivery)
+        self.assertEqual(len([item for item in notices if "「响度」" in item]), 1, notices)
+
+    def test_every_documented_field_is_known(self) -> None:
+        skill = SCRIPT.parents[1]
+        delivery, cuts, _ = edit.parse_cut_list(skill / "assets/剪辑单.md")
+        self.assertEqual((delivery.unknown_fields, [cut.unknown_fields for cut in cuts]),
+                         ((), [()] * len(cuts)))
+        spec = (skill / "references/format-spec.md").read_text(encoding="utf-8")
+        documented = {
+            name.replace(" N", " 1")
+            for row in spec.splitlines() if row.startswith("| `- ")
+            for name in re.findall(r"`- ([^`：]+)：`", row.split("|")[1])
+        }
+        self.assertIn("环境声", documented)
+        for name in documented:
+            with self.subTest(name=name):
+                self.assertTrue(name in edit.SINGLE_FIELDS
+                                or any(pattern.match(name) for pattern, _ in edit.NUMBERED_FIELDS))
+
+
+class SubtitleBreakTests(unittest.TestCase):
+    def notices(self, *lines: str, size: tuple[int, int] = (1080, 1920)) -> list[str]:
+        cuts = [
+            edit.Cut(f"CUT-{at}", "段", "MOTION-1", "1.mp4", 0.0, 3.0, 3.0,
+                     ((None, None, line, ()),), {}, 1)
+            for at, line in enumerate(lines, start=1)
+        ]
+        return edit._subtitle_break_notices(cuts, size)
+
+    def test_only_lines_cut_by_length_are_listed_together(self) -> None:
+        (notice,) = self.notices(
+            "周末我叫人把货单一起给你送过去",
+            "货单给你送过去了，你明天记得签一下字。",
+            "你把货单给谁了？我明天要用的！",
+            "I will have the delivery note sent over to your warehouse tomorrow morning",
+            "昨天夜里去仓库搬货的人根本不是他",
+        )
+        self.assertEqual(notice.count(" / "), 2, notice)
+        self.assertIn("（CUT-1）", notice)
+        self.assertIn("（CUT-5）", notice)
+
+    def test_a_wide_frame_holds_the_same_line_whole(self) -> None:
+        self.assertEqual(self.notices("周末我叫人把货单一起给你送过去", size=(1920, 1080)), [])
+
+    def test_check_reports_it_without_blocking(self) -> None:
+        line = "你真的要走我现在就把所有的东西都还给你"
+        with unittest.mock.patch(f"{__name__}.SCREENPLAY", SCREENPLAY + f"\n林晚：{line}\n"):
+            findings, notices, _ = check(HEAD + f"- 字幕：{line}\n")
+        self.assertFalse([item for item in findings if line[:4] in item], findings)
+        self.assertEqual(len([item for item in notices if " / " in item]), 1, notices)
 
 
 class DeliverySpecTests(unittest.TestCase):

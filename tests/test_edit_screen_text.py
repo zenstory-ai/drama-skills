@@ -18,6 +18,17 @@ edit = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(edit)
 RULES = SKILL / "assets/remotion/src/rules.mjs"
 
+
+def stand_in_ffmpeg(commands):
+    """Records each ffmpeg command and leaves a file where it would have written one."""
+
+    def run(command):
+        commands.append(command)
+        Path(command[-1]).write_bytes(b"film")
+
+    return run
+
+
 SCREENPLAY = """# EP001
 
 ## EP001-SC001 内 · 办公室 · 日
@@ -338,7 +349,7 @@ class ScreenTextPlacementTests(unittest.TestCase):
 
             with patch.object(edit, "_require", return_value="ffmpeg"), \
                     patch.object(edit, "_has_ffmpeg_filter", return_value=True), \
-                    patch.object(edit, "_run", side_effect=commands.append), \
+                    patch.object(edit, "_run", side_effect=stand_in_ffmpeg(commands)), \
                     patch.object(edit, "probe_duration", return_value=3.0), \
                     patch.object(edit, "probe_audio", return_value=(48000, "stereo")), \
                     patch.object(edit, "probe_stream",
@@ -400,13 +411,35 @@ class SubtitleDisplayTests(unittest.TestCase):
             "粉丝破 1,000,000！": "粉丝破 1,000,000！",
             "你刚唱的什么？！": "你刚唱的什么？！",
             "伴奏《亮剑》": "伴奏《亮剑》",
-            "嗯……": "嗯",
+            "嗯……": "嗯……",
+            "你少吃不到葡萄说酸——": "你少吃不到葡萄说酸——",
+            "我以为你会……。": "我以为你会……",
+            "I thought you...": "I thought you…",
         }
         for line, shown in cases.items():
             with self.subTest(line):
                 self.assertEqual(edit._display_line(line), shown)
-        cues = edit._display_cues([(0, 1, "……", ()), (1, 2, "走。", ())])
+        cues = edit._display_cues([(0, 1, "……", ()), (0, 1, "——", ()), (1, 2, "走。", ())])
         self.assertEqual([(c.start, c.end, c.text) for c in cues], [(1, 2, "走")])
+
+    def test_trailing_off_marks_never_start_a_line_or_break_in_two(self):
+        for line in ("我以为你会一直在这里等我……", "我等了你整整三年零四个月……你呢",
+                     "从头到尾都是你一个人的主意——", "……" + "等" * 14 + "……"):
+            for limit in range(4, 15):
+                with self.subTest(line=line, limit=limit):
+                    pieces = edit._split_display(edit._display_line(line), limit=limit)
+                    self.assertEqual("".join(pieces), line)
+                    self.assertTrue(all(len(piece) <= limit for piece in pieces))
+                    self.assertFalse(any(piece[0] in "…—" for piece in pieces[1:]))
+                    self.assertFalse(any(a[-1] == "…" and b[0] == "…" for a, b in zip(pieces, pieces[1:])))
+
+        # After a pause the marks belong to the sentence they open.
+        for line, pieces in {
+            "你走吧。……我自己来收拾这些东西。": ["你走吧", "……我自己来收拾这些东西"],
+            "你别过来。——我说了别过来！": ["你别过来", "——我说了别过来！"],
+        }.items():
+            with self.subTest(line=line):
+                self.assertEqual(edit._split_display(edit._display_line(line)), pieces)
 
     def test_long_lines_split_at_pauses_into_timed_one_line_cues(self):
         line = "上辈子，我手里十几个百万大号。死在公司上市前一个月。"
@@ -540,6 +573,14 @@ class OverlayRulesTests(unittest.TestCase):
         result = subprocess.run(["node", "--input-type=module", "-e", program],
                                 capture_output=True, text=True, check=True)
         return json.loads(result.stdout)
+
+    def test_only_a_subtitle_with_highlighted_words_grows_into_place(self):
+        moved = self.run_rules("""
+console.log(JSON.stringify([[], ["重点"]].map((keys) =>
+  [0, 0.5, 1].map((pop) => rules.subtitleTransform(keys, pop)))));
+""")
+        self.assertEqual(moved[0], ["none"] * 3)
+        self.assertEqual(len(set(moved[1])), 3)
 
     def test_family_check_on_a_machine_whose_cjk_fallback_is_the_requested_font(self):
         # A model of the browser: each character takes the first installed face
@@ -907,7 +948,7 @@ class ScreenTextFallbackAndAssTests(unittest.TestCase):
             with patch.object(edit, "_require", return_value="ffmpeg"), \
                     patch.object(edit, "_remotion_available", return_value=False), \
                     patch.object(edit, "_has_ffmpeg_filter", return_value=True), \
-                    patch.object(edit, "_run", side_effect=commands.append), \
+                    patch.object(edit, "_run", side_effect=stand_in_ffmpeg(commands)), \
                     patch.object(edit, "probe_duration", return_value=3.0), \
                     patch.object(edit, "probe_audio", return_value=(48000, "stereo")), \
                     patch.object(
@@ -958,7 +999,7 @@ class ScreenTextFallbackAndAssTests(unittest.TestCase):
             with patch.object(edit, "_require", return_value="ffmpeg"), \
                     patch.object(edit, "_remotion_available", return_value=True), \
                     patch.object(edit, "_has_ffmpeg_filter", return_value=True), \
-                    patch.object(edit, "_run", side_effect=commands.append), \
+                    patch.object(edit, "_run", side_effect=stand_in_ffmpeg(commands)), \
                     patch.object(edit, "probe_duration", return_value=3.0), \
                     patch.object(edit, "probe_audio", return_value=(48000, "stereo")), \
                     patch.object(
@@ -1020,6 +1061,49 @@ class ScreenTextFallbackAndAssTests(unittest.TestCase):
         self.assertNotIn("地点\\}\\N教室", dialogue)
         self.assertIn("次行\\{备注\\}", dialogue)
 
+    def landscape_captions(self, *lines):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Project(Path(directory), [[line] for line in lines])
+            cuts = project.parse()
+            layers = edit._screen_text_layers(cuts, [3.0] * len(cuts))
+            placed = edit._placements_for_sampling(cuts, [3.0] * len(cuts))["画面文字落点"]
+        ass = edit._build_screen_text_ass(layers, 1280, 720)
+        texts = [line for line in ass.splitlines() if line.startswith("Dialogue: 1,")]
+        self.assertEqual(len(texts), len(lines))
+        at = [int(re.search(r"\\pos\((\d+),", line).group(1)) for line in texts]
+        return ["left" if x < 640 else "right" for x in at], texts, [row["样式"] for row in placed]
+
+    def test_a_landscape_caption_with_digits_or_letters_lies_flat(self):
+        sides, texts, _ = self.landscape_captions(
+            "- 画面文字：0.00-1.00 字卡 2021年5月·杭州", "- 画面文字：0.00-1.00 字卡 ２０２１年",
+            "- 画面文字：0.00-1.00 字卡 B座大厅", "- 画面文字：0.00-1.00 字卡 三年后")
+        self.assertEqual(sides, ["left"] * 4)
+        self.assertIn("2021年5月·杭州", texts[0])
+        self.assertIn("２０２１年", texts[1])
+        self.assertIn("B座大厅", texts[2])
+        self.assertIn("三\\N年\\N后", texts[3])
+
+    def test_identity_captions_stay_on_one_side_unless_the_cut_list_names_it(self):
+        sides, _, styles = self.landscape_captions(
+            "- 画面文字：0.00-1.00 字卡 周团｜主管", "- 画面文字：0.00-1.00 字卡 江晨｜新人",
+            "- 画面文字：0.00-1.00 字卡左 周团｜主管", "- 画面文字：0.00-1.00 字卡右 办公室")
+        self.assertEqual(sides, ["right", "right", "left", "right"])
+        self.assertEqual(styles, ["字卡", "字卡", "字卡左", "字卡右"])
+
+    def test_a_sided_caption_is_checked_and_routed_like_any_caption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Project(Path(directory), [["- 画面文字：0.00-1.00 字卡左 办公室 · 日"]])
+            cuts = project.parse()
+            self.assertEqual(project.findings(), [])
+            for mode, route in (("ffmpeg", "ffmpeg"), ("remotion", "remotion")):
+                self.assertEqual(edit._resolve_screen_text_route(
+                    cuts, screen_text_mode=mode, renderer="ffmpeg",
+                    remotion_workspace=edit.DEFAULT_REMOTION_WORKSPACE), (route, False))
+            (layer,) = edit._screen_text_layers(cuts, [3.0])
+            self.assertEqual((layer["style"], layer["side"]), ("caption", "left"))
+            project.write([["- 画面文字：0.00-1.00 字卡左 三年后 · 杭州"]])
+            self.assertEqual(len(project.findings()), 1)
+
     def test_off_mode_skips_screen_text_overlays_while_still_burning_subtitles(self):
         with tempfile.TemporaryDirectory() as directory:
             project = Project(Path(directory), [[
@@ -1036,7 +1120,7 @@ class ScreenTextFallbackAndAssTests(unittest.TestCase):
 
             with patch.object(edit, "_require", return_value="ffmpeg"), \
                     patch.object(edit, "_has_ffmpeg_filter", return_value=True), \
-                    patch.object(edit, "_run", side_effect=commands.append), \
+                    patch.object(edit, "_run", side_effect=stand_in_ffmpeg(commands)), \
                     patch.object(edit, "probe_duration", return_value=3.0), \
                     patch.object(edit, "probe_audio", return_value=(48000, "stereo")), \
                     patch.object(
@@ -1369,7 +1453,7 @@ class ScreenTextFallbackAndAssTests(unittest.TestCase):
             with patch.object(edit, "_require", return_value="ffmpeg"), \
                     patch.object(edit, "_has_ffmpeg_filter", return_value=True), \
                     patch.object(edit, "_probe_video_codec", return_value="vp8"), \
-                    patch.object(edit, "_run", side_effect=commands.append), \
+                    patch.object(edit, "_run", side_effect=stand_in_ffmpeg(commands)), \
                     patch.object(edit, "probe_duration", return_value=3.0), \
                     patch.object(edit, "probe_audio", return_value=(48000, "stereo")), \
                     patch.object(

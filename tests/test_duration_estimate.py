@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -220,6 +221,24 @@ class SpeakerSourceTests(unittest.TestCase):
     def test_cast_splits_only_on_list_separators(self) -> None:
         self.assertEqual(duration_estimate._parse_cast_speakers("陈 默、Dr. Lin"), {"陈 默", "Dr. Lin"})
         self.assertEqual(duration_estimate._parse_cast_speakers("林晚、Jack"), {"林晚", "Jack"})
+
+
+class ReportOutputTests(unittest.TestCase):
+    def test_the_report_is_readable_and_stays_json_in_any_console(self) -> None:
+        script = "# EP001 测试\n\n人物：林晚·周\n\n## EP001-SC001 内 · 客厅 · 夜\n\n静场：她没有动。\n"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "剧本.md"
+            path.write_text(script, encoding="utf-8")
+            printed = {}
+            for encoding in ("utf-8", "ascii"):
+                done = subprocess.run(
+                    [sys.executable, "-B", str(SCRIPT), str(path)],
+                    capture_output=True, check=True,
+                    env={**os.environ, "PYTHONIOENCODING": encoding, "PYTHONUTF8": "0"},
+                )
+                printed[encoding] = done.stdout.decode(encoding)
+        self.assertEqual(json.loads(printed["utf-8"]), json.loads(printed["ascii"]))
+        self.assertIn(json.loads(printed["ascii"])["incomplete"]["issues"][0]["message"], printed["utf-8"])
 
 
 if __name__ == "__main__":
