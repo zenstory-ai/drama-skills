@@ -49,6 +49,29 @@ SEGMENT_DIRECTORY = "分段"
 # through fontconfig when this one is absent, which is the right behaviour: a
 # missing font shows as a different typeface, never as empty boxes.
 SUBTITLE_FONT = "Noto Sans CJK SC"
+_MACOS_CJK_FONT_CANDIDATES = (
+    ("PingFang SC", ("/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Supplemental/PingFang.ttc")),
+    ("Hiragino Sans GB", ("/System/Library/Fonts/Hiragino Sans GB.ttc",)),
+    ("STHeiti", ("/System/Library/Fonts/STHeiti Medium.ttc",)),
+)
+
+
+def _resolve_subtitle_font() -> str:
+    """Pick an installed CJK font on macOS when Noto Sans CJK SC is absent."""
+
+    if sys.platform != "darwin":
+        return SUBTITLE_FONT
+    noto_dirs = (Path("/Library/Fonts"), Path.home() / "Library/Fonts")
+    for directory in noto_dirs:
+        if directory.is_dir() and any(
+            "notosanscjk" in child.name.lower() or "noto sans cjk" in child.name.lower()
+            for child in directory.iterdir()
+        ):
+            return SUBTITLE_FONT
+    for family, paths in _MACOS_CJK_FONT_CANDIDATES:
+        if any(Path(path).is_file() for path in paths):
+            return family
+    return SUBTITLE_FONT
 # The optional Remotion route ships as source only. Its `node_modules` is
 # hundreds of megabytes of third-party code that is neither creative content nor
 # part of the skill, so the runnable copy lives outside the project entirely --
@@ -224,6 +247,7 @@ SUBTITLE_END_MARKS = "".join(
 # CJK lines cap at 12 visible characters; space-delimited Latin/English lines
 # wrap on word boundaries at 40 characters so words are never chopped mid-word.
 SUBTITLE_MAX_VISIBLE = 12
+SUBTITLE_MAX_VISIBLE_LANDSCAPE = 22
 SUBTITLE_MAX_LATIN = 40
 # Scripts written without spaces between words; any other letters wrap on spaces.
 # Scripts that separate words with spaces. Only a line written entirely in
@@ -3123,14 +3147,24 @@ def render(
         styled_path = None
         screen_text_ass_path = None
         overlay_path = None
-        cues = (
-            _display_cues(_subtitle_cues(cuts, spans), _screenplay_text(episode))
-            if burn_subtitles and any(cut.subtitles for cut in cuts)
-            else []
-        )
         layers = _screen_text_layers(cuts, spans)
         active_layers = [] if screen_text_route == "off" else layers
-        canvas = probe_stream(segments[0]) if cues or active_layers else {}
+        has_subtitles = burn_subtitles and any(cut.subtitles for cut in cuts)
+        canvas = probe_stream(segments[0]) if has_subtitles or active_layers else {}
+        cjk_limit = (
+            SUBTITLE_MAX_VISIBLE_LANDSCAPE
+            if (canvas.get("width") or 0) > (canvas.get("height") or 0)
+            else SUBTITLE_MAX_VISIBLE
+        )
+        cues = (
+            _display_cues(
+                _subtitle_cues(cuts, spans),
+                _screenplay_text(episode),
+                cjk_limit=cjk_limit,
+            )
+            if has_subtitles
+            else []
+        )
         if cues:
             subtitle_path = output_root / "字幕.srt"
             subtitle_path.write_text(_build_srt(cues), encoding="utf-8")
@@ -3210,8 +3244,11 @@ def render(
         else:
             command += ["-c:v", "copy"]
         if delivery.loudness_lufs is not None:
+            # Reserve 0.5 dB headroom for lossy AAC inter-sample true-peak overshoot
+            # so `verify` measures at or below the declared delivery true-peak ceiling.
+            encode_true_peak = max(-9.0, round(delivery.true_peak_dbtp - 0.5, 2))
             loudnorm = _loudnorm_filter(
-                ffmpeg, joined, delivery.loudness_lufs, delivery.true_peak_dbtp
+                ffmpeg, joined, delivery.loudness_lufs, encode_true_peak
             )
             if loudnorm is not None:
                 command += ["-af", loudnorm, "-c:a", "aac", "-b:a", "192k", "-ar", "48000"]
@@ -4368,10 +4405,21 @@ def _split_display(
             first = first or spans
         return first or [(start, end)]
 
+    spans_flat = [span for phrase in phrases for span in even_parts(*phrase)]
     packed: list[tuple[int, int]] = []
-    for start, end in (span for phrase in phrases for span in even_parts(*phrase)):
+    for index, (start, end) in enumerate(spans_flat):
         # Joining by slicing the line keeps whatever stood between the pieces.
-        if packed and _visible(text[packed[-1][0]:end]) <= cjk_limit:
+        # Avoid gluing a short trailing clause (such as a vocative) onto the
+        # previous sentence across ？！?! when further clauses remain after it.
+        prev_ends_sentence = bool(
+            packed and text[packed[-1][0]:packed[-1][1]].rstrip(" 　").endswith(("？", "！", "?", "!"))
+        )
+        has_following = index + 1 < len(spans_flat)
+        if (
+            packed
+            and _visible(text[packed[-1][0]:end]) <= cjk_limit
+            and not (prev_ends_sentence and has_following)
+        ):
             packed[-1] = (packed[-1][0], end)
         else:
             packed.append((start, end))
@@ -4426,6 +4474,8 @@ def _line_kind(text: str, screenplay: str) -> str:
 def _display_cues(
     cues: Sequence[tuple[float, float, str, tuple[str, ...]]],
     screenplay: str = "",
+    *,
+    cjk_limit: Optional[int] = None,
 ) -> list[DisplayCue]:
     """Turn placed lines into what is burned: display text, split, coloured by speaker.
 
@@ -4438,7 +4488,7 @@ def _display_cues(
         kind = _line_kind(text, screenplay)
         # Highlights are matched in their burned form: 「十万，现金」 shows as 「十万　现金」.
         burned = tuple(_display_line(word) for word in words)
-        pieces = _split_display(_display_line(text), keep=burned)
+        pieces = _split_display(_display_line(text), limit=cjk_limit, keep=burned)
         # A line that is all punctuation ("……") has nothing left to show.
         pieces = [piece for piece in pieces if _visible(piece)]
         lost = [word for word in burned if not word or not any(word in p for p in pieces)]
@@ -4635,6 +4685,7 @@ def _build_ass(cues: Sequence[DisplayCue], width: int, height: int) -> str:
     # The same measures as the Remotion layer: type 4.3% of frame height, a
     # 0.42% dark rim, and baseline 24% up for portrait (9:16, clear of platform
     # UI) or 9% up for landscape (16:9).
+    font_name = _resolve_subtitle_font()
     font_size = max(18, round(height * 0.043))
     outline = max(2, round(height * 0.0042))
     margin_v = max(24, round(height * (0.09 if width > height else 0.24)))
@@ -4651,7 +4702,7 @@ def _build_ass(cues: Sequence[DisplayCue], width: int, height: int) -> str:
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
         "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
         "MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: 正片,{SUBTITLE_FONT},{font_size},&H00FFFFFF,&H00FFFFFF,"
+        f"Style: 正片,{font_name},{font_size},&H00FFFFFF,&H00FFFFFF,"
         f"&H00120D0B,&H80000000,-1,0,0,0,100,100,0,0,1,{outline},1,2,"
         f"{margin_h},{margin_h},{margin_v},1\n"
         "\n[Events]\n"
@@ -4668,12 +4719,108 @@ def _build_ass(cues: Sequence[DisplayCue], width: int, height: int) -> str:
 def _build_screen_text_ass(
     layers: Sequence[dict[str, Any]], width: int, height: int
 ) -> str:
-    """Author a top-centered opaque-box ASS track for plain ``字卡`` overlays.
+    """Author an ASS track for plain ``字卡`` overlays without Node.js/Remotion.
 
-    Geometry mirrors ``Caption.tsx`` (2.8% / 2.1% of frame height, 14% top
-    margin, 8% horizontal margin) in PlayRes frame pixels so it renders without
-    Node.js or Remotion.
+    Portrait frames (height >= width) mirror ``Caption.tsx`` (top-centered subtle
+    caption box). Landscape frames (width > height) use minimalist cinema side
+    bars (vertical left location titles and alternating right/left identity bars
+    with thin vertical accent rules) to stay clear of faces in the center frame.
     """
+
+    font_name = _resolve_subtitle_font()
+    if width > height:
+        loc_size = max(22, round(height * 0.042))
+        title_size = max(24, round(height * 0.044))
+        sub_size = max(16, round(height * 0.030))
+        outline = max(1.5, round(height * 0.0024, 1))
+        margin_x = max(48, round(width * 0.055))
+        header = (
+            "[Script Info]\n"
+            "ScriptType: v4.00+\n"
+            "WrapStyle: 2\n"
+            "ScaledBorderAndShadow: yes\n"
+            f"PlayResX: {width}\n"
+            f"PlayResY: {height}\n"
+            "\n[V4+ Styles]\n"
+            "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+            "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
+            "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
+            "MarginL, MarginR, MarginV, Encoding\n"
+            f"Style: 字卡竖,{font_name},{loc_size},&H00FAF7F2,&H00FAF7F2,"
+            f"&H00120D0A,&H80000000,0,0,0,0,100,100,2,0,1,{outline},1.2,7,"
+            f"{margin_x},{margin_x},40,1\n"
+            f"Style: 字卡左,{font_name},{title_size},&H00FAF7F2,&H00FAF7F2,"
+            f"&H00120D0A,&H80000000,0,0,0,0,100,100,2,0,1,{outline},1.2,4,"
+            f"{margin_x},{margin_x},40,1\n"
+            f"Style: 字卡右,{font_name},{title_size},&H00FAF7F2,&H00FAF7F2,"
+            f"&H00120D0A,&H80000000,0,0,0,0,100,100,2,0,1,{outline},1.2,6,"
+            f"{margin_x},{margin_x},40,1\n"
+            "\n[Events]\n"
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+            "Effect, Text\n"
+        )
+        lines: list[str] = []
+        side_card_index = 0
+        line_w = max(2, round(width * 0.0016))
+        for layer in layers:
+            items = [str(item["text"]) for item in layer.get("items", ())]
+            if not items:
+                continue
+            start_ts = _ass_time(layer["start"])
+            end_ts = _ass_time(layer["end"])
+            # Single concise CJK location/time caption → vertical left cinema bar.
+            if (
+                len(items) == 1
+                and not _is_latin_subtitle(items[0])
+                and 2 <= len(items[0].strip()) <= 12
+                and not any(ch in items[0] for ch in "{}\\")
+            ):
+                chars = [ch for ch in items[0].strip() if not ch.isspace()]
+                vertical = "\\N".join(_ass_text(ch) for ch in chars)
+                text_x = margin_x + max(16, round(width * 0.014))
+                text_y = round(height * 0.14)
+                bar_x = margin_x
+                bar_h = max(loc_size * 2, round(len(chars) * loc_size * 1.02))
+                lines.append(
+                    f"Dialogue: 1,{start_ts},{end_ts},字卡竖,,0,0,0,,"
+                    f"{{\\fad(220,220)\\pos({text_x},{text_y})}}{vertical}"
+                )
+                lines.append(
+                    f"Dialogue: 2,{start_ts},{end_ts},字卡竖,,0,0,0,,"
+                    f"{{\\fad(220,220)\\pos({bar_x},{text_y + 4})\\1c&H00B5D3E8&\\bord0\\shad0\\p1}}"
+                    f"m 0 0 l {line_w} 0 l {line_w} {bar_h} l 0 {bar_h}{{\\p0}}"
+                )
+                continue
+
+            # Identity / multi-line caption → alternate right / left side bar.
+            use_right = (side_card_index % 2) == 0
+            side_card_index += 1
+            style_name = "字卡右" if use_right else "字卡左"
+            rendered = [f"{{\\b1\\fs{title_size}}}{_ass_text(items[0])}"]
+            for secondary in items[1:]:
+                rendered.append(
+                    f"{{\\b0\\fs{sub_size}\\1c&H00D8CFC2&}}{_ass_text(secondary)}"
+                )
+            joined_text = "\\N".join(rendered)
+            card_y = round(height * 0.38)
+            bar_h = max(title_size + 12, round(title_size + len(items[1:]) * (sub_size + 8)))
+            bar_y = card_y - bar_h // 2
+            if use_right:
+                text_x = width - margin_x - max(14, round(width * 0.011))
+                bar_x = width - margin_x
+            else:
+                text_x = margin_x + max(14, round(width * 0.011))
+                bar_x = margin_x
+            lines.append(
+                f"Dialogue: 1,{start_ts},{end_ts},{style_name},,0,0,0,,"
+                f"{{\\fad(220,220)\\pos({text_x},{card_y})}}{joined_text}"
+            )
+            lines.append(
+                f"Dialogue: 2,{start_ts},{end_ts},字卡竖,,0,0,0,,"
+                f"{{\\fad(220,220)\\pos({bar_x},{bar_y})\\1c&H00B5D3E8&\\bord0\\shad0\\p1}}"
+                f"m 0 0 l {line_w} 0 l {line_w} {bar_h} l 0 {bar_h}{{\\p0}}"
+            )
+        return header + "\n".join(lines) + "\n"
 
     main_size = max(16, round(height * 0.028))
     sub_size = max(14, round(height * 0.021))
@@ -4692,14 +4839,14 @@ def _build_screen_text_ass(
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, "
         "ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, "
         "MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: 字卡,{SUBTITLE_FONT},{main_size},&H00FCFAF7,&H00FCFAF7,"
+        f"Style: 字卡,{font_name},{main_size},&H00FCFAF7,&H00FCFAF7,"
         f"&H471A100C,&H80000000,-1,0,0,0,100,100,0,0,3,{padding},0,8,"
         f"{margin_h},{margin_h},{margin_v},1\n"
         "\n[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
         "Effect, Text\n"
     )
-    lines: list[str] = []
+    portrait_lines: list[str] = []
     for layer in layers:
         items = [str(item["text"]) for item in layer.get("items", ())]
         if not items:
@@ -4710,11 +4857,11 @@ def _build_screen_text_ass(
                 f"{{\\fs{sub_size}\\b0\\1a&H33&}}{_ass_text(secondary)}"
             )
         joined_text = "\\N".join(rendered)
-        lines.append(
+        portrait_lines.append(
             f"Dialogue: 0,{_ass_time(layer['start'])},{_ass_time(layer['end'])},"
             f"字卡,,0,0,0,,{joined_text}"
         )
-    return header + "\n".join(lines) + "\n"
+    return header + "\n".join(portrait_lines) + "\n"
 
 
 def _ass_text(text: str) -> str:

@@ -775,6 +775,7 @@ def parse_script_blocks(
         "source_issue_count": len(issues),
         "needs_human_review": bool(issues),
         "issue_codes": sorted({str(issue["issue_code"]) for issue in issues if "issue_code" in issue}),
+        "issues": issues,
     }
     if not declared and base:
         # Guessed from colon lines, so a label such as 字幕 or 手机屏幕 can be
@@ -969,6 +970,16 @@ def estimate(
         }
         if (review or {}).get("issue_codes"):
             entry["issue_codes"] = (review or {})["issue_codes"]
+        if (review or {}).get("issues"):
+            entry["issues"] = [
+                {
+                    "issue_code": issue.get("issue_code"),
+                    "line_start": issue.get("line_start"),
+                    "line_end": issue.get("line_end"),
+                    "message": issue.get("message"),
+                }
+                for issue in (review or {})["issues"]
+            ]
         result["incomplete"] = entry
 
     untimed = dict(counts.get("untimed_tag_lines") or {})
