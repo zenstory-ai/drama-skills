@@ -4341,6 +4341,218 @@ class DashboardViewEndpointTests(unittest.TestCase):
                 self.assertNotIn(verdict, raw)
             self.assertEqual(series["cast"][0]["desc"], "清瘦长脸，黑色风衣。")
 
+    def test_image_shape_reads_png_gif_jpeg_webp_and_ignores_corrupt(self) -> None:
+        import struct
+
+        def png_bytes(w: int, h: int) -> bytes:
+            return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", w, h) + b"\x08\x02\x00\x00\x00"
+
+        def gif_bytes(w: int, h: int) -> bytes:
+            return b"GIF89a" + struct.pack("<HH", w, h) + b"\x00\x00\x00"
+
+        def jpeg_bytes(w: int, h: int) -> bytes:
+            return b"\xff\xd8\xff\xe0\x00\x04\x00\x00\xff\xc0\x00\x0b\x08" + struct.pack(">HH", h, w) + b"\x01\x01\x11\x00\xff\xd9"
+
+        def webp_vp8x(w: int, h: int) -> bytes:
+            body = b"VP8X" + struct.pack("<I", 10) + b"\x00\x00\x00\x00" + (w - 1).to_bytes(3, "little") + (h - 1).to_bytes(3, "little")
+            return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WEBP" + body
+
+        for raw, expected in (
+            (png_bytes(1776, 2368), [1776, 2368]),
+            (gif_bytes(320, 240), [320, 240]),
+            (jpeg_bytes(2816, 1584), [2816, 1584]),
+            (webp_vp8x(2048, 2048), [2048, 2048]),
+            (b"", None),
+            (b"not an image", None),
+            (b"\x89PNG\r\n\x1a\n\x00\x00\x00\x00", None),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(dashboard_server._image_shape(io.BytesIO(raw), len(raw)), expected)
+
+    def test_setting_images_keyframes_and_cut_sound_notes_resolve_cleanly(self) -> None:
+        import struct
+
+        def make_png(w: int, h: int) -> bytes:
+            return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", w, h) + b"\x08\x02\x00\x00\x00"
+
+        ep = self.project / "剧集/EP001"
+        (ep / "视觉设定.md").write_text(
+            "# EP001 视觉设定\n\n"
+            "- 制作形态：16:9 横屏现代都市真人实拍短剧\n"
+            "- 时代背景：当代都市酒店婚礼现场\n\n"
+            "## 人物 · 曲长歌\n"
+            "- 外观特征：二十六岁青年男性。\n\n"
+            "## 造型 · 曲长歌白色司仪西装\n"
+            "- 归属人物：曲长歌\n"
+            "- 外观特征：修身象牙白西装。\n"
+            "- 连戏锁：LOCK-QU-SUIT《曲长歌白色司仪西装》（镜头：入画；图片提示词项：IMG-QU-SUIT）· 锁定词：象牙白西装\n\n"
+            "## 人物 · 宾客甲\n"
+            "- 外观特征：女宾客。\n\n"
+            "## 地点 · 星澜酒店婚礼大礼堂\n"
+            "- 外观特征：挑高婚礼大礼堂。\n\n"
+            "## 地点 · 曲长歌老宅\n"
+            "- 外观特征：老旧院落。\n\n"
+            "## 道具 · 白玫瑰新娘捧花\n"
+            "- 外观特征：纯白玫瑰手捧花。\n\n"
+            "## 道具 · 高脚红酒杯\n"
+            "- 外观特征：水晶红酒杯。\n",
+            encoding="utf-8",
+        )
+        (ep / "图片提示词.md").write_text(
+            "# EP001 图片提示词\n\n"
+            "## IMG-QU-SUIT · 曲长歌白色司仪西装设定板\n"
+            "- 用途：固定曲长歌造型。\n"
+            "- 参考：无\n\n"
+            "### 可复制提示词\n> 设定板。\n\n"
+            "## IMG-LOC-HALL · 星澜酒店婚礼大礼堂空镜\n"
+            "- 用途：固定礼堂。\n"
+            "- 参考：无\n\n"
+            "### 可复制提示词\n> 空镜。\n\n"
+            "## IMG-LOC-QU-HOME · 曲长歌老宅空镜\n"
+            "- 用途：固定老宅。\n"
+            "- 参考：无\n\n"
+            "### 可复制提示词\n> 老宅空镜。\n\n"
+            "## IMG-PROP-BOUQUET · 白玫瑰新娘捧花道具图\n"
+            "- 用途：固定捧花。\n"
+            "- 参考：无\n\n"
+            "### 可复制提示词\n> 捧花。\n",
+            encoding="utf-8",
+        )
+        (ep / "分镜.md").write_text(
+            "# EP001 分镜\n\n"
+            "## SHOT-EP001-001 · 礼堂开场\n"
+            "- 来源：EP001-SC001「开场」\n"
+            "- 时长：4s\n"
+            "- 景别/机位：中景\n"
+            "- 运镜：缓推\n"
+            "- 出场设定：《视觉设定.md》·人物「曲长歌」（控制：脸型）；造型「曲长歌白色司仪西装」（控制：西装）；地点「星澜酒店婚礼大礼堂」（控制：环境）\n"
+            "- 输入参考图：REF-QU（顺序：1）· 剧集/EP001/制作成果/设定图/IMG-QU-SUIT.png《曲长歌白色司仪西装设定板》（用途：外貌；控制：外貌；不得控制：动作）；REF-HALL（顺序：2）· 剧集/EP001/制作成果/设定图/IMG-LOC-HALL.png《星澜酒店婚礼大礼堂空镜》（用途：空间布局；控制：礼堂；不得控制：人物）\n\n"
+            "## SHOT-EP001-002 · 抬头僵住\n"
+            "- 来源：EP001-SC001「僵住」\n"
+            "- 时长：4s\n"
+            "- 景别/机位：近景\n"
+            "- 运镜：固定\n"
+            "- 出场设定：《视觉设定.md》·人物「曲长歌」（控制：表情）\n"
+            "- 输入参考图：REF-QU（顺序：1）· 剧集/EP001/制作成果/设定图/IMG-QU-SUIT.png《曲长歌白色司仪西装设定板》（用途：外貌；控制：外貌；不得控制：动作）\n\n"
+            "## SHOT-EP001-003 · 捧花特写\n"
+            "- 来源：EP001-SC001「捧花」\n"
+            "- 时长：3s\n"
+            "- 景别/机位：特写\n"
+            "- 运镜：固定\n"
+            "- 出场设定：《视觉设定.md》·道具「白玫瑰新娘捧花」（控制：外形）\n"
+            "- 输入参考图：无（文生视频）\n",
+            encoding="utf-8",
+        )
+        (ep / "视频提示词.md").write_text(
+            "# EP001 视频提示词\n\n"
+            "## MOTION-EP001-001 · 礼堂开场\n"
+            "- 分镜：SHOT-EP001-001\n"
+            "- 时长：4s\n"
+            "- 生成方式：图生视频\n"
+            "- 输入参考图：REF-KF01（顺序：1）· 剧集/EP001/制作成果/首帧图/SHOT-EP001-001.png《首帧1》（用途：起始帧；控制：构图；不得控制：动作）\n\n"
+            "### 可复制提示词\n> 镜头1。\n\n"
+            "## MOTION-EP001-002 · 抬头僵住\n"
+            "- 分镜：SHOT-EP001-002\n"
+            "- 时长：4s\n"
+            "- 生成方式：图生视频\n\n"
+            "### 可复制提示词\n> 镜头2。\n\n"
+            "## MOTION-EP001-003 · 捧花特写\n"
+            "- 分镜：SHOT-EP001-003\n"
+            "- 时长：3s\n"
+            "- 生成方式：图生视频\n\n"
+            "### 可复制提示词\n> 镜头3。\n\n"
+            "## GROUP-EP001-01 · 礼堂三镜\n"
+            "- 成员：MOTION-EP001-001、MOTION-EP001-002、MOTION-EP001-003\n"
+            "- 时长：11s\n"
+            "- 输入参考图：REF-KF01（顺序：1）· 剧集/EP001/制作成果/首帧图/SHOT-EP001-001.png《镜1》（用途：构图；控制：构图；不得控制：动作）；REF-KF02（顺序：2）· 剧集/EP001/制作成果/首帧图/SHOT-EP001-002.png《镜2》（用途：构图；控制：构图；不得控制：动作）\n\n"
+            "### 可复制提示词\n> 镜头1到3。\n",
+            encoding="utf-8",
+        )
+        (ep / "剪辑单.md").write_text(
+            "# EP001 剪辑单\n\n"
+            "## CUT-EP001-001 · 礼堂开场\n\n"
+            "- 来源：GROUP-EP001-01 · 制作成果/视频/GROUP-EP001-01.mp4\n"
+            "- 入点：0.00\n"
+            "- 出点：10.50\n"
+            "- 时长：10.50\n"
+            "- 声音：保留原声（婚礼礼堂掌声与原生对白）\n"
+            "- 画面：不校\n"
+            "- 字幕：无\n",
+            encoding="utf-8",
+        )
+        self.drop("剧集/EP001/制作成果/设定图/IMG-QU-SUIT.png", make_png(1776, 2368))
+        self.drop("剧集/EP001/制作成果/设定图/IMG-LOC-HALL.png", make_png(2816, 1584))
+        self.drop("剧集/EP001/制作成果/设定图/IMG-LOC-QU-HOME.png", make_png(2816, 1584))
+        self.drop("剧集/EP001/制作成果/设定图/IMG-PROP-BOUQUET.png", make_png(2048, 2048))
+        self.drop("剧集/EP001/制作成果/首帧图/SHOT-EP001-001.png", make_png(1280, 720))
+        self.drop("剧集/EP001/制作成果/首帧图/SHOT-EP001-002.png", make_png(1280, 720))
+        self.drop("剧集/EP001/制作成果/首帧图/SHOT-EP001-003.png", make_png(1280, 720))
+        self.drop("剧集/EP001/制作成果/视频/GROUP-EP001-01.mp4", movie("vide", "soun", size=(1280, 720)))
+
+        # Symlinked setting image outside project must be ignored.
+        outside = self.workspace / "outside.png"
+        outside.write_bytes(make_png(500, 500))
+        with contextlib.suppress(OSError):
+            (ep / "制作成果/设定图/IMG-OUTSIDE.png").symlink_to(outside)
+
+        project = self.project_id()
+        episode, _ = self.get(f"/api/episode?project={project}&ep=EP001")
+        media = episode["media"]
+
+        # Setting images: matched cleanly, with category guard blocking IMG-LOC-QU-HOME from 人物·曲长歌.
+        self.assertEqual(
+            {k: [item["id"] for item in v] for k, v in media["settings"].items()},
+            {
+                "人物·曲长歌": ["IMG-QU-SUIT"],
+                "造型·曲长歌白色司仪西装": ["IMG-QU-SUIT"],
+                "地点·星澜酒店婚礼大礼堂": ["IMG-LOC-HALL"],
+                "地点·曲长歌老宅": ["IMG-LOC-QU-HOME"],
+                "道具·白玫瑰新娘捧花": ["IMG-PROP-BOUQUET"],
+            },
+        )
+        self.assertEqual(media["settings"]["人物·曲长歌"][0]["shape"], [1776, 2368])
+        self.assertEqual(media["settings"]["地点·星澜酒店婚礼大礼堂"][0]["shape"], [2816, 1584])
+        self.assertEqual(media["settings"]["道具·白玫瑰新娘捧花"][0]["shape"], [2048, 2048])
+        self.assertNotIn("人物·宾客甲", media["settings"])
+        self.assertNotIn("道具·高脚红酒杯", media["settings"])
+        self.assertEqual(
+            media["imageShapes"]["剧集/EP001/制作成果/设定图/IMG-LOC-HALL.png"],
+            [2816, 1584],
+        )
+
+        # Keyframes: 001 from MOTION 起始帧 (also in frames), 002 from GROUP REF, 003 from disk 首帧图/.
+        self.assertEqual(
+            media["frames"],
+            {"SHOT-EP001-001": "剧集/EP001/制作成果/首帧图/SHOT-EP001-001.png"},
+        )
+        self.assertEqual(
+            media["keyframes"],
+            {
+                "SHOT-EP001-001": "剧集/EP001/制作成果/首帧图/SHOT-EP001-001.png",
+                "SHOT-EP001-002": "剧集/EP001/制作成果/首帧图/SHOT-EP001-002.png",
+                "SHOT-EP001-003": "剧集/EP001/制作成果/首帧图/SHOT-EP001-003.png",
+            },
+        )
+        # Video clips still point to GROUP video; video shapes do not mix in image paths.
+        self.assertEqual(media["clips"], {"CUT-EP001-001": "剧集/EP001/制作成果/视频/GROUP-EP001-01.mp4"})
+        self.assertNotIn("剧集/EP001/制作成果/设定图/IMG-LOC-HALL.png", media["shapes"])
+
+        # Cut soundNote preserves `- 声音：...` without altering edit-tool `sound` parity.
+        cut = episode["cutlist"]["cuts"][0]
+        self.assertEqual(cut["sound"], {"muted": False, "gain": 0.0, "lead": 0.0, "tail": 0.0})
+        self.assertEqual(cut["soundNote"], "保留原声（婚礼礼堂掌声与原生对白）")
+
+        # Series cast attaches primary image + stamp to 曲长歌, and None to 宾客甲.
+        series, _ = self.get(f"/api/series?project={project}")
+        cast_by_name = {person["name"]: person for person in series["cast"]}
+        self.assertEqual(
+            cast_by_name["曲长歌"]["image"]["path"],
+            "剧集/EP001/制作成果/设定图/IMG-QU-SUIT.png",
+        )
+        self.assertEqual(cast_by_name["曲长歌"]["image"]["shape"], [1776, 2368])
+        self.assertTrue(cast_by_name["曲长歌"]["image"]["stamp"])
+        self.assertIsNone(cast_by_name["宾客甲"]["image"])
+
 
 @unittest.skipUnless(dashboard_server.SECURE_DIR_FD, "already using _PathDirectory backend")
 class PathPinnedDashboardViewEndpointTests(DashboardViewEndpointTests):
@@ -4397,7 +4609,7 @@ class FrontendLogicTests(unittest.TestCase):
             (row({**CURRENT_FILM, "match": "source"}), "render"),
             (row({**CURRENT_FILM, "partial": True}), "render"),
             (row({**CURRENT_FILM, "subtitles": False}), "render"),
-            (row({**CURRENT_FILM, "match": "unknown"}), "review"),
+            (row({**CURRENT_FILM, "match": "unknown"}), "done"),
             (row(CURRENT_FILM, "剧本、分镜、视频提示词"), "review"),
             (row(CURRENT_FILM, "剧本、分镜（不含成片）"), "review"),
             *((row(CURRENT_FILM, scope), "done") for scope in (
@@ -4417,8 +4629,8 @@ class FrontendLogicTests(unittest.TestCase):
         )
         self.assertEqual([item[0] for item in result], [kind for _, kind in cases])
         self.assertEqual([item[1] for item in result[:6]], ["on", "warn", "warn", "warn", "warn", "on"])
-        # Only a render leaves the record that settles an unknown film.
-        self.assertEqual(result[5][2], "请按 EP001 的剪辑单.md 重新渲染整集成片。")
+        # Without a render record, the film is still usable as delivered rather than nagging the creator to re-render.
+        self.assertEqual(result[5][2], "请导出 EP001 的完整制作资料。")
         self.assertEqual(result[6][2], "请审查 EP001 的成片。")
 
     def test_the_length_is_the_films_only_when_the_film_is_the_episode(self) -> None:
@@ -4477,12 +4689,13 @@ class FrontendLogicTests(unittest.TestCase):
             (row("script", "board", "vidp"), "write"),
             (row("script", "board", "vidp", "cut"), "render"),
             (row("script", "cut", "film", film={**CURRENT_FILM, "match": "cut"}), "render"),
-            (row("script", "board", "vidp", "cut", "film", **current), "review"),
+            # Without a review file, a current film is already ready to export (no forced review step).
+            (row("script", "board", "vidp", "cut", "film", **current), "done"),
             (row("script", "board", "vidp", "cut", "film", "review", **current, **passed), "done"),
-            # What the review says must change still comes first.
+            # What an existing review says must change still comes first.
             (row("cut", "film", "review", **{**current, "must": [{"id": "REV-001", "title": "开场慢"}]}), "fix"),
             # A film without a cut list has nothing to be behind.
-            (row("film", film={**CURRENT_FILM, "match": "unknown"}), "review"),
+            (row("film", film={**CURRENT_FILM, "match": "unknown"}), "done"),
             (row("film", "review", film={**CURRENT_FILM, "match": "unknown"}, **passed), "done"),
         ]
         rows = [case for case, _ in cases]
@@ -4505,21 +4718,15 @@ class FrontendLogicTests(unittest.TestCase):
         rows = [{**done, "id": "EP001"}, {**done, "id": "EP002"}]
         result = self.run_app(
             f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
-            "const asks = (episodes, count) => {\n"
+            "const hasNext = (episodes, count) => {\n"
             "  logic.S.series = { title: '剧', format: { episode_count: count }, lifecycle: {}, episodes, cast: [] };\n"
-            "  return [...logic.viewOverview().matchAll(/btn sm primary\" type=\"button\" data-copy=\"([^\"]*)/g)].map((m) => m[1]);\n"
+            "  const html = logic.viewOverview();\n"
+            "  return html.includes('id=\"nextSteps\"') || html.includes('复制给助手');\n"
             "};\n"
-            "process.stdout.write(JSON.stringify([asks([], 2), asks(rows, 3), asks(rows, 2), asks(rows.slice(0, 1), 1),"
-            " asks([rows[0], { ...rows[1], id: 'EP003' }], 4)]));"
+            "process.stdout.write(JSON.stringify([hasNext([], 2), hasNext(rows, 3), hasNext(rows, 2), hasNext(rows.slice(0, 1), 1),"
+            " hasNext([rows[0], { ...rows[1], id: 'EP003' }], 4)]));"
         )
-        self.assertEqual(result, [
-            ["请为这部剧建立 EP001，先写剧本.md。"],
-            ["请为这部剧建立 EP003，先写剧本.md。"],
-            ["请导出全剧的完整制作资料。"],
-            ["请导出 EP001 的完整制作资料。"],
-            # One was left out in between.
-            ["请为这部剧建立 EP002，先写剧本.md。"],
-        ])
+        self.assertEqual(result, [False, False, False, False, False])
 
     def test_the_header_counts_a_film_that_is_behind_as_a_film(self) -> None:
         documents = ("script", "settings", "board", "imgp", "vidp", "cut", "review")
@@ -4731,8 +4938,8 @@ class FrontendLogicTests(unittest.TestCase):
                 ["write", "写图片提示词"],
                 ["cut", "出片后写剪辑单"],
                 # A film is there: the prompts skipped on the way are not asked for any more.
-                ["review", "审查这一集"],
-                ["review", "审查这一集"],
+                ["done", "导出这一集"],
+                ["done", "导出这一集"],
             ],
         )
         self.assertEqual(
@@ -4923,9 +5130,8 @@ const epRowHtml = (id) => {
 process.stdout.write(JSON.stringify({
   nextKinds: rows.map((r) => [logic.nextFor(r).kind, logic.nextFor(r).text]),
   reviewStages: rows.map((r) => logic.stageState(r, 'review')),
-  reviewPipOn: rows.map((r) => logic.pips(r).endsWith('<i class="on"></i></span>')),
-  ep001OverviewReviewWarn: epRowHtml('EP001').includes('pip warn" title="审查'),
-  ep004OverviewReviewOn: epRowHtml('EP004').includes('pip on" title="审查'),
+  pipCount: (logic.pips(rows[0]).match(/<i /g) || []).length,
+  overviewHasReviewCol: overviewHtml.includes('data-stage="review"'),
   ep001OverviewHasExport: epRowHtml('EP001').includes('可以导出'),
   ep004OverviewHasExport: epRowHtml('EP004').includes('可以导出'),
   reviseEpHasExport: reviseEpHtml.includes('可以导出'),
@@ -4947,9 +5153,8 @@ process.stdout.write(JSON.stringify({
         # A state is not a step.
         self.assertNotEqual(result["nextKinds"][3][1], "可以导出")
         self.assertEqual(result["reviewStages"], ["warn", "warn", "warn", "on"])
-        self.assertEqual(result["reviewPipOn"], [False, False, False, True])
-        self.assertTrue(result["ep001OverviewReviewWarn"])
-        self.assertTrue(result["ep004OverviewReviewOn"])
+        self.assertEqual(result["pipCount"], 7)
+        self.assertFalse(result["overviewHasReviewCol"])
         self.assertFalse(result["ep001OverviewHasExport"])
         self.assertTrue(result["ep004OverviewHasExport"])
         self.assertFalse(result["reviseEpHasExport"])
@@ -5269,7 +5474,7 @@ const okResp = (data) => ({ ok: true, status: 200, json: async () => data });
 
   process.stdout.write(JSON.stringify({
     standings,
-    overviewOffersExport: overviewDone.includes('data-copy="请导出 EP001 的完整制作资料。"'),
+    overviewHasNoNextSteps: !overviewDone.includes('id="nextSteps"') && !overviewDone.includes('复制给助手'),
     overviewHasCutDuration: overviewDone.includes('1:02'),
     promptsWrapCount: (unreadablePrompts.match(/class="wrap"/g) || []).length,
     promptsNoticeCount: (unreadablePrompts.match(/class="notice"/g) || []).length,
@@ -5291,7 +5496,7 @@ const okResp = (data) => ({ ok: true, status: 200, json: async () => data });
             [(item["text"], item["tone"]) for item in result["standings"]],
             [("可以导出", "ok"), ("1 条必须改", "bad"), ("待补材料复核", "warn"), ("写到剧本", "")],
         )
-        self.assertTrue(result["overviewOffersExport"])
+        self.assertTrue(result["overviewHasNoNextSteps"])
         self.assertTrue(result["overviewHasCutDuration"])
         self.assertEqual(result["promptsWrapCount"], 1)
         self.assertEqual(result["promptsNoticeCount"], 1)

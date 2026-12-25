@@ -78,7 +78,7 @@ const OWNER_SECTIONS = {
 // Mirrors project_tool.py's EPISODE_ID_RE.
 const EPISODE_ID = /^EP(?:[0-9]{3}|[1-9][0-9]{3,})$/;
 
-// The eight things an episode can have, in the order the work runs.
+// The seven things an episode can have, in the order the work runs.
 const STAGES = [
   { key: "script", label: "剧本", doc: "剧本.md", name: "剧本" },
   { key: "settings", label: "设定", doc: "视觉设定.md", name: "视觉设定" },
@@ -87,7 +87,6 @@ const STAGES = [
   { key: "vidp", label: "视频词", doc: "视频提示词.md", name: "视频提示词" },
   { key: "cut", label: "剪辑", doc: "剪辑单.md", name: "剪辑单" },
   { key: "film", label: "成片", doc: "", name: "成片" },
-  { key: "review", label: "审查", doc: "", name: "审查意见" },
 ];
 const DOCUMENT_STAGES = STAGES.slice(0, 5);
 
@@ -95,7 +94,6 @@ const DOCUMENT_STAGES = STAGES.slice(0, 5);
 const VIEWS = [
   { key: "", label: "概况" }, { key: "script", label: "剧本" }, { key: "settings", label: "设定" },
   { key: "board", label: "分镜" }, { key: "prompts", label: "提示词" }, { key: "film", label: "成片" },
-  { key: "review", label: "审查" },
 ];
 const VIEW_DOCS = { script: "剧本.md", settings: "视觉设定.md", board: "分镜.md", film: "剪辑单.md", review: "review" };
 
@@ -536,29 +534,23 @@ function nextFor(row) {
       detail: `现在的成片：${gaps.join("；")}`, ask: `请按 ${id} 的剪辑单.md 渲染整集成片。`, href: `#/${id}/film`,
     };
   }
-  if (!row.has.review) return { kind: "review", rank: 4, text: "审查这一集", ask: `请审查 ${id}。`, href: `#/${id}` };
-  if (!reviewPassed(row)) {
-    const provisional = row.reviewKind === "recheck";
-    return {
-      kind: "review", rank: 4,
-      text: provisional ? "补齐材料后复核审查" : "确认审查结论",
-      detail: row.reviewLabel || "审查结论待确认",
-      ask: provisional ? `请补齐 ${id} 待核对的材料后重新审查。` : `请核对 ${id} 的审查结论。`,
-      href: `#/${id}/review`,
-    };
-  }
-  if (reviewSkipsFilm(row)) {
-    return {
-      kind: "review", rank: 4, text: "成片还没审", detail: `上次审查的范围：${row.reviewScope}`,
-      ask: `请审查 ${id} 的成片。`, href: `#/${id}/film`,
-    };
-  }
-  // Without a cut list there is nothing the film could be behind.
-  if (row.has.cut && filmIs(row).match === "unknown") {
-    return {
-      kind: "review", rank: 4, text: "确认成片是当前版", detail: "这版成片没有渲染记录，无法自动确认。按剪辑单重新渲染一次就能确认；你确定它就是当前版，也可以直接导出",
-      ask: `请按 ${id} 的剪辑单.md 重新渲染整集成片。`, href: `#/${id}/film`,
-    };
+  if (row.has.review) {
+    if (!reviewPassed(row)) {
+      const provisional = row.reviewKind === "recheck";
+      return {
+        kind: "review", rank: 4,
+        text: provisional ? "补齐材料后复核审查" : "确认审查结论",
+        detail: row.reviewLabel || "审查结论待确认",
+        ask: provisional ? `请补齐 ${id} 待核对的材料后重新审查。` : `请核对 ${id} 的审查结论。`,
+        href: `#/${id}/review`,
+      };
+    }
+    if (reviewSkipsFilm(row)) {
+      return {
+        kind: "review", rank: 4, text: "成片还没审", detail: `上次审查的范围：${row.reviewScope}`,
+        ask: `请审查 ${id} 的成片。`, href: `#/${id}/film`,
+      };
+    }
   }
   return { kind: "done", rank: 8, text: "导出这一集", ask: `请导出 ${id} 的完整制作资料。`, href: `#/${id}` };
 }
@@ -576,12 +568,13 @@ function standing(row) {
     if (film.match === "cut" || film.match === "source") return { text: "成片已过期", tone: "warn" };
     if (film.partial) return { text: "只有局部试剪", tone: "warn" };
     if (!film.subtitles) return { text: "只有无字幕试看", tone: "warn" };
-    if (!row.has.review || reviewSkipsFilm(row)) return { text: "成片待审", tone: "" };
-    return { text: reviewPassed(row) ? "成片待确认" : row.reviewLabel || "待你确认", tone: "warn" };
+    if (row.has.review && !reviewPassed(row)) return { text: row.reviewLabel || "待你确认", tone: "warn" };
+    if (row.has.cut && film.match === "unknown") return { text: "已出成片", tone: "ok" };
+    return { text: "可以导出", tone: "ok" };
   }
   if (row.has.cut) return { text: "已剪，待渲染", tone: "" };
   const last = DOCUMENT_STAGES.filter((stage) => row.has[stage.key]).at(-1);
-  return { text: last ? `写到${last.label}` : "已有审查", tone: "" };
+  return { text: last ? `写到${last.label}` : "未开始", tone: "" };
 }
 
 /** Up to three next steps across the series: must-fix, then the first missing document, then editing. */
@@ -1058,7 +1051,8 @@ const query = (params) => new URLSearchParams(params).toString();
 /** A media address names the version on disk: a browser keeps playing the old film under an address it has loaded. */
 function mediaUrl(path) {
   const v = [...S.episodes.values()].map((E) => E.media?.stamps?.[path]).find(Boolean)
-    || S.series?.episodes?.flatMap((row) => [row.picture, row.picture?.still]).find((picture) => picture?.path === path)?.stamp;
+    || S.series?.episodes?.flatMap((row) => [row.picture, row.picture?.still]).find((picture) => picture?.path === path)?.stamp
+    || S.series?.cast?.find((person) => person.image?.path === path)?.image?.stamp;
   return `${S.apiBase}/api/media/content?${query({ project: S.project, path, ...(v ? { v } : {}) })}`;
 }
 
@@ -1203,7 +1197,7 @@ function renderTop(route, silent = false) {
     const state = pageState(row, key);
     return `<i class="dot ${state}" aria-hidden="true"></i>`;
   };
-  const isOffMeta = (val) => ["未写", "未剪", "未审"].includes(val);
+  const isOffMeta = (val) => ["未写", "未剪"].includes(val);
   bar.innerHTML = VIEWS.map((view) => `<a class="tab" data-stage="${view.key || "home"}" href="#/${esc(row.id)}${view.key ? `/${view.key}` : ""}" ${route.view === view.key ? 'aria-current="page"' : ""}>${dot(view.key)}<span class="lbl">${view.label}</span>${meta[view.key] ? `<span class="meta${isOffMeta(meta[view.key]) ? " off" : ""}">${esc(meta[view.key])}</span>` : ""}</a>`).join("");
   const current = $(".tab[aria-current]", bar);
   if (current) bar.scrollLeft = Math.max(0, current.offsetLeft - bar.clientWidth / 2 + current.clientWidth / 2);
@@ -1406,7 +1400,8 @@ function context(E) {
     leads,
     // Lines heard before their own picture arrives.
     early: new Set([...leads.keys()].map((sub) => squash(sub.text))),
-    frame: (shot) => E.media.frames[shot.id] || null,
+    frame: (shot) => E.media?.frames?.[shot.id] || null,
+    keyframe: (shot) => E.media?.keyframes?.[shot.id] || E.media?.frames?.[shot.id] || null,
   };
 }
 /** Every cut a shot is used in, in film order. */
@@ -1461,8 +1456,10 @@ function cutNotes(cut) {
   const picture = cut.picture === "不校" ? "不校"
     : Object.entries({ brightness: "亮度", saturation: "饱和", warmth: "色温" })
       .filter(([key]) => cut.picture?.[key] != null).map(([key, label]) => `${label} ${num(cut.picture[key])}`).join(" / ");
+  const soundNote = String(cut.soundNote || "").trim();
   return {
     sound: heard ? `原声 ${heard}` : "",
+    soundNote,
     bed: bedNote(cut.bed),
     picture: picture ? `画面 ${picture}` : "",
     replay: cut.replay ? `重放 ${cut.replay}` : "",
@@ -1495,19 +1492,20 @@ function bindFootage(root) {
   videos.forEach((video) => near.observe(video));
 }
 
-/** A shot's picture: its start frame, else a frame of its footage, else a diagram of the shot size. */
+/** A shot's picture: its keyframe / start frame, else a frame of its footage, else a diagram of the shot size. */
 function shotPicture(C, shot) {
-  const sf = startFrameState(C, shot);
+  const kf = C.keyframe(shot);
   const clip = C.clipByShot[shot.id];
-  if (sf.frame) return `<img src="${esc(mediaUrl(sf.frame))}" alt="${esc(shot.title)} 起始帧" loading="lazy">`;
+  if (kf) return `<img src="${esc(mediaUrl(kf))}" alt="${esc(shot.title)} 首帧图" loading="lazy">`;
   return clip ? footageFrame(clip, shot.title) : placeholderSVG(shot, C.wide);
 }
 function thumb(C, shot, withSeconds = true) {
   const sf = startFrameState(C, shot);
+  const kf = C.keyframe(shot);
   const clip = C.clipByShot[shot.id];
   const missing = sf.state === "bound_missing";
   const seconds = withSeconds ? shotSeconds(C, shot) : "";
-  const mark = !clip ? "" : sf.frame ? `<span class="clip" title="已有素材">${fillIcon("play")}</span>` : `<span class="from">${(clip.cut.group_shots || []).length > 1 ? "整组素材" : "素材"}</span>`;
+  const mark = !clip ? "" : kf ? `<span class="clip" title="已有素材">${fillIcon("play")}</span>` : `<span class="from">${(clip.cut.group_shots || []).length > 1 ? "整组素材" : "素材"}</span>`;
   return `<div class="thumb${C.wide ? " wide" : ""}${missing ? " thumb-missing" : ""}">${shotPicture(C, shot)}${missing ? `<span class="missing-badge" title="${esc(`起始帧文件缺失：${sf.missingPath}`)}">${icon("alert")}缺图</span>` : ""}${mark}${seconds ? `<span class="sec"${isTimed(shot) ? "" : ' title="分镜没写时长，这是剪进片子的长度"'}>${esc(seconds)}</span>` : ""}</div>`;
 }
 
@@ -1693,7 +1691,7 @@ function episodeTable(rows) {
 }
 
 function episodesBlock(rows) {
-  if (!rows.length) return "";
+  if (!rows.length) return `<div class="card empty">还没有分集</div>`;
   if (rows.length === 1 && !rows[0].legacy) return soloEpisode(rows[0]);
   const pictured = rows.length <= PICTURED_EPISODES && rows.some((row) => row.picture);
   return `<div class="section-t"><h3>分集</h3></div>\n  ${pictured ? episodeCards(rows) : episodeTable(rows)}`;
@@ -1726,15 +1724,14 @@ function viewOverview() {
   const projectFiles = (S.files || []).filter((file) => !episodeName(file.path) && creatorSection(file.path, S.status?.ownership));
   return `<div class="wrap home" data-view="overview">
   <header class="hero"><h1>《${esc(creatorTitle(series.title))}》</h1><p class="facts">${facts.map((item) => `<span>${esc(item)}</span>`).join("")}</p></header>
-  ${nextStepsCard(rows)}
   ${episodesBlock(rows)}
   ${series.cast.length ? `<div class="section-t"><h3>人物</h3></div>
-  <div class="card cast">${series.cast.map((person) => `<a class="person" href="#/${esc(person.ep)}/settings/${encodeURIComponent(settingKey("人物", person.name))}"><span class="tile" aria-hidden="true">${esc(person.name[0] || "?")}</span><div><div class="pn">${esc(person.name)}</div><div class="pd">${esc(person.desc)}</div><div class="pd">${esc(person.ep)}${person.shots == null ? "" : ` · ${person.shots} 镜`}</div></div></a>`).join("")}</div>` : ""}
+  <div class="card cast">${series.cast.map((person) => `<a class="person" href="#/${esc(person.ep)}/settings/${encodeURIComponent(settingKey("人物", person.name))}">${person.image?.path ? `<span class="tile tile-photo"><img src="${esc(mediaUrl(person.image.path))}" alt="${esc(person.name)}" loading="lazy"></span>` : `<span class="tile" aria-hidden="true">${esc(person.name[0] || "?")}</span>`}<div><div class="pn">${esc(person.name)}</div><div class="pd">${esc(person.desc)}</div><div class="pd">${esc(person.ep)}${person.shots == null ? "" : ` · ${person.shots} 镜`}</div></div></a>`).join("")}</div>` : ""}
   ${profile.length ? `<div class="section-t"><h3>节奏目标</h3></div>
   <dl class="card profile">${profile.map(([key, value]) => `<div class="row"><dt class="k">${key}</dt><dd class="v">${esc(value)}</dd></div>`).join("")}</dl>` : ""}
   ${projectFiles.length ? `<div class="section-t"><h3>项目文件</h3></div>
   <div class="card files-list">${projectFiles.slice(0, 8).map(fileRow).join("")}</div>` : ""}
-  <footer class="home-foot">${profile.length ? "" : `<span>还没定节奏目标</span><button class="quiet" type="button" data-copy="请为这部剧提出节奏目标，我确认后写入项目。" data-copy-label="已复制，去对话里发送">${icon("copy")}复制给助手</button>`}<a class="quiet" href="#/files">全部文件</a></footer>
+  <footer class="home-foot"><a class="quiet" href="#/files">全部文件</a></footer>
 </div>`;
 }
 
@@ -1752,13 +1749,22 @@ function fileRow(file) {
 
 /* ================================================================ episode home */
 
+function settingSummary(settings) {
+  if (!settings) return "";
+  const items = settings.items || [];
+  const counts = ["人物", "造型", "地点", "道具"]
+    .map((cat) => {
+      const n = items.filter((item) => item.cat === cat).length;
+      return n ? `${cat} ${n}` : "";
+    })
+    .filter(Boolean);
+  return [`${items.length} 项`, ...counts].filter(Boolean).join(" · ");
+}
+
 function viewEpisode(row, E) {
   const C = context(E);
   const { film } = E.media;
   const plays = film && !filmBroken(row);
-  const next = nextFor(row);
-  const counts = { must: 0, should: 0, could: 0 };
-  C.findings.forEach((finding) => counts[finding.sev]++);
   const spoken = C.scenes.flatMap((scene) => scene.blocks).filter((block) => block.k === "line").length;
   const sets = promptSets(row, E);
   const prompts = Object.values(sets).flat();
@@ -1767,14 +1773,12 @@ function viewEpisode(row, E) {
   const listed = (label, items) => (items.length ? `${label} ${items.length} 条${worded && !items.some((item) => item.text) ? "只有标题" : ""}` : "");
   const pages = [
     { key: "script", name: "剧本", docs: ["剧本.md"], has: row.has.script, fact: () => E.script && words(`${C.scenes.length} 场`, spoken ? `${spoken} 句台词` : "没有台词", E.metrics?.vo != null ? `旁白 ${pct(E.metrics.vo)}` : "") },
-    { key: "settings", name: "视觉设定", docs: ["视觉设定.md"], has: row.has.settings, fact: () => E.settings && words(`${E.settings.items.length} 项`, E.settings.era.period ? `时代：${E.settings.era.period}` : "") },
+    { key: "settings", name: "视觉设定", docs: ["视觉设定.md"], has: row.has.settings, fact: () => E.settings && settingSummary(E.settings) },
     { key: "board", name: "分镜", docs: ["分镜.md"], has: row.has.board, fact: () => E.board && words(`${C.shots.length} 镜`, C.total != null ? `${num(C.total)} 秒` : "", E.metrics?.avg != null ? `平均 ${num(E.metrics.avg)} 秒` : "", C.total != null && C.untimed ? `${C.untimed} 镜没写时长` : "", boardGaps(C)) },
     { key: "prompts", name: "提示词", docs: ["图片提示词.md", "视频提示词.md"], has: row.has.imgp || row.has.vidp || prompts.length > 0,
       fact: () => prompts.length && words(row.has.imgp ? listed("图片", sets.image) : "图片没写", listed("关键帧", sets.keyframe), row.has.vidp ? listed("视频", sets.video) : "视频没写", listed("配乐", sets.music), worded ? "" : "只有标题，没有正文") },
     { key: "film", name: "剪辑与成片", docs: ["剪辑单.md"], has: row.has.cut || row.has.film,
       fact: () => words(E.cutlist ? `${C.cuts.length} 段` : "", E.cutlist ? `剪辑单 ${fmt(C.cutTotal)}` : row.has.cut ? "" : "没有剪辑单", film ? filmGaps(row).join(" · ") || "已渲染成片" : "还没渲染") },
-    { key: "review", name: "审查", docs: ["review"], has: row.has.review,
-      fact: () => E.review && (E.review.verdict || C.findings.length) && words(E.review.verdict || "已写", `必须改 ${counts.must}`, `建议改 ${counts.should}`, `可以更好 ${counts.could}`, reviewMissedFilm(row) ? "没看成片" : "") },
   ];
   const line = (page) => {
     const faults = (E.notices || []).filter((notice) => page.docs.includes(notice.doc) && !titlesOnly(row, notice.doc));
@@ -1785,10 +1789,10 @@ function viewEpisode(row, E) {
   };
   const written = pages.filter((page) => page.has);
   const absent = pages.filter((page) => !page.has);
-  const spare = film && absent.some((page) => page.key !== "review");
+  const spare = film && absent.length > 0;
   const checks = rhythmChecks(E.metrics, C.profile, C.target);
   const others = (S.files || []).filter((file) => episodeName(file.path) === row.id && creatorSection(file.path) && !isStageDocument(file.path));
-  const pictured = plays ? null : C.shots.find((shot) => C.frame(shot)) || C.shots.find((shot) => C.clipByShot[shot.id]);
+  const pictured = plays ? null : C.shots.find((shot) => C.keyframe(shot)) || C.shots.find((shot) => C.clipByShot[shot.id]);
   const ratio = plays ? videoRatio(E, film) : declaredRatio(E);
   const played = plays && S.playedFilm === mediaUrl(film);
   const length = episodeLength(row);
@@ -1796,17 +1800,64 @@ function viewEpisode(row, E) {
   const facts = [length ? `${length.from} ${fmt(length.sec)}` : "", C.target != null ? `目标 ${fmt(C.target)}` : "", off ? gapText(Math.round(length.sec), C.target) : ""].filter(Boolean).join(" · ");
   const picture = plays
     ? `<div class="ep-picture" data-shape="${esc(film)}" data-css="--ratio:${ratio}"><video id="epFilm" src="${esc(mediaUrl(film))}#t=0.5"${played ? " controls" : ""} playsinline preload="metadata" aria-label="成片"></video>${played ? "" : `<button class="ep-play" type="button" data-act="play-episode" aria-label="${esc(`播放成片${length?.from === "成片" ? ` ${fmt(length.sec)}` : ""}`)}">${fillIcon("play")}</button>`}</div>`
-    : pictured ? `<a class="ep-picture" href="#/${esc(row.id)}/board/${esc(pictured.id)}" data-css="--ratio:${ratio}">${shotPicture(C, pictured)}<span class="note">${film ? "成片打不开" : "还没有成片"} · 镜 ${esc(pictured.n)} 的${C.frame(pictured) ? "起始帧" : "素材"}</span></a>` : "";
+    : pictured ? `<a class="ep-picture" href="#/${esc(row.id)}/board/${esc(pictured.id)}" data-css="--ratio:${ratio}">${shotPicture(C, pictured)}<span class="note">${film ? "成片打不开" : "还没有成片"} · 镜 ${esc(pictured.n)} 的${C.keyframe(pictured) ? "首帧图" : "素材"}</span></a>` : "";
   return `<div class="wrap" data-view="episode"><div class="ephome ${picture ? (isWide(ratio) ? "wide" : "tall") : "unseen"}">
     <header class="ep-head">${row.title ? `<div class="eyebrow">${esc(row.id)}</div>` : ""}<h2>${esc(row.title || row.id)}</h2>${facts ? `<p class="sub">${esc(facts)}</p>` : ""}</header>
     ${picture}
-    <section class="card ep-next${next.kind === "fix" ? " has-must" : ""}" aria-label="下一步"><div><div class="eyebrow">下一步</div><h3>${esc(next.text)}</h3>${next.detail ? `<p>${esc(next.detail)}</p>` : ""}</div>
-      <div class="acts">${askButton(next.ask)}${next.href !== `#/${row.id}` ? `<a class="btn sm ghost" href="${esc(next.href)}">去看</a>` : ""}</div></section>
     ${written.length ? `<section class="card pipeline" aria-label="这一集写了什么">${written.map(line).join("")}
       ${absent.length ? `<div class="pl-absent"><span class="nm">还没有</span><span>${absent.map((page) => `<a href="#/${esc(row.id)}/${page.key}">${page.name}</a>`).join("")}${spare ? '<span class="muted small">成片已经有了，前面缺的可以不补</span>' : ""}</span></div>` : ""}</section>` : ""}
-    <div class="ep-more">${checks.length > 1 ? `<div class="section-t"><h3>对照节奏目标</h3></div><div class="gauges">${checks.map((check) => gauge(check, C)).join("")}</div>` : ""}
+    <div class="ep-more">${episodeOverviewMore(row, E, C)}${checks.length > 1 ? `<div class="section-t"><h3>对照节奏目标</h3></div><div class="gauges">${checks.map((check) => gauge(check, C)).join("")}</div>` : ""}
       ${others.length ? `<details class="ep-files" id="episodeFiles"><summary>本集其他文件 <span class="muted">${others.length} 份</span>${icon("right")}</summary><div class="card files-list">${others.map(fileRow).join("")}</div></details>` : ""}</div>
   </div></div>`;
+}
+
+/** Visual highlights below the episode hero: sampled storyboard frames, scene beats, and setting photos. */
+function episodeOverviewMore(row, E, C) {
+  const kfShots = C.shots.filter((shot) => Boolean(C.keyframe(shot)));
+  let sampled = kfShots;
+  if (kfShots.length > 6) {
+    sampled = Array.from({ length: 6 }, (_, i) => kfShots[Math.round((i * (kfShots.length - 1)) / 5)]);
+  }
+  const shotRatio = C.wide ? 16 / 9 : 9 / 16;
+  const shotsBlock = sampled.length
+    ? `<div class="ep-sec"><div class="section-t"><h3>分镜预览</h3><span class="n">${C.shots.length} 镜</span><a class="ep-all" href="#/${esc(row.id)}/board">查看全部 ${icon("right")}</a></div>
+      <div class="ep-shots">${sampled.map((shot) => `<a class="card ep-shot" href="#/${esc(row.id)}/board/${esc(shot.id)}">
+        <div class="ep-shot-pic" data-css="--ratio:${shotRatio}"><img src="${esc(mediaUrl(C.keyframe(shot)))}" alt="${esc(shot.title)}" loading="lazy"><span class="ep-shot-n">${esc(shot.n)}</span>${isTimed(shot) ? `<span class="ep-shot-s">${num(shot.sec)}s</span>` : ""}</div>
+        <div class="ep-shot-t" title="${esc(shot.title)}">${esc(shot.title)}</div></a>`).join("")}</div></div>`
+    : "";
+
+  const scenesBlock = C.scenes.length
+    ? `<div class="ep-sec"><div class="section-t"><h3>场次脉络</h3><span class="n">${C.scenes.length} 场</span><a class="ep-all" href="#/${esc(row.id)}/script">看剧本 ${icon("right")}</a></div>
+      <div class="card ep-scenes">${C.scenes.map((scene) => {
+        const scShots = C.shots.filter((shot) => shot.scene === scene.id).length;
+        const scLines = (scene.blocks || []).filter((block) => block.k === "line").length;
+        const meta = [scene.space, scene.time, scShots ? `${scShots} 镜` : "", scLines ? `${scLines} 句台词` : ""].filter(Boolean).join(" · ");
+        return `<a class="ep-scene" href="#/${esc(row.id)}/script/${esc(scene.id)}"><span class="ep-sc-id">${esc(sceneShort(scene.id))}</span><span class="ep-sc-main"><span class="ep-sc-pl">${esc(scene.place || scene.id)}</span>${meta ? `<span class="ep-sc-m">${esc(meta)}</span>` : ""}</span>${icon("right")}</a>`;
+      }).join("")}</div></div>`
+    : "";
+
+  const allItems = E.settings?.items || [];
+  const withPhoto = [];
+  for (const cat of ["人物", "地点", "道具", "造型"]) {
+    for (const item of allItems) {
+      if (item.cat !== cat) continue;
+      const key = settingKey(item.cat, item.name);
+      const photo = (E.media?.settings?.[key] || []).find((p) => p?.path);
+      if (photo) withPhoto.push({ item, key, photo });
+    }
+  }
+  const assetsBlock = withPhoto.length
+    ? `<div class="ep-sec"><div class="section-t"><h3>视觉设定</h3><span class="n">${allItems.length} 项</span><a class="ep-all" href="#/${esc(row.id)}/settings">查看全部 ${icon("right")}</a></div>
+      <div class="ep-assets">${withPhoto.slice(0, 6).map(({ item, key, photo }) => `<a class="card ep-asset" href="#/${esc(row.id)}/settings/${encodeURIComponent(key)}">
+        <div class="ep-asset-pic"><img src="${esc(mediaUrl(photo.path))}" alt="${esc(item.name)}" loading="lazy"></div>
+        <div class="ep-asset-meta"><div class="ep-asset-nm" title="${esc(item.name)}">${esc(item.name)}</div><div class="ep-asset-cat">${esc(item.cat)}</div></div></a>`).join("")}</div></div>`
+    : "";
+
+  const splitBlock = scenesBlock || assetsBlock
+    ? `<div class="ep-split${scenesBlock && assetsBlock ? " two" : ""}">${scenesBlock}${assetsBlock}</div>`
+    : "";
+
+  return `${shotsBlock}${splitBlock}`;
 }
 
 /** The film starts where it is shown. Until then it is a picture with one button; the picture is not the film's beginning, so playing goes back to that. */
@@ -1822,7 +1873,7 @@ function playEpisode(button) {
 
 function isStageDocument(path) {
   const parts = pathSegments(path);
-  return parts.length === 3 && ["剧本.md", "视觉设定.md", "分镜.md", "图片提示词.md", "视频提示词.md", "剪辑单.md"].includes(parts[2]) || /-审查\.md$/.test(parts.at(-1) || "");
+  return parts.length === 3 && ["剧本.md", "视觉设定.md", "分镜.md", "图片提示词.md", "视频提示词.md", "剪辑单.md"].includes(parts[2]);
 }
 
 function viewLegacyEpisode(row) {
@@ -1981,7 +2032,7 @@ function viewBoard(row, E, arg, q) {
     return `<article class="card shot ${arg === shot.id ? "sel" : ""}" data-shot="${esc(shot.id)}" id="c-${esc(shot.id)}" tabindex="0" aria-label="${esc(`${shot.n} ${shot.title}`)}">
       ${thumb(C, shot)}
       <div><div class="hd"><span class="no">${esc(shot.n)}</span>${shot.title ? `<span class="tt">${esc(shot.title)}</span>` : ""}</div>
-        ${C.sized || shot.moveKind ? `<div class="pills">${C.sized ? `<span class="pill">${esc(shot.scale || "未写景别")}</span>` : ""}${shot.moveKind ? `<span class="pill">${esc(shot.moveKind)}</span>` : ""}</div>` : ""}
+        ${C.sized || shot.moveKind ? `<div class="pills">${C.sized ? `<span class="pill">${esc(shot.scale || "未写景别")}</span>` : ""}${shot.moveKind ? `<span class="pill move-pill" title="${esc(shot.moveKind)}">${esc(shot.moveKind)}</span>` : ""}</div>` : ""}
         ${chain(shot) ? `<div class="chain">${chain(shot)}</div>` : ""}
         <div class="sndrow">${soundFlags(C, shot)}</div></div>
       ${found.length ? `<span class="rev"><span class="revdot ${found[0].sev === "must" ? "" : found[0].sev}">${icon("alert")}${found.length}</span></span>` : ""}
@@ -1990,7 +2041,7 @@ function viewBoard(row, E, arg, q) {
     const sf = startFrameState(C, shot);
     const missing = sf.state === "bound_missing";
     const flags = soundFlags(C, shot);
-    return `<tr data-shot="${esc(shot.id)}" class="${arg === shot.id ? "sel" : ""}"><td><div class="mini${C.wide ? " wide" : ""}${missing ? " thumb-missing" : ""}"${missing ? ` title="${esc(`起始帧文件缺失：${sf.missingPath}`)}"` : ""}>${shotPicture(C, shot)}</div></td><td class="mono">${esc(shot.n)}</td>${titled ? `<td><b>${esc(shot.title)}</b></td>` : ""}<td class="mono col-sec">${esc(shotSeconds(C, shot))}</td>${C.sized ? `<td class="col-scale">${esc(shot.scale || "—")}</td>` : ""}${moved ? `<td class="hide-m col-move">${esc(shot.moveKind)}</td>` : ""}${C.acted ? `<td class="hide-m"><div class="clamp2">${esc([shot.start, shot.end].filter(Boolean).join(" → "))}</div></td>` : ""}<td class="hide-m col-sound">${flags ? `<div class="snd-flags">${flags}</div>` : ""}</td></tr>`;
+    return `<tr data-shot="${esc(shot.id)}" class="${arg === shot.id ? "sel" : ""}"><td><div class="mini${C.wide ? " wide" : ""}${missing ? " thumb-missing" : ""}"${missing ? ` title="${esc(`起始帧文件缺失：${sf.missingPath}`)}"` : ""}>${shotPicture(C, shot)}</div></td><td class="mono">${esc(shot.n)}</td>${titled ? `<td><b>${esc(shot.title)}</b></td>` : ""}<td class="mono col-sec">${esc(shotSeconds(C, shot))}</td>${C.sized ? `<td class="col-scale">${esc(shot.scale || "—")}</td>` : ""}${moved ? `<td class="hide-m col-move" title="${esc(shot.moveKind)}">${esc(shot.moveKind)}</td>` : ""}${C.acted ? `<td class="hide-m"><div class="clamp2">${esc([shot.start, shot.end].filter(Boolean).join(" → "))}</div></td>` : ""}<td class="hide-m col-sound">${flags ? `<div class="snd-flags">${flags}</div>` : ""}</td></tr>`;
   }).join("");
   return `<div class="wrap" data-view="board">
   <div class="head"><div><h2>分镜</h2><div class="sub">${esc([`${C.shots.length} 镜`, C.total != null ? `${num(C.total)} 秒` : E.cutlist ? `剪出来 ${fmt(C.cutTotal)}` : "", C.scenes.length ? `${C.scenes.length} 场` : "", boardGaps(C)].filter(Boolean).join(" · "))}</div></div>
@@ -2008,14 +2059,44 @@ function viewBoard(row, E, arg, q) {
   </div>`;
 }
 
+function imageShapeClass(ratio) {
+  if (!(ratio > 0)) return "";
+  if (ratio > 1.2) return " ref-wide";
+  if (ratio >= 0.85) return " ref-square";
+  return "";
+}
+
+/** Adapt reference / setting containers to loaded images when server shape metadata wasn't present. */
+function bindImageShapes(root) {
+  for (const img of $$("img[data-adapt-ref]", root)) {
+    const apply = () => {
+      const ratio = ratioOf([img.naturalWidth, img.naturalHeight]);
+      if (!ratio) return;
+      const card = img.closest(".ref");
+      const thumbBox = img.closest(".thumb");
+      if (card) {
+        card.classList.toggle("ref-wide", ratio > 1.2);
+        card.classList.toggle("ref-square", ratio >= 0.85 && ratio <= 1.2);
+      }
+      if (thumbBox) thumbBox.style.aspectRatio = String(Number(ratio.toFixed(3)));
+    };
+    if (img.complete && img.naturalWidth > 0) apply();
+    else img.addEventListener("load", apply, { once: true });
+  }
+}
+
 /** The pictures a shot is generated from, next to its clip: faces, clothes and props are compared by eye. */
 function refStrip(shot, media) {
   const slots = shot.refs.filter((slot) => slot.path);
   return slots.length ? `<div class="refs">${slots.map((slot) => {
     const label = esc([...new Set([slot.name, slot.use].filter(Boolean))].join(" · "));
     if (!media.stamps?.[slot.path]) return `<div class="ref"><div class="thumb thumb-missing"><span class="missing-badge">${icon("alert")}缺图</span></div><span class="slot">${label}<br><span class="mono">${esc(slot.path)}</span></span></div>`;
-    const picture = mediaKind(slot.path) === "image" ? `<img src="${esc(mediaUrl(slot.path))}" alt="${label}" loading="lazy">` : icon("media");
-    return `<a class="ref" href="#/file?${esc(query({ path: slot.path }))}" title="${esc(slot.path)}"><div class="thumb">${picture}</div><span class="slot">${label}</span></a>`;
+    const isImage = mediaKind(slot.path) === "image";
+    const ratio = isImage ? ratioOf(media.imageShapes?.[slot.path]) : 0;
+    const shapeCls = isImage ? imageShapeClass(ratio) : "";
+    const thumbCss = ratio > 0 ? ` data-css="aspect-ratio:${ratio.toFixed(3)}"` : "";
+    const picture = isImage ? `<img src="${esc(mediaUrl(slot.path))}" alt="${label}" loading="lazy"${ratio > 0 ? "" : ' data-adapt-ref="1"'}>` : icon("media");
+    return `<a class="ref${shapeCls}" href="#/file?${esc(query({ path: slot.path }))}" title="${esc(slot.path)}"><div class="thumb"${thumbCss}>${picture}</div><span class="slot">${label}</span></a>`;
   }).join("")}</div>` : "";
 }
 
@@ -2038,6 +2119,7 @@ function renderInspector(row, E, id) {
   const clip = shown ? { path: E.media.clips[shown.id], cut: shown } : C.clipByShot[shot.id];
   const sf = startFrameState(C, shot);
   const frame = sf.frame;
+  const posterPath = frame || C.keyframe(shot);
   const before = C.shots.slice(0, index);
   const startAt = before.every(isTimed) ? ` · 第 ${fmt(before.reduce((sum, item) => sum + item.sec, 0))} 起` : "";
   const cutFor = isTimed(shot) ? "" : shotSeconds(C, shot).replace(/^剪出 (.+)s$/, "剪出来 $1 秒");
@@ -2054,7 +2136,9 @@ function renderInspector(row, E, id) {
       ? '<div class="muted small ins-media-note">已有起始帧</div>'
       : sf.state === "bound_missing"
         ? '<div class="small ins-media-note missing">起始帧文件缺失</div>'
-        : `<div class="muted small ins-media-note">${shot.refState === "t2v" ? "文生视频" : "还没有画面"}</div>`;
+        : posterPath
+          ? '<div class="muted small ins-media-note">已有首帧图</div>'
+          : `<div class="muted small ins-media-note">${shot.refState === "t2v" ? "文生视频" : "还没有画面"}</div>`;
   const ratio = clip && !clip.cut.still ? videoRatio(E, clip.path) : declaredRatio(E);
   const quickPrompt = prompt?.prompt
     ? { text: prompt.prompt, key: prompt.id }
@@ -2069,7 +2153,7 @@ function renderInspector(row, E, id) {
   <div class="ins-body">
     ${found.map((finding) => `<a class="refstate ${finding.sev === "must" ? "must" : "pending"}" href="#/${esc(row.id)}/review/${esc(finding.id)}"><span class="tag ${finding.sev}">${SEVERITY_LABEL[finding.sev]}</span><span><b>${esc(finding.title)}</b><br><span class="muted">${esc(finding.fix)}</span></span></a>`).join("")}
     <div class="ins-media${isWide(ratio) ? " wide" : ""}" ${clip && !clip.cut.still ? `data-shape="${esc(clip.path)}"` : ""} data-css="--ratio:${ratio}">
-      <div>${clip?.cut.still ? `<div class="thumb"><img src="${esc(mediaUrl(clip.path))}" alt="${esc(shot.title)} 关键帧"></div>` : clip ? `<div class="thumb"><video src="${esc(mediaUrl(clip.path))}#t=${num(clip.cut.in)},${num(clip.cut.out)}" ${frame ? `poster="${esc(mediaUrl(frame))}"` : ""} controls playsinline preload="metadata"></video></div>` : thumb(C, shot, false)}
+      <div>${clip?.cut.still ? `<div class="thumb"><img src="${esc(mediaUrl(clip.path))}" alt="${esc(shot.title)} 关键帧"></div>` : clip ? `<div class="thumb"><video src="${esc(mediaUrl(clip.path))}#t=${num(clip.cut.in)},${num(clip.cut.out)}" ${posterPath ? `poster="${esc(mediaUrl(posterPath))}"` : ""} controls playsinline preload="metadata"></video></div>` : thumb(C, shot, false)}
         ${mediaCaption}</div>
       <div class="facts">
         ${fact("时长", isTimed(shot) ? `${esc(num(shot.sec))} 秒${startAt}` : esc(cutFor))}
@@ -2082,7 +2166,7 @@ function renderInspector(row, E, id) {
       ${shot.imgs.length ? `<div class="pills">${shot.imgs.map((img) => `<a class="pill id" href="#/${esc(row.id)}/prompts/image?id=${esc(img.id)}" title="${esc(`${img.name} · 控制：${img.ctl}`)}">${esc(img.id)}</a>`).join("")}</div>` : ""}</div>`}
     <div class="ins-quick">${editButton(E.docs["分镜.md"], shot.id, "在分镜.md 里编辑这一镜", "btn sm")}${quickPrompt ? copyButton(quickPrompt.text, quickPrompt.key, "复制提示词") : ""}${(E.media.takes || []).length > 1 ? compareLink(row, { a: clip && !clip.cut.still ? clip.path : "", shot: shot.id }, clip && !clip.cut.still ? "和另一条素材对比" : "对比素材", "btn sm") : ""}</div>
     ${cuts.length ? `<div class="ins-sec" id="insCuts"><h4>剪辑 · ${cuts.length} 段</h4>${cuts.map((cut) => { const notes = cutNotes(cut); const has = Boolean(E.media.clips[cut.id]);
-      return `<div class="ins-cut"><button class="pill id${clip?.cut.id === cut.id ? " on" : ""}" type="button" data-ins-cut="${esc(cut.id)}" aria-pressed="${clip?.cut.id === cut.id}" ${has ? "" : "disabled"}>${esc(cut.n)}</button><div><span class="mono">${cut.in.toFixed(2)}–${cut.out.toFixed(2)}</span>${has ? "" : ' <span class="muted">缺素材文件</span>'}${[notes.sound, notes.bed, notes.picture, notes.replay].filter(Boolean).map((note) => ` <span class="pill note">${esc(note)}</span>`).join("")}${cutLines(C, cut).map(({ sub, note }) => `<span class="subline">「${esc(sub.text)}」${note ? `<span class="muted small">${esc(note)}</span>` : ""}</span>`).join("")}</div></div>`; }).join("")}</div>` : ""}
+      return `<div class="ins-cut"><button class="pill id${clip?.cut.id === cut.id ? " on" : ""}" type="button" data-ins-cut="${esc(cut.id)}" aria-pressed="${clip?.cut.id === cut.id}" ${has ? "" : "disabled"}>${esc(cut.n)}</button><div><span class="mono">${cut.in.toFixed(2)}–${cut.out.toFixed(2)}</span>${has ? "" : ' <span class="muted">缺素材文件</span>'}${[notes.sound || notes.soundNote, notes.bed, notes.picture, notes.replay].filter(Boolean).map((note) => ` <span class="pill note">${esc(note)}</span>`).join("")}${cutLines(C, cut).map(({ sub, note }) => `<span class="subline">「${esc(sub.text)}」${note ? `<span class="muted small">${esc(note)}</span>` : ""}</span>`).join("")}</div></div>`; }).join("")}</div>` : ""}
     ${shot.purpose ? `<div class="ins-sec"><h4>目的</h4><p class="purpose">${esc(shot.purpose)}</p></div>` : ""}
     ${(() => { const block = (E.board?.blocking || []).find((item) => item.scene === shot.scene); return block ? `<div class="ins-sec" id="insBlocking"><h4>场景站位</h4>${blockingRows(block)}</div>` : ""; })()}
     ${steps.length ? `<div class="ins-sec"><h4>动作</h4><div class="timeline3">${steps.map(([key, said, cls]) => `<div class="${cls}"><b>${key}</b>${esc(said)}</div>`).join("")}</div></div>` : ""}
@@ -2096,6 +2180,7 @@ function renderInspector(row, E, id) {
   host.dataset.back = `#/${row.id}/board${qs}`;
   applyCss(host);
   bindShapes(host);
+  bindImageShapes(host);
 }
 
 /* ================================================================ settings */
@@ -2127,6 +2212,18 @@ function entryLocks(item) {
   return item?.lock ? [item.lock] : [];
 }
 
+function settingPhotosHTML(photos, item, media) {
+  if (!photos.length) return "";
+  const multi = photos.length > 1;
+  return `<div class="asset-media${multi ? " multi" : ""}">${photos.map((photo) => {
+    const ratio = ratioOf(photo.shape || media?.imageShapes?.[photo.path]);
+    const shapeCls = ratio > 1.2 ? " landscape" : ratio >= 0.85 ? " square" : " portrait";
+    const label = photo.title || item.name;
+    const url = mediaUrl(photo.path);
+    return `<a class="asset-photo${shapeCls}" href="#/file?${esc(query({ path: photo.path }))}" data-lightbox-src="${esc(url)}" data-lightbox-title="${esc(label)}" data-lightbox-id="${esc(photo.id || "")}" data-lightbox-path="${esc(photo.path)}" title="${esc(`点击预览：${label}`)}"><img src="${esc(url)}" alt="${esc(label)}" loading="lazy">${photo.id ? `<span class="asset-photo-id">${esc(photo.id)}</span>` : ""}</a>`;
+  }).join("")}</div>`;
+}
+
 function viewSettings(row, E) {
   if (!row.has.settings) return missingView(row, "settings");
   if (!E.settings) return rawFallback(E, "视觉设定.md", "视觉设定");
@@ -2139,8 +2236,10 @@ function viewSettings(row, E) {
     const anchor = item.fields["外观特征"];
     const rest = Object.entries(item.fields).filter(([key]) => key !== "外观特征");
     const key = settingKey(item.cat, item.name);
-    return `<article class="card asset" id="a-${esc(key)}" data-entry="${esc(item.name)}" data-cat="${esc(item.cat)}">
-      <div class="asset-h"><span class="tile">${item.cat === "人物" ? esc(item.name[0]) : icon(item.cat === "地点" ? "place" : item.cat === "造型" ? "person" : "prop")}</span><div><div class="nm">${esc(item.name)}</div><div class="cat">${esc(item.cat)}${item.designators.length ? ` · 提示词名称 <span class="mono">${esc(item.designators.join("、"))}</span>` : ""}</div></div></div>
+    const photos = (E.media?.settings?.[key] || []).filter((photo) => photo?.path);
+    return `<article class="card asset${photos.length ? " has-photo" : ""}" id="a-${esc(key)}" data-entry="${esc(item.name)}" data-cat="${esc(item.cat)}">
+      ${settingPhotosHTML(photos, item, E.media)}
+      <div class="asset-h">${photos.length ? "" : `<span class="tile">${item.cat === "人物" ? esc(item.name[0]) : icon(item.cat === "地点" ? "place" : item.cat === "造型" ? "person" : "prop")}</span>`}<div><div class="nm">${esc(item.name)}</div><div class="cat">${esc(item.cat)}${item.designators.length ? ` · 提示词名称 <span class="mono">${esc(item.designators.join("、"))}</span>` : ""}</div></div></div>
       ${item.overlay ? '<span class="overlay-note">后期叠加</span>' : ""}
       ${item.desc.map((line) => `<p class="desc">${esc(line)}</p>`).join("")}
       ${anchor ? `<div class="anchor"><b>外观特征</b>${esc(anchor)}</div>` : ""}
@@ -2152,11 +2251,11 @@ function viewSettings(row, E) {
   };
   // What the strip on every card says, once, over the first of them.
   const key = !C.peopled ? "" : `<div class="strip-key"><span>每格一镜</span><span><i class="on"></i>出场</span>${settings.items.some((item) => entryLocks(item).some((lock) => lock.shots?.length)) ? '<span><i class="lk"></i>出场，连戏锁生效</span>' : ""}</div>`;
+  const hasFacets = settings.era.facets.length > 0;
   return `<div class="wrap" data-view="settings">
     <div class="head"><div><h2>视觉设定</h2><div class="sub">${esc(settings.form)}</div></div><div class="actions">${editButton(E.docs["视觉设定.md"], "", "编辑原文", "btn ghost")}</div></div>
     ${pageNotices(E, ["视觉设定.md"], ["分镜.md"])}
-    ${settings.era.period || settings.era.facets.length ? `<section class="era"><div class="era-l"><div class="eyebrow">时代背景</div><div class="p">${esc(settings.era.period)}</div></div>
-      <div class="era-r">${settings.era.facets.map((facet) => `<div><div class="k">${esc(facet.k)}</div><div class="v">${esc(facet.v)}</div></div>`).join("")}</div></section>` : ""}
+    ${settings.era.period || hasFacets ? `<section class="era${hasFacets ? "" : " era-solo"}"><div class="era-l"><div class="eyebrow">时代背景</div><div class="p">${esc(settings.era.period)}</div></div>${hasFacets ? `<div class="era-r">${settings.era.facets.map((facet) => `<div><div class="k">${esc(facet.k)}</div><div class="v">${esc(facet.v)}</div></div>`).join("")}</div>` : ""}</section>` : ""}
     ${["人物", "造型", "地点", "道具"].filter((category) => settings.items.some((item) => item.cat === category)).map((category, at) => { const items = settings.items.filter((item) => item.cat === category);
       return `<div class="section-t"><h3>${category}</h3><span class="n">${items.length}</span>${at ? "" : key}</div><div class="assets">${items.map(card).join("")}</div>`; }).join("")}
   </div>`;
@@ -2313,7 +2412,8 @@ function ownSoundRow(C, X) {
     const heard = footage !== "missing" && footage !== "silent";
     const early = heard ? Math.min(lead || 0, cut.in, cut.at) : 0;
     const late = heard ? Math.min(tail || 0, C.cutTotal - end) : 0;
-    const written = cutNotes(cut).sound;
+    const notes = cutNotes(cut);
+    const written = notes.sound || notes.soundNote;
     const said = footage === "missing" ? "缺素材文件"
       : footage === "silent" ? `素材没有声音${written ? ` · 剪辑单写了${written}` : ""}`
         : written || (footage ? "剪辑单没有改动原声，素材有没有声音没检查" : "原声跟着画面");
@@ -2389,28 +2489,37 @@ function viewFilm(row, E, arg, q) {
     <div class="tl-row"><span></span><div class="tl-ruler">${ticks.join("")}</div></div>
     <div class="tl-row"><span class="tl-lab">画面</span><div class="tl-track">${C.cuts.map((cut, i) => `<button class="tl-cut ${i % 2 ? "b" : ""}${cut.still ? " still" : ""}" type="button" data-cut="${esc(cut.id)}" data-css="left:${X(cut.at)};width:calc(${X(cut.sec)} - 2px)" data-tip-b="${esc(cut.n)}" data-tip="${esc(`${cut.title} · ${num(cut.sec)}s${cut.still ? ` · 静帧 ${moveLabel(cut)}` : ""}${Object.values(cutNotes(cut)).filter(Boolean).map((note) => ` · ${note}`).join("")}`)}">${esc(cut.n.slice(-2))}</button>`).join("")}</div></div>
     ${ownSoundRow(C, X)}
-    <div class="tl-row"><span class="tl-lab">字幕</span><div class="tl-track">${C.cuts.flatMap((cut) => cut.subs.map((sub) => { const s = sub.s ?? 0; const e = sub.e ?? cut.sec; return `<span class="tl-sub ${kindOf(sub.text)}" data-css="left:${X(cut.at + s)};width:${X(Math.max(0.1, e - s))}" data-tip="${esc(sub.text)}">${esc(sub.text)}</span>`; })).join("")}</div></div>
+    <div class="tl-row"><span class="tl-lab">字幕</span><div class="tl-track">${C.cuts.flatMap((cut) => cut.subs.map((sub) => { const s = sub.s ?? 0; const e = sub.e ?? cut.sec; const dur = Math.max(0.1, e - s); return `<span class="tl-sub ${kindOf(sub.text)}${dur / total < 0.028 ? " tight" : ""}" data-css="left:${X(cut.at + s)};width:calc(${X(dur)} - 2px)" data-tip="${esc(sub.text)}">${esc(sub.text)}</span>`; })).join("")}</div></div>
     ${pauseRow(C, X, Boolean(E.media.film))}
-    ${track("画面文字", C.cuts.flatMap((cut) => cut.texts.map((text) => `<span class="tl-txt" data-css="left:${X(cut.at + text.s)};width:${X(Math.max(0.1, text.e - text.s))}" data-tip-b="${esc(text.style)}" data-tip="${esc(text.items.join(" ｜ "))}">${esc(text.style)}</span>`)).join(""))}
+    ${track("画面文字", C.cuts.flatMap((cut) => cut.texts.map((text) => { const dur = Math.max(0.1, text.e - text.s); return `<span class="tl-txt${dur / total < 0.036 ? " tight" : ""}" data-css="left:${X(cut.at + text.s)};width:calc(${X(dur)} - 2px)" data-tip-b="${esc(text.style)}" data-tip="${esc(text.items.join(" ｜ "))}">${esc(text.style)}</span>`; })).join(""))}
     ${track("音效", C.cuts.map((cut) => files(cut, cut.sfx, "", (name, sfx) => `${name} · ${num(sfx.gain)} dB`)).join(""))}
     ${track("配音", C.cuts.map((cut) => files(cut, cut.voices, " tl-voice", (name, voice) => `${name}${voice.gain ? ` · ${num(voice.gain)} dB` : ""}`)).join(""))}
     <div class="tl-head" id="playhead" data-css="left:64px"></div><div class="tl-hit" id="tlhit" aria-label="点击跳转"></div></div>` : "";
   const rows = C.cuts.map((cut) => { const notes = cutNotes(cut); return `<tr data-cut="${esc(cut.id)}" id="r-${esc(cut.id)}"><td class="mono">${esc(cut.n)}</td><td><b>${esc(cut.title)}</b><div class="muted small">${cut.still ? `<span class="pill">静帧 · ${esc(moveLabel(cut))}</span> ` : ""}${[notes.picture, notes.replay].filter(Boolean).map((note) => `<span class="pill note">${esc(note)}</span> `).join("")}${C.shot[cut.shot] ? `<a href="#/${esc(row.id)}/board/${esc(cut.shot)}">镜 ${esc(sceneShort(cut.shot))}</a> · ` : ""}<span class="mono">${fmt(cut.at)}</span><span class="mono in-out">${cut.in.toFixed(2)}–${cut.out.toFixed(2)}</span></div></td>
     <td class="mono hide-m">${cut.in.toFixed(2)}–${cut.out.toFixed(2)}</td><td class="mono">${esc(num(cut.sec))}s</td>
     <td>${cut.subs.map((sub) => `<span class="subline">${highlight(sub.text, sub.keys)}</span>`).join("") || '<span class="muted">—</span>'}${cut.texts.map((text) => `<div><span class="stxt">${esc(text.style)}｜${esc(text.items.join("｜"))}</span></div>`).join("")}</td>
-    <td class="hide-m">${notes.sound ? `<span class="pill note">${esc(notes.sound)}</span>` : ""}${notes.bed ? `<span class="pill note"${cut.bed.path ? ` title="${esc(cut.bed.path)}"` : ""}>${esc(notes.bed)}</span>` : ""}${cut.voices.map((voice) => `<span class="pill id">${icon("voice")}${esc(voice.path.split("/").at(-1))}</span>`).join("")}${cut.sfx.map((sfx) => `<span class="pill id">${icon("sfx")}${esc(sfx.path.split("/").at(-1))}</span>`).join("")}</td></tr>`; }).join("");
+    <td class="hide-m">${(() => {
+      const parts = [
+        notes.sound ? `<span class="pill note">${esc(notes.sound)}</span>` : "",
+        notes.soundNote && notes.soundNote !== notes.sound ? `<span class="pill note" title="${esc(notes.soundNote)}">${esc(notes.soundNote)}</span>` : "",
+        notes.bed ? `<span class="pill note"${cut.bed.path ? ` title="${esc(cut.bed.path)}"` : ""}>${esc(notes.bed)}</span>` : "",
+        ...cut.voices.map((voice) => `<span class="pill id">${icon("voice")}${esc(voice.path.split("/").at(-1))}</span>`),
+        ...cut.sfx.map((sfx) => `<span class="pill id">${icon("sfx")}${esc(sfx.path.split("/").at(-1))}</span>`),
+      ].filter(Boolean);
+      return parts.length ? `<div class="pills">${parts.join("")}</div>` : '<span class="muted">—</span>';
+    })()}</td></tr>`; }).join("");
   const film = E.media.film;
   const gaps = film ? filmGaps(row) : [];
   const settled = film && filmSettled(row);
-  const ask = CL ? `请按 ${row.id} 的剪辑单.md 渲染${film ? "整集" : ""}成片。` : "";
-  const stand = !film || !(CL || gaps.length) ? "" : `<div class="pills" id="filmState">${settled ? statusMark(true, ["当前版"])
-    : (gaps.length ? gaps : ["无法确认是否对应当前剪辑单"]).map((gap) => `<span class="status ${gaps.length ? "warn" : "off"}">${icon("alert")}${esc(gap)}</span>`).join("")}</div><div class="notice" id="filmLength" role="note" hidden></div>`;
+  const showState = Boolean(film && (settled || gaps.length));
+  const stand = !film || !(CL || gaps.length) ? "" : `${showState ? `<div class="pills" id="filmState">${settled ? statusMark(true, ["当前版"])
+    : gaps.map((gap) => `<span class="status warn">${icon("alert")}${esc(gap)}</span>`).join("")}</div>` : ""}<div class="notice" id="filmLength" role="note" hidden></div>`;
   const ratio = videoRatio(E, film);
   const tracks = (timeline.match(/class="tl-lab"/g) || []).length;
   return `<div class="wrap" data-view="film">${header}${filmNotices(E)}<div class="film${isWide(ratio) ? (film ? " wide" : " wide-to-come") : ""}" ${film ? `data-shape="${esc(film)}"` : ""} data-css="--ratio:${ratio};--tracks:${tracks}">
       <div class="player"><div class="frame">${film ? `<video id="film" src="${esc(mediaUrl(film))}" controls playsinline preload="metadata"></video>` : `<span class="ph-note">暂无成片</span>`}</div>
         ${CL ? `<div class="now"><span id="nowCut">${C.cuts[0] ? `CUT ${esc(C.cuts[0].n)} · ${esc(C.cuts[0].title)}` : ""}</span><span id="nowTime">0:00 / ${fmt(C.cutTotal)}</span></div>` : ""}
-        ${stand}${film && E.media.previous ? `<a class="btn" id="compareFilms" href="#/${esc(row.id)}/film/versions">${icon("sides")}和上一版对比</a>` : ""}${settled ? "" : askButton(ask, false, "复制渲染请求")}</div>
+        ${stand}${film && E.media.previous ? `<a class="btn" id="compareFilms" href="#/${esc(row.id)}/film/versions">${icon("sides")}和上一版对比</a>` : ""}</div>
       <div class="film-body">
         ${CL ? `<div class="deliv">${[CL.target != null ? `目标 ${num(CL.target)} 秒` : "", CL.frame ? `${S.series.format.aspect_ratio ? `${S.series.format.aspect_ratio} · ` : ""}${CL.frame.join("×")}${CL.fps ? ` · ${num(CL.fps)}fps` : ""}` : "", CL.lufs != null ? `响度 ${num(CL.lufs)} LUFS` : "", CL.burn ? "硬字幕" : "不烧字幕", CL.grain != null ? `颗粒 ${num(CL.grain)}` : "", CL.shot_match ? "接镜匹配" : CL.shot_match === false ? "接镜匹配 关" : "接镜匹配 读不出", CL.end_fade ? `片尾淡出 ${num(CL.end_fade)} 秒` : ""].filter(Boolean).map((item) => `<span class="pill">${esc(item)}</span>`).join("")}</div>
         <section class="card tl">${timeline}</section>${timelineKey(C)}
@@ -2422,7 +2531,7 @@ function viewFilm(row, E, arg, q) {
 /** 切点预览 sheets of `verify`: the frames around every cut, where stray frames and flashes show. */
 function seamSheets(media, row) {
   if (!media.seams?.length) return "";
-  return `<div class="section-t"><h3>切点预览</h3><span class="n">每行一个切点，左边切前，右边切后</span>${media.seamsStale ? `<span class="status warn">${icon("alert")}比当前成片旧，切点可能对不上</span>${askButton(`请对 ${row.id} 的当前成片重新跑一次 verify，更新切点预览。`, false, "复制更新请求")}` : ""}</div>
+  return `<div class="section-t"><h3>切点预览</h3><span class="n">每行一个切点，左边切前，右边切后</span>${media.seamsStale ? `<span class="status warn">${icon("alert")}比当前成片旧，切点可能对不上</span>` : ""}</div>
     <div class="seams">${media.seams.map((path) => `<a href="#/file?${esc(query({ path }))}"><img src="${esc(mediaUrl(path))}" alt="${esc(fileLabel(path))}" loading="lazy"></a>`).join("")}</div>`;
 }
 
@@ -2431,13 +2540,21 @@ function clipsView(C, row, loose, more) {
   const grid = `clips${C.wide ? " wide" : ""}`;
   const box = `thumb${C.wide ? " wide" : ""}`;
   const others = loose.length ? `<div class="section-t"><h3>本集其他素材</h3><span class="n">${loose.length} 条 · 未对应到镜头${more}</span></div>
-    <div class="${grid}" id="looseClips">${loose.map((path) => { const name = esc(pathSegments(path).at(-1)); return `<a class="cliptile" href="#/file?${esc(query({ path }))}"><div class="${box}"><video src="${esc(mediaUrl(path))}#t=0.5" preload="metadata" muted playsinline></video></div><span class="m" title="${name}">${name}</span></a>`; }).join("")}</div>` : "";
+    <div class="${grid}" id="looseClips">${loose.map((path) => { const name = esc(pathSegments(path).at(-1)); return `<a class="cliptile" href="#/file?${esc(query({ path }))}"><div class="${box}"><video data-lazy="${esc(mediaUrl(path))}#t=0.5" preload="metadata" muted playsinline></video></div><span class="m" title="${name}">${name}</span></a>`; }).join("")}</div>` : "";
   if (!C.shots.length) return `<div class="empty"><p>${row.has.board ? "分镜读不出" : "暂无分镜"}</p></div>${others}`;
   const unread = (shot) => (C.E.cutlist?.skipped || []).some((cut) => cut.shot === shot.id || cut.group_shots.includes(shot.id));
   const waiting = (shot) => (unread(shot) ? "剪辑单这一段读不出" : cutsFor(C, shot.id).length ? "缺素材文件" : C.E.cutlist ? "剪辑单未采用" : row.has.cut ? "剪辑单读不出" : "还没进剪辑单");
   const seconds = (shot) => { const said = shotSeconds(C, shot); return said ? `<span class="sec">${esc(said)}</span>` : ""; };
-  return `<div class="${grid}">${C.shots.map((shot) => { const clip = C.clipByShot[shot.id];
-    return `<a class="cliptile" href="#/${esc(row.id)}/board/${esc(shot.id)}" data-shot-tile="${esc(shot.id)}" data-has-clip="${clip ? 1 : 0}">${clip ? `<div class="${box}">${clip.cut.still ? `<img src="${esc(mediaUrl(clip.path))}" alt="${esc(shot.title)} 关键帧" loading="lazy">` : `<video src="${esc(mediaUrl(clip.path))}#t=${num(clip.cut.in)}" preload="metadata" muted playsinline></video>`}${seconds(shot)}</div>` : `<div class="${box}">${placeholderSVG(shot, C.wide)}${seconds(shot)}</div>`}<span class="m"><b>${esc(shot.n)}</b>${clip ? esc(shot.title) : waiting(shot)}</span></a>`; }).join("")}</div>${others}`;
+  return `<div class="${grid}">${C.shots.map((shot) => {
+    const clip = C.clipByShot[shot.id];
+    const kf = C.keyframe(shot);
+    const media = kf
+      ? `<img src="${esc(mediaUrl(kf))}" alt="${esc(shot.title)} 首帧图" loading="lazy">`
+      : clip
+        ? (clip.cut.still ? `<img src="${esc(mediaUrl(clip.path))}" alt="${esc(shot.title)} 关键帧" loading="lazy">` : `<video data-lazy="${esc(mediaUrl(clip.path))}#t=${num(clip.cut.in)}" preload="metadata" muted playsinline></video>`)
+        : placeholderSVG(shot, C.wide);
+    return `<a class="cliptile" href="#/${esc(row.id)}/board/${esc(shot.id)}" data-shot-tile="${esc(shot.id)}" data-has-clip="${clip ? 1 : 0}"><div class="${box}">${media}${seconds(shot)}</div><span class="m"><b>${esc(shot.n)}</b>${clip ? esc(shot.title) : waiting(shot)}</span></a>`;
+  }).join("")}</div>${others}`;
 }
 
 function bindFilm(C) {
@@ -2779,7 +2896,7 @@ function bindCompare(key, rows = []) {
 /* ================================================================ review */
 
 function viewReview(row, E, arg) {
-  if (!row.has.review) return missingView(row, "review");
+  if (!row.has.review) return `<div class="wrap" data-view="review"><div class="empty"><h3>没有审查意见文件</h3><p>本集没有旧版审查意见文档。</p><a class="btn" href="#/${esc(row.id)}">回到本集概况</a></div></div>`;
   const review = E.review;
   const hooks = review?.deleted_hooks || [];
   if (!review || (!review.findings.length && !hooks.length && !review.verdict)) {
@@ -3095,7 +3212,7 @@ function openPalette(initial = "") {
   S.palette.scope = route.ep ? "ep" : "series";
   S.palette.ep = route.ep;
   host.hidden = false;
-  host.innerHTML = `<div class="pal"><div class="pal-in">${icon("search")}<input id="palq" placeholder="搜索台词、镜头、设定、提示词、审查…" autocomplete="off" aria-label="搜索"><kbd>esc</kbd></div>
+  host.innerHTML = `<div class="pal"><div class="pal-in">${icon("search")}<input id="palq" placeholder="搜索台词、镜头、设定、提示词…" autocomplete="off" aria-label="搜索"><kbd>esc</kbd></div>
     <div class="pal-scope">${route.ep ? `<button class="pill ${S.palette.scope === "ep" ? "on" : ""}" type="button" data-scope="ep">本集 ${esc(route.ep)}</button>` : ""}<button class="pill ${S.palette.scope === "series" ? "on" : ""}" type="button" data-scope="series">全剧</button></div>
     <div class="pal-res" id="palres" role="listbox"></div></div>`;
   const input = $("#palq");
@@ -3148,7 +3265,7 @@ function paintResults(text, keepScroll = false) {
   const host = $("#palres");
   if (!host) return;
   if (!text) {
-    host.innerHTML = '<div class="pal-hint">搜台词、镜号、人物、提示词或审查</div>';
+    host.innerHTML = '<div class="pal-hint">搜台词、镜号、人物或提示词</div>';
     return;
   }
   const hits = S.palette.items;
@@ -3411,8 +3528,47 @@ function toast(message) {
 
 /* ================================================================ events */
 
+function openLightbox({ src, title, id, path }) {
+  closeLightbox();
+  const dialog = document.createElement("div");
+  dialog.className = "lightbox";
+  dialog.id = "lightbox";
+  dialog.setAttribute("role", "dialog");
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-label", title || "图片预览");
+  dialog.innerHTML = `<div class="lightbox-card">
+    <div class="lightbox-head">
+      <div class="lightbox-meta">${id ? `<span class="pill id">${esc(id)}</span>` : ""}<b>${esc(title || fileLabel(path))}</b></div>
+      <div class="lightbox-acts">${path ? `<a class="btn sm ghost" href="#/file?${esc(query({ path }))}" data-act="close-lightbox">查看文件</a>` : ""}<button class="icon-btn" type="button" data-act="close-lightbox" aria-label="关闭">${icon("close")}</button></div>
+    </div>
+    <div class="lightbox-stage"><img src="${esc(src)}" alt="${esc(title || "")}"></div>
+  </div>`;
+  document.body.append(dialog);
+  dialog.querySelector('button[data-act="close-lightbox"]')?.focus();
+}
+
+function closeLightbox() {
+  $("#lightbox")?.remove();
+}
+
 async function onClick(event) {
   const node = event.target;
+  if (node.id === "lightbox" || node.closest('[data-act="close-lightbox"]')) {
+    const link = node.closest("a[href]");
+    closeLightbox();
+    if (!link) return;
+  }
+  const preview = node.closest("a[data-lightbox-src]");
+  if (preview && !event.metaKey && !event.ctrlKey && !event.shiftKey && event.button === 0) {
+    event.preventDefault();
+    openLightbox({
+      src: preview.dataset.lightboxSrc,
+      title: preview.dataset.lightboxTitle,
+      id: preview.dataset.lightboxId,
+      path: preview.dataset.lightboxPath,
+    });
+    return;
+  }
   if (!node.closest("#epMenu") && !node.closest("#epMenuBtn")) closeMenus();
   if (node.closest("#epMenuBtn")) { episodeMenu(node.closest("#epMenuBtn")); return; }
   if (node.id === "palette") { closePalette(); return; }
@@ -3523,6 +3679,7 @@ function onKey(event) {
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); openPalette(); return; }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { if (S.edit) { event.preventDefault(); save(); } return; }
   if (event.key === "Escape") {
+    if ($("#lightbox")) { closeLightbox(); return; }
     if (!$("#palette").hidden) { closePalette(); return; }
     if (!$("#inspector").hidden) { go($("#inspector").dataset.back); return; }
   }

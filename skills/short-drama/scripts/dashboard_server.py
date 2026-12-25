@@ -16,6 +16,7 @@ import re
 import secrets
 import signal
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -271,6 +272,109 @@ def _movie_facts(handle: BinaryIO, size: int) -> dict[str, Any]:
     except (OSError, ValueError, IndexError):
         pass
     return facts
+
+
+def _image_shape(handle: BinaryIO, size: int) -> list[int] | None:
+    """Return ``[width, height]`` from an image file header (PNG/GIF/WebP/JPEG), or ``None``."""
+
+    if size <= 0:
+        return None
+    try:
+        handle.seek(0)
+        head = handle.read(min(size, 65536))
+    except OSError:
+        return None
+    if len(head) >= 24 and head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", head[16:24])
+        return [w, h] if 0 < w <= 65536 and 0 < h <= 65536 else None
+    if len(head) >= 10 and head[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", head[6:10])
+        return [w, h] if 0 < w <= 65536 and 0 < h <= 65536 else None
+    if len(head) >= 30 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        chunk = head[12:16]
+        if chunk == b"VP8 " and len(head) >= 30 and head[23:26] == b"\x9d\x01\x2a":
+            w, h = struct.unpack("<HH", head[26:30])
+            w &= 0x3FFF
+            h &= 0x3FFF
+            return [w, h] if 0 < w <= 65536 and 0 < h <= 65536 else None
+        if chunk == b"VP8L" and len(head) >= 25 and head[20:21] == b"\x2f":
+            bits = struct.unpack("<I", head[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            return [w, h] if 0 < w <= 65536 and 0 < h <= 65536 else None
+        if chunk == b"VP8X" and len(head) >= 30:
+            w = int.from_bytes(head[24:27], "little") + 1
+            h = int.from_bytes(head[27:30], "little") + 1
+            return [w, h] if 0 < w <= 65536 and 0 < h <= 65536 else None
+    if len(head) >= 4 and head[:2] == b"\xff\xd8":
+        pos = 2
+        n = len(head)
+        while pos + 4 <= n:
+            if head[pos] != 0xFF:
+                break
+            while pos < n and head[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = head[pos]
+            pos += 1
+            if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+                continue
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", head[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                break
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                if seg_len >= 7:
+                    h, w = struct.unpack(">HH", head[pos + 3 : pos + 7])
+                    return [w, h] if 0 < w <= 65536 and 0 < h <= 65536 else None
+                break
+            pos += seg_len
+    return None
+
+
+_IMG_ID_RE = re.compile(r"IMG-[A-Z0-9-]+", re.IGNORECASE)
+_SHOT_ID_RE = re.compile(r"SHOT-[A-Z0-9-]+", re.IGNORECASE)
+_KEYFRAME_DIRS = ("制作成果/首帧图", "制作成果/keyframes")
+_SETTING_SKIP_DIRS = frozenset({"成片", "首帧图", "keyframes"})
+
+
+def _image_category_hint(img_id: str, title: str) -> str | None:
+    upper = img_id.upper()
+    if upper.startswith(("IMG-LOC-", "IMG-SCENE-", "IMG-ENV-", "IMG-BG-")) or title.endswith(
+        ("空镜", "场景图", "场景设定图", "地点设定图")
+    ):
+        return "地点"
+    if upper.startswith(("IMG-PROP-", "IMG-ITEM-", "IMG-OBJ-")) or title.endswith(
+        ("道具图", "道具设定图", "物品图")
+    ):
+        return "道具"
+    if upper.startswith(("IMG-CHAR-", "IMG-ROLE-", "IMG-PERSON-", "IMG-LOOK-", "IMG-COSTUME-")):
+        return "人物造型"
+    return None
+
+
+def _norm_label(text: str) -> str:
+    return re.sub(r"[\s·•\-_—–（）()《》「」『』]+", "", text or "").casefold()
+
+
+def _label_matches(names: list[str], titles: list[str]) -> bool:
+    for raw_name in names:
+        name = _norm_label(raw_name)
+        if not name:
+            continue
+        for raw_title in titles:
+            title = _norm_label(raw_title)
+            if not title:
+                continue
+            if name == title:
+                return True
+            if len(name) >= 2 and name in title:
+                return True
+            if len(title) >= 4 and title in name:
+                return True
+    return False
 
 
 def _validate_structured_text(path: PurePosixPath, content: str) -> None:
@@ -633,6 +737,8 @@ class ProjectStore:
         self._source_hashes: dict[tuple[str, str], tuple[int, int, str]] = {}
         # (project, path) -> (stamp, what the file says of itself) of videos on the film page.
         self._movies: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+        # (project, path) -> (stamp, [width, height] | None) of images on episode/series views.
+        self._images: dict[tuple[str, str], tuple[str, list[int] | None]] = {}
 
     def close(self) -> None:
         self._workspace.close()
@@ -1464,14 +1570,311 @@ class ProjectStore:
         parsed["hasReviewText"] = review_text is not None
         return parsed, paths, unreadable
 
+    def _resolve_media_path(
+        self,
+        directory: Directory,
+        base: str,
+        raw_path: str | None,
+        note: Callable[[str], bool],
+        *,
+        image_only: bool = False,
+    ) -> str | None:
+        if not raw_path:
+            return None
+        for candidate in (raw_path, f"{base}/{raw_path}"):
+            try:
+                normalized = self._safe_relative(candidate).as_posix()
+            except DashboardError:
+                continue
+            if image_only and not MEDIA_TYPES.get(
+                PurePosixPath(normalized).suffix.casefold(), ""
+            ).startswith("image/"):
+                continue
+            if self._media_available(directory, normalized) and note(normalized):
+                return normalized
+        return None
+
+    def _video_group_entries(
+        self, directory: Directory, base: str, parsed: dict[str, Any]
+    ) -> list[dict[str, Any]]:
+        raw_video, _ = self._read_document(directory, f"{base}/{views.VIDEO_PROMPTS}")
+        if raw_video:
+            return [dict(item) for item in views.parse_video_groups(raw_video)]
+        return list(parsed.get("videoGroups") or [])
+
+    def _disk_keyframes(self, directory: Directory, base: str) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for folder in _KEYFRAME_DIRS:
+            files, _ = self._files_below(
+                directory,
+                f"{base}/{folder}",
+                nested=False,
+                keep=lambda path: MEDIA_TYPES.get(
+                    PurePosixPath(path).suffix.casefold(), ""
+                ).startswith("image/"),
+            )
+            for path in files:
+                stem = PurePosixPath(path).stem.upper()
+                if _SHOT_ID_RE.fullmatch(stem) and stem not in found:
+                    found[stem] = path
+        return found
+
+    def _resolve_shot_keyframes(
+        self,
+        directory: Directory,
+        base: str,
+        parsed: dict[str, Any],
+        raw_groups: list[dict[str, Any]],
+        note: Callable[[str], bool],
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Resolve per-shot start frames (document-bound) and keyframe thumbnails."""
+
+        motion_starts: dict[str, str] = {}
+        for motion in parsed.get("videoPrompts") or []:
+            shot_id = motion.get("shot")
+            if shot_id and shot_id not in motion_starts:
+                start = views.start_frame(motion)
+                if start:
+                    motion_starts[shot_id] = start
+
+        group_shot_refs: dict[str, str] = {}
+        for group in raw_groups:
+            for slot in group.get("refs") or []:
+                raw_path = slot.get("path")
+                if not raw_path:
+                    continue
+                stem = PurePosixPath(raw_path).stem.upper()
+                if _SHOT_ID_RE.fullmatch(stem) and stem not in group_shot_refs:
+                    group_shot_refs[stem] = raw_path
+
+        disk_kf = self._disk_keyframes(directory, base)
+        frames: dict[str, str] = {}
+        keyframes: dict[str, str] = {}
+        for shot in (parsed.get("board") or {}).get("shots", []):
+            shot_id = shot["id"]
+            for slot in shot["refs"]:
+                if slot.get("path"):
+                    note(slot["path"])
+            board_frame = self._resolve_media_path(
+                directory, base, views.start_frame(shot), note
+            )
+            if board_frame:
+                frames[shot_id] = board_frame
+                keyframes[shot_id] = board_frame
+                continue
+            motion_frame = self._resolve_media_path(
+                directory, base, motion_starts.get(shot_id), note, image_only=True
+            )
+            if motion_frame:
+                frames[shot_id] = motion_frame
+                keyframes[shot_id] = motion_frame
+                continue
+            group_frame = self._resolve_media_path(
+                directory, base, group_shot_refs.get(shot_id.upper()), note, image_only=True
+            )
+            if group_frame:
+                keyframes[shot_id] = group_frame
+                continue
+            disk_frame = self._resolve_media_path(
+                directory, base, disk_kf.get(shot_id.upper()), note, image_only=True
+            )
+            if disk_frame:
+                keyframes[shot_id] = disk_frame
+        return frames, keyframes
+
+    def _resolve_setting_media(
+        self,
+        directory: Directory,
+        project_id: str,
+        base: str,
+        parsed: dict[str, Any],
+        raw_groups: list[dict[str, Any]],
+        stamps: dict[str, str],
+        note: Callable[[str], bool],
+    ) -> dict[str, list[dict[str, Any]]]:
+        """Match every visual setting item (人物/造型/地点/道具) to its generated setting image(s)."""
+
+        settings_items = (parsed.get("settings") or {}).get("items", [])
+        if not settings_items:
+            return {}
+
+        # 1. Gather candidate images from REF slots and episode 制作成果/ IMG-* files.
+        by_path: dict[str, dict[str, Any]] = {}
+        by_id: dict[str, dict[str, Any]] = {}
+
+        def register(img_id: str, path: str, title: str = "", use: str = "", *, from_prompt: bool = False) -> None:
+            entry = by_path.get(path)
+            if entry is None:
+                shape = self._image_dimensions(directory, project_id, path, stamps[path])
+                entry = {
+                    "id": img_id,
+                    "path": path,
+                    "title": title,
+                    "titles": [],
+                    "uses": [],
+                    "shape": shape,
+                }
+                by_path[path] = entry
+            elif from_prompt:
+                entry["id"] = img_id
+                if title:
+                    entry["title"] = title
+            if title and title not in entry["titles"]:
+                entry["titles"].append(title)
+            if not entry["title"] and title:
+                entry["title"] = title
+            if use and use not in entry["uses"]:
+                entry["uses"].append(use)
+            upper_id = img_id.upper()
+            if _IMG_ID_RE.fullmatch(upper_id) and upper_id not in by_id:
+                by_id[upper_id] = entry
+
+        def is_keyframe_slot(slot: dict[str, Any], resolved: str) -> bool:
+            if slot.get("use") == "起始帧":
+                return True
+            parts = PurePosixPath(resolved).parts
+            if any(part.casefold() in ("首帧图", "keyframes") for part in parts):
+                return True
+            return _SHOT_ID_RE.fullmatch(PurePosixPath(resolved).stem) is not None
+
+        def ingest_slots(slots: Iterable[dict[str, Any]]) -> None:
+            for slot in slots:
+                raw_path = slot.get("path")
+                if not raw_path:
+                    continue
+                resolved = self._resolve_media_path(directory, base, raw_path, note, image_only=True)
+                if not resolved or is_keyframe_slot(slot, resolved):
+                    continue
+                stem = PurePosixPath(resolved).stem
+                img_id = stem.upper() if _IMG_ID_RE.fullmatch(stem) else (slot.get("id") or stem)
+                register(img_id, resolved, title=slot.get("name", ""), use=slot.get("use", ""))
+
+        for shot in (parsed.get("board") or {}).get("shots", []):
+            ingest_slots(shot.get("refs") or [])
+        for motion in parsed.get("videoPrompts") or []:
+            ingest_slots(motion.get("refs") or [])
+        for group in raw_groups:
+            ingest_slots(group.get("refs") or [])
+
+        # Also pick up IMG-* image files under {base}/制作成果/ (excluding 成片/首帧图/keyframes).
+        prod_root = f"{base}/制作成果"
+        prod_prefix_parts = len(PurePosixPath(prod_root).parts)
+
+        def is_setting_img_file(path: str) -> bool:
+            pure = PurePosixPath(path)
+            if not MEDIA_TYPES.get(pure.suffix.casefold(), "").startswith("image/"):
+                return False
+            sub_parts = pure.parts[prod_prefix_parts:-1]
+            if any(part.casefold() in _SETTING_SKIP_DIRS for part in sub_parts):
+                return False
+            return _IMG_ID_RE.fullmatch(pure.stem) is not None
+
+        disk_imgs, _ = self._files_below(directory, prod_root, keep=is_setting_img_file)
+        for path in disk_imgs:
+            if self._media_available(directory, path) and note(path):
+                stem = PurePosixPath(path).stem.upper()
+                register(stem, path)
+
+        # Enrich with 图片提示词.md order, titles, and uses.
+        ordered_candidates: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
+        for prompt in parsed.get("imagePrompts") or []:
+            img_id = prompt["id"].upper()
+            entry = by_id.get(img_id)
+            if entry is not None:
+                register(
+                    prompt["id"],
+                    entry["path"],
+                    title=prompt.get("title", ""),
+                    use=prompt.get("use", ""),
+                    from_prompt=True,
+                )
+                if entry["path"] not in seen_paths:
+                    seen_paths.add(entry["path"])
+                    ordered_candidates.append(entry)
+        for entry in by_path.values():
+            if entry["path"] not in seen_paths:
+                seen_paths.add(entry["path"])
+                ordered_candidates.append(entry)
+
+        if not ordered_candidates:
+            return {}
+
+        def public_entry(cand: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "id": cand["id"],
+                "path": cand["path"],
+                "title": cand["title"] or PurePosixPath(cand["path"]).stem,
+                "shape": cand["shape"],
+            }
+
+        matched: dict[str, list[dict[str, Any]]] = {}
+        matched_paths: dict[str, set[str]] = {}
+
+        def attach(key: str, cand: dict[str, Any]) -> None:
+            seen = matched_paths.setdefault(key, set())
+            if cand["path"] in seen:
+                return
+            seen.add(cand["path"])
+            matched.setdefault(key, []).append(public_entry(cand))
+
+        # Pass 1: direct matches per setting item (locks -> explicit IMG- ids -> title/name match).
+        for item in settings_items:
+            cat = item["cat"]
+            name = item["name"]
+            key = f"{cat}·{name}"
+            item_locks = item.get("locks") or ([item["lock"]] if item.get("lock") else [])
+            for lock in item_locks:
+                for img_id in (lock or {}).get("images") or []:
+                    cand = by_id.get(img_id.upper())
+                    if cand is not None:
+                        attach(key, cand)
+            for text in [*item.get("designators", []), *(item.get("fields") or {}).values()]:
+                for img_id in _IMG_ID_RE.findall(str(text)):
+                    cand = by_id.get(img_id.upper())
+                    if cand is not None:
+                        attach(key, cand)
+            names = [name, *(item.get("designators") or [])]
+            for cand in ordered_candidates:
+                hint = _image_category_hint(cand["id"], cand["title"])
+                if hint == "地点" and cat != "地点":
+                    continue
+                if hint == "道具" and cat != "道具":
+                    continue
+                if hint == "人物造型" and cat not in ("人物", "造型"):
+                    continue
+                if _label_matches(names, cand["titles"]):
+                    attach(key, cand)
+
+        # Pass 2: cross-reference 造型 -> 人物 via 归属人物 / 所属人物 / 人物 field.
+        person_names = {item["name"] for item in settings_items if item["cat"] == "人物"}
+        for item in settings_items:
+            if item["cat"] != "造型":
+                continue
+            fields = item.get("fields") or {}
+            owner = (
+                fields.get("归属人物") or fields.get("所属人物") or fields.get("人物") or ""
+            ).strip()
+            if not owner:
+                owner = next((p for p in person_names if item["name"].startswith(p)), "")
+            if owner not in person_names:
+                continue
+            outfit_key = f"造型·{item['name']}"
+            person_key = f"人物·{owner}"
+            for entry in matched.get(outfit_key, []):
+                cand = by_path.get(entry["path"])
+                if cand is not None:
+                    attach(person_key, cand)
+
+        return matched
+
     def _episode_media(
         self, directory: Directory, project_id: str, root: str, episode: str, parsed: dict[str, Any]
     ) -> dict[str, Any]:
         """Media the documents bind, and only those that are really there.
 
-        A thumbnail is the shot's own 起始帧 REF; a clip is a cut list 来源 line;
-        the film is what the edit stage renders. Nothing is matched by filename:
-        footage no 来源 names is ``loose``.
+        A thumbnail is the shot's own 起始帧 REF (from storyboard or video prompts);
+        a clip is a cut list 来源 line; the film is what the edit stage renders.
         """
 
         base = f"{root}/{episode}"
@@ -1489,14 +1892,13 @@ class ProjectStore:
             tried = (PurePosixPath(path).as_posix() for path in (f"{base}/{media}", media))
             return next(filter(note, tried), None)
 
-        frames: dict[str, str] = {}
-        for shot in (parsed.get("board") or {}).get("shots", []):
-            for slot in shot["refs"]:
-                if slot.get("path"):
-                    note(slot["path"])
-            path = views.start_frame(shot)
-            if path and self._media_available(directory, path):
-                frames[shot["id"]] = path
+        raw_groups = self._video_group_entries(directory, base, parsed)
+        frames, keyframes = self._resolve_shot_keyframes(
+            directory, base, parsed, raw_groups, note
+        )
+        settings_media = self._resolve_setting_media(
+            directory, project_id, base, parsed, raw_groups, stamps, note
+        )
         cut_list = parsed.get("cutlist") or {}
         clips: dict[str, str] = {}
         for cut in cut_list.get("cuts", []):
@@ -1523,8 +1925,16 @@ class ProjectStore:
             path: self._movie(directory, project_id, path, stamps[path])
             for path in shown if MEDIA_TYPES[PurePosixPath(path).suffix.casefold()].startswith("video/")
         }
+        image_shapes: dict[str, list[int]] = {}
+        for path, stamp in list(stamps.items()):
+            if MEDIA_TYPES.get(PurePosixPath(path).suffix.casefold(), "").startswith("image/"):
+                dims = self._image_dimensions(directory, project_id, path, stamp)
+                if dims:
+                    image_shapes[path] = dims
         return {
             "frames": frames,
+            "keyframes": keyframes,
+            "settings": settings_media,
             "clips": clips,
             "film": film if has_film else None,
             "seams": seams,
@@ -1542,6 +1952,7 @@ class ProjectStore:
             # What the files say of themselves; one that does not say is not in here.
             "sound": {path: facts["sound"] for path, facts in movies.items() if facts["sound"] is not None},
             "shapes": {path: facts["shape"] for path, facts in movies.items() if facts["shape"]},
+            "imageShapes": image_shapes,
             # The film the latest render replaced, and what changed since it.
             "previous": self._previous_film(directory, base) if has_film and has_previous else None,
             # Every file above and every reference picture that is there now.
@@ -1587,6 +1998,20 @@ class ProjectStore:
                 facts = _movie_facts(handle, size)
             self._movies[(project_id, path)] = (stamp, facts)
         return facts
+
+    def _image_dimensions(
+        self, directory: Directory, project_id: str, path: str, stamp: str
+    ) -> list[int] | None:
+        known, shape = self._images.get((project_id, path), ("", None))
+        if known != stamp:
+            try:
+                handle, _, size = self._open_media(directory, PurePosixPath(path))
+            except DashboardError:
+                return None
+            with handle:
+                shape = _image_shape(handle, size)
+            self._images[(project_id, path)] = (stamp, shape)
+        return shape
 
     def _film_record(self, directory: Directory, record: str, film: str) -> dict[str, Any]:
         """What a film's own record says it is; the plain defaults when it has none that fits."""
@@ -1757,13 +2182,30 @@ class ProjectStore:
         """
 
         def first(paths: Iterable[str | None]) -> dict[str, Any] | None:
-            for path in filter(None, paths):
-                stamp = self._file_stamp(directory, path) if self._media_available(directory, path) else None
-                if stamp is not None:
-                    return {"path": path, "stamp": stamp, "shape": None}
+            for raw in filter(None, paths):
+                for candidate in (raw, f"{base}/{raw}"):
+                    try:
+                        path = self._safe_relative(candidate).as_posix()
+                    except DashboardError:
+                        continue
+                    stamp = (
+                        self._file_stamp(directory, path)
+                        if self._media_available(directory, path)
+                        else None
+                    )
+                    if stamp is not None:
+                        return {"path": path, "stamp": stamp, "shape": None}
             return None
 
-        frame = first(map(views.start_frame, (parsed.get("board") or {}).get("shots", [])))
+        motion_starts = {
+            motion["shot"]: views.start_frame(motion)
+            for motion in parsed.get("videoPrompts") or []
+            if motion.get("shot") and views.start_frame(motion)
+        }
+        shots = (parsed.get("board") or {}).get("shots", [])
+        frame = first(views.start_frame(shot) for shot in shots) or first(
+            motion_starts.get(shot["id"]) for shot in shots
+        )
         film = first([f"{base}/{views.FILM}"]) if has_film else None
         if film is None:
             return frame
@@ -1837,8 +2279,42 @@ class ProjectStore:
                         "titlesOnly": views.titles_only(parsed),
                     }
                 )
-                for item in (parsed.get("settings") or {}).get("items", []):
-                    if item["cat"] != "人物" or item["name"] in cast:
+                ep_settings = (parsed.get("settings") or {}).get("items", [])
+                ep_stamps: dict[str, str] = {}
+                ep_setting_media: dict[str, list[dict[str, Any]]] = {}
+                if any(
+                    item["cat"] == "人物"
+                    and (item["name"] not in cast or cast[item["name"]].get("image") is None)
+                    for item in ep_settings
+                ):
+                    ep_base = f"{episode_root}/{episode}"
+
+                    def _ep_note(
+                        path: str, stamps: dict[str, str] = ep_stamps
+                    ) -> bool:
+                        stamp = self._file_stamp(directory, path)
+                        if stamp is not None:
+                            stamps[path] = stamp
+                        return stamp is not None
+
+                    ep_raw_groups = self._video_group_entries(directory, ep_base, parsed)
+                    ep_setting_media = self._resolve_setting_media(
+                        directory, project_id, ep_base, parsed, ep_raw_groups, ep_stamps, _ep_note
+                    )
+                for item in ep_settings:
+                    if item["cat"] != "人物":
+                        continue
+                    person_imgs = ep_setting_media.get(f"人物·{item['name']}") or []
+                    primary_img = None
+                    if person_imgs:
+                        first_img = person_imgs[0]
+                        primary_img = {
+                            **first_img,
+                            "stamp": ep_stamps.get(first_img["path"], ""),
+                        }
+                    if item["name"] in cast:
+                        if cast[item["name"]].get("image") is None and primary_img is not None:
+                            cast[item["name"]]["image"] = primary_img
                         continue
                     board_shots = (parsed.get("board") or {}).get("shots", [])
                     shots = [
@@ -1861,6 +2337,7 @@ class ProjectStore:
                         "desc": item_desc,
                         # Not known while no shot says who is in it.
                         "shots": len(shots) if any(shot["basis"] for shot in board_shots) else None,
+                        "image": primary_img,
                     }
         rhythm = status.get("rhythm_profile") or None
         return {
