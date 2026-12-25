@@ -2492,7 +2492,7 @@ class MediaAndUxPolishBrowserTests(Browser, unittest.TestCase):
         expect(page.locator("#r-CUT-EP001-002")).to_contain_text("保留原声（高跟鞋脚步声与对白）")
 
         # Timeline segment buttons (01, 02) are NOT occluded by #tlhit and click directly.
-        for idx, cut_id in enumerate(("CUT-EP001-001", "CUT-EP001-002")):
+        for cut_id in ("CUT-EP001-001", "CUT-EP001-002"):
             btn = page.locator(f'.tl-cut[data-cut="{cut_id}"]')
             box = btn.bounding_box()
             hit_cut = page.evaluate(

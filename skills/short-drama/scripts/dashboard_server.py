@@ -2289,10 +2289,12 @@ class ProjectStore:
                 ):
                     ep_base = f"{episode_root}/{episode}"
 
-                    def _ep_note(path: str) -> bool:
+                    def _ep_note(
+                        path: str, stamps: dict[str, str] = ep_stamps
+                    ) -> bool:
                         stamp = self._file_stamp(directory, path)
                         if stamp is not None:
-                            ep_stamps[path] = stamp
+                            stamps[path] = stamp
                         return stamp is not None
 
                     ep_raw_groups = self._video_group_entries(directory, ep_base, parsed)
