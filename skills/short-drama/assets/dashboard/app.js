@@ -1806,9 +1806,58 @@ function viewEpisode(row, E) {
     ${picture}
     ${written.length ? `<section class="card pipeline" aria-label="这一集写了什么">${written.map(line).join("")}
       ${absent.length ? `<div class="pl-absent"><span class="nm">还没有</span><span>${absent.map((page) => `<a href="#/${esc(row.id)}/${page.key}">${page.name}</a>`).join("")}${spare ? '<span class="muted small">成片已经有了，前面缺的可以不补</span>' : ""}</span></div>` : ""}</section>` : ""}
-    <div class="ep-more">${checks.length > 1 ? `<div class="section-t"><h3>对照节奏目标</h3></div><div class="gauges">${checks.map((check) => gauge(check, C)).join("")}</div>` : ""}
+    <div class="ep-more">${episodeOverviewMore(row, E, C)}${checks.length > 1 ? `<div class="section-t"><h3>对照节奏目标</h3></div><div class="gauges">${checks.map((check) => gauge(check, C)).join("")}</div>` : ""}
       ${others.length ? `<details class="ep-files" id="episodeFiles"><summary>本集其他文件 <span class="muted">${others.length} 份</span>${icon("right")}</summary><div class="card files-list">${others.map(fileRow).join("")}</div></details>` : ""}</div>
   </div></div>`;
+}
+
+/** Visual highlights below the episode hero: sampled storyboard frames, scene beats, and setting photos. */
+function episodeOverviewMore(row, E, C) {
+  const kfShots = C.shots.filter((shot) => Boolean(C.keyframe(shot)));
+  let sampled = kfShots;
+  if (kfShots.length > 6) {
+    sampled = Array.from({ length: 6 }, (_, i) => kfShots[Math.round((i * (kfShots.length - 1)) / 5)]);
+  }
+  const shotRatio = C.wide ? 16 / 9 : 9 / 16;
+  const shotsBlock = sampled.length
+    ? `<div class="ep-sec"><div class="section-t"><h3>分镜预览</h3><span class="n">${C.shots.length} 镜</span><a class="ep-all" href="#/${esc(row.id)}/board">查看全部 ${icon("right")}</a></div>
+      <div class="ep-shots">${sampled.map((shot) => `<a class="card ep-shot" href="#/${esc(row.id)}/board/${esc(shot.id)}">
+        <div class="ep-shot-pic" data-css="--ratio:${shotRatio}"><img src="${esc(mediaUrl(C.keyframe(shot)))}" alt="${esc(shot.title)}" loading="lazy"><span class="ep-shot-n">${esc(shot.n)}</span>${isTimed(shot) ? `<span class="ep-shot-s">${num(shot.sec)}s</span>` : ""}</div>
+        <div class="ep-shot-t" title="${esc(shot.title)}">${esc(shot.title)}</div></a>`).join("")}</div></div>`
+    : "";
+
+  const scenesBlock = C.scenes.length
+    ? `<div class="ep-sec"><div class="section-t"><h3>场次脉络</h3><span class="n">${C.scenes.length} 场</span><a class="ep-all" href="#/${esc(row.id)}/script">看剧本 ${icon("right")}</a></div>
+      <div class="card ep-scenes">${C.scenes.map((scene) => {
+        const scShots = C.shots.filter((shot) => shot.scene === scene.id).length;
+        const scLines = (scene.blocks || []).filter((block) => block.k === "line").length;
+        const meta = [scene.space, scene.time, scShots ? `${scShots} 镜` : "", scLines ? `${scLines} 句台词` : ""].filter(Boolean).join(" · ");
+        return `<a class="ep-scene" href="#/${esc(row.id)}/script/${esc(scene.id)}"><span class="ep-sc-id">${esc(sceneShort(scene.id))}</span><span class="ep-sc-main"><span class="ep-sc-pl">${esc(scene.place || scene.id)}</span>${meta ? `<span class="ep-sc-m">${esc(meta)}</span>` : ""}</span>${icon("right")}</a>`;
+      }).join("")}</div></div>`
+    : "";
+
+  const allItems = E.settings?.items || [];
+  const withPhoto = [];
+  for (const cat of ["人物", "地点", "道具", "造型"]) {
+    for (const item of allItems) {
+      if (item.cat !== cat) continue;
+      const key = settingKey(item.cat, item.name);
+      const photo = (E.media?.settings?.[key] || []).find((p) => p?.path);
+      if (photo) withPhoto.push({ item, key, photo });
+    }
+  }
+  const assetsBlock = withPhoto.length
+    ? `<div class="ep-sec"><div class="section-t"><h3>视觉设定</h3><span class="n">${allItems.length} 项</span><a class="ep-all" href="#/${esc(row.id)}/settings">查看全部 ${icon("right")}</a></div>
+      <div class="ep-assets">${withPhoto.slice(0, 6).map(({ item, key, photo }) => `<a class="card ep-asset" href="#/${esc(row.id)}/settings/${encodeURIComponent(key)}">
+        <div class="ep-asset-pic"><img src="${esc(mediaUrl(photo.path))}" alt="${esc(item.name)}" loading="lazy"></div>
+        <div class="ep-asset-meta"><div class="ep-asset-nm" title="${esc(item.name)}">${esc(item.name)}</div><div class="ep-asset-cat">${esc(item.cat)}</div></div></a>`).join("")}</div></div>`
+    : "";
+
+  const splitBlock = scenesBlock || assetsBlock
+    ? `<div class="ep-split${scenesBlock && assetsBlock ? " two" : ""}">${scenesBlock}${assetsBlock}</div>`
+    : "";
+
+  return `${shotsBlock}${splitBlock}`;
 }
 
 /** The film starts where it is shown. Until then it is a picture with one button; the picture is not the film's beginning, so playing goes back to that. */
