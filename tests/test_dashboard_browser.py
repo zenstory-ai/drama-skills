@@ -178,11 +178,7 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
             [f"EP{number:03d}" for number in range(1, 9)],
         )
         expect(cards.first).to_contain_text("1 条必须改")
-        todos = page.locator("#nextSteps .todo")
-        self.assertEqual(
-            todos.evaluate_all("nodes => nodes.map((node) => node.dataset.ep)"), ["EP001", "EP002", "EP003"]
-        )
-        expect(todos.first).to_contain_text("必须改")
+        expect(page.locator("#nextSteps")).to_have_count(0)
         cards.nth(1).click()
         page.wait_for_function("() => location.hash === '#/EP002'")
 
@@ -206,14 +202,11 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         expect(page.locator('.ep-card[data-episode="EP004"]')).to_contain_text("0:07")
 
     def test_copy_to_assistant_puts_a_request_on_the_clipboard_instead_of_producing(self) -> None:
-        page = self.open()
+        page = self.open(route="#/EP001/review")
         page.context.grant_permissions(["clipboard-read", "clipboard-write"], origin=self.origin)
-        page.locator("#nextSteps .todo").first.get_by_role("button", name="复制给助手").click()
+        page.get_by_role("button", name="复制修改请求").first.click()
         expect(page.locator("#toast")).to_contain_text("已复制")
-        self.assertEqual(
-            page.evaluate("() => navigator.clipboard.readText()"),
-            "请按 EP001 的审查意见，先改必须改的 1 条（REV-001）。",
-        )
+        self.assertIn("REV-001", page.evaluate("() => navigator.clipboard.readText()"))
 
     def test_the_stage_bar_is_the_episodes_progress(self) -> None:
         page = self.open(route="#/EP001")
@@ -782,20 +775,19 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
 
     def test_one_finished_episode_leads_with_its_film_and_is_ready_to_export(self) -> None:
         page = self.home("只有一集")
-        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", "请导出 EP001 的完整制作资料。")
-        expect(page.locator("#view .btn.primary")).to_have_count(1)
+        expect(page.locator("#nextSteps")).to_have_count(0)
         expect(page.locator(".matrix, .ep-cards, .cast, .profile, #view .empty")).to_have_count(0)
         expect(page.locator('.stage[data-stage="review"]')).to_have_count(0)
         # What was skipped is still said, and still leads to where it can be asked for.
         expect(page.locator('.stage[data-stage="settings"]')).to_have_class(re.compile(r"\boff\b"))
         boxes = page.evaluate(
-            "() => ['#nextSteps', '.solo', '.solo .still', '.home-foot'].map((s) => {"
+            "() => ['.solo', '.solo .still', '.home-foot'].map((s) => {"
             " const b = document.querySelector(s).getBoundingClientRect(); return [b.left, b.right, b.width / b.height]; })"
         )
-        lefts, rights = [box[0] for box in boxes], [boxes[i][1] for i in (0, 1, 3)]
+        lefts, rights = [box[0] for box in boxes], [boxes[i][1] for i in (0, 2)]
         self.assertLess(max(lefts) - min(lefts), 1)
         self.assertLess(max(rights) - min(rights), 1)
-        self.assertAlmostEqual(boxes[2][2], 16 / 9, delta=0.02)
+        self.assertAlmostEqual(boxes[1][2], 16 / 9, delta=0.02)
         page.locator('.stage[data-stage="settings"]').click()
         page.wait_for_function("() => location.hash === '#/EP001/settings'")
 
@@ -810,8 +802,7 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
 
     def test_a_film_that_will_not_open_is_not_offered_to_play_or_to_review(self) -> None:
         page = self.home("打不开")
-        lead = page.locator("#view .btn.primary")
-        expect(lead).to_have_attribute("data-copy", re.compile("重新渲染"))
+        expect(page.locator("#nextSteps")).to_have_count(0)
         expect(page.locator('.stage[data-stage="film"]')).to_have_class(re.compile(r"\bwarn\b"))
         expect(page.locator(".solo video, .play-mark")).to_have_count(0)
         # A new file at the same place is tried again.
@@ -824,7 +815,7 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
 
     def test_a_background_refresh_leaves_the_top_bar_alone(self) -> None:
         page = self.home("打不开")
-        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", re.compile("重新渲染"))
+        expect(page.locator('.stage[data-stage="film"]')).to_have_class(re.compile(r"\bwarn\b"))
         page.evaluate("() => { window.searchButton = document.querySelector('.search-trigger'); }")
         film = self.workspace / "打不开/剧集/EP001/制作成果/成片/成片.mp4"
         self.addCleanup(film.write_bytes, film.read_bytes())
@@ -841,7 +832,7 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
         page = self.home("打不开")
         page.evaluate("() => { location.hash = '#/EP001'; }")
         page.reload()
-        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", re.compile("重新渲染"))
+        expect(page.locator(".ep-next")).to_have_count(0)
         expect(page.locator(".ep-play, #epFilm")).to_have_count(0)
         expect(page.locator('#stagebar [data-stage="film"] .dot')).to_have_class(re.compile(r"\bwarn\b"))
         expect(page.locator('.pl-row[href="#/EP001/film"] .mark')).to_have_class(re.compile(r"\bwarn\b"))
@@ -862,7 +853,7 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
             self.choose(page, "只有一集")
         page.wait_for_timeout(100)
         expect(page.locator(".play-mark")).to_have_count(1)
-        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", "请导出 EP001 的完整制作资料。")
+        expect(page.locator('.stage[data-stage="film"]')).not_to_have_class(re.compile(r"\bwarn\b"))
 
     def test_the_focus_ring_of_a_card_picture_is_drawn_inside_the_card(self) -> None:
         page = self.home("八集")
@@ -880,7 +871,7 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
         page = self.home("八集")
         expect(page.locator(".ep-card")).to_have_count(8)
         expect(page.locator(".ep-card video")).to_have_count(7)
-        expect(page.locator("#view .btn.primary")).to_have_count(1)
+        expect(page.locator("#nextSteps")).to_have_count(0)
         shapes = page.locator(".ep-card .still").evaluate_all(
             "nodes => nodes.map((n) => { const b = n.getBoundingClientRect(); return b.width / b.height; })"
         )
@@ -1434,7 +1425,7 @@ class WatchingTheFilmBrowserTests(Browser, unittest.TestCase):
         # Older than the film now is all that is known: two renders may lie between, and the film before is another file.
         expect(stale).to_have_count(1)
         self.assertNotIn("上一版", stale.inner_text())
-        self.assertIn("EP001", page.locator(".section-t [data-copy]").get_attribute("data-copy"))
+        expect(page.locator(".section-t [data-copy]")).to_have_count(0)
         page.locator(".seams a").first.click()
         expect(page.locator(".media-view img")).to_have_count(1)
 
@@ -1988,10 +1979,9 @@ class PlainProjectBrowserTests(Browser, unittest.TestCase):
         value = page.locator("#projectSelect option", has_text="空项目").get_attribute("value")
         page.select_option("#projectSelect", value)
         expect(page.locator("#view")).to_have_attribute("data-state", "ready")
-        lead = page.locator("#view .btn.primary")
-        expect(lead).to_have_count(1)
-        expect(lead).to_have_attribute("data-copy", re.compile("EP001"))
-        expect(page.locator("#view .empty, .matrix, .ep-cards, .solo")).to_have_count(0)
+        expect(page.locator("#nextSteps")).to_have_count(0)
+        expect(page.locator("#view .empty")).to_contain_text("还没有分集")
+        expect(page.locator(".matrix, .ep-cards, .solo")).to_have_count(0)
 
     def test_invalid_projects_payload_shows_creator_safe_chinese_error(self) -> None:
         context = self.browser.new_context(viewport={"width": 861, "height": 650})
@@ -2156,12 +2146,12 @@ class BareEpisodeBrowserTests(Browser, unittest.TestCase):
         page = self.bare()
         expect(page.locator(".ep-head h2")).to_have_text("EP001")
         expect(page.locator(".ep-head")).to_contain_text("成片 0:09")
-        expect(page.locator("#view .btn.primary")).to_have_count(1)
+        expect(page.locator(".ep-next")).to_have_count(0)
         # Written once, with the fault where it belongs, and no notice box.
         self.assertEqual(page.locator(".pl-row .nm").all_inner_texts(), ["剧本", "分镜", "提示词", "剪辑与成片"])
         expect(page.locator(".pl-row").first.locator(".fault")).to_have_count(1)
         self.assertEqual(page.locator(".pl-absent a").all_inner_texts(), ["视觉设定"])
-        picture, column = (page.locator(selector).bounding_box() for selector in (".ep-picture", ".ep-next"))
+        picture, column = (page.locator(selector).bounding_box() for selector in (".ep-picture", ".pipeline"))
         self.assertAlmostEqual(picture["width"] / picture["height"], 16 / 9, delta=0.05)
         self.assertGreater(picture["width"], column["width"] * 1.5)
         self.assertGreater(column["x"], picture["x"] + picture["width"])
@@ -2183,11 +2173,11 @@ class BareEpisodeBrowserTests(Browser, unittest.TestCase):
 
     def test_the_picture_keeps_its_shape_and_nothing_overflows_on_a_phone(self) -> None:
         page = self.bare(width=390, height=844)
-        head, picture, step = (
-            page.locator(selector).bounding_box() for selector in (".ep-head", ".ep-picture", ".ep-next"))
+        head, picture, pipeline = (
+            page.locator(selector).bounding_box() for selector in (".ep-head", ".ep-picture", ".pipeline"))
         self.assertLess(head["y"], picture["y"])
-        self.assertLess(picture["y"], step["y"])
-        self.assertLess(step["y"] + step["height"], 844)
+        self.assertLess(picture["y"], pipeline["y"])
+        self.assertLess(pipeline["y"] + pipeline["height"], 844)
         for view in ("", "/script", "/settings", "/board", "/board/SHOT-EP001-001", "/prompts", "/film/clips", "/review"):
             with self.subTest(view=view):
                 self.go(page, f"#/EP001{view}")

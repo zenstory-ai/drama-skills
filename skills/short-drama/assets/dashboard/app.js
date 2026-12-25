@@ -1691,7 +1691,7 @@ function episodeTable(rows) {
 }
 
 function episodesBlock(rows) {
-  if (!rows.length) return "";
+  if (!rows.length) return `<div class="card empty">还没有分集</div>`;
   if (rows.length === 1 && !rows[0].legacy) return soloEpisode(rows[0]);
   const pictured = rows.length <= PICTURED_EPISODES && rows.some((row) => row.picture);
   return `<div class="section-t"><h3>分集</h3></div>\n  ${pictured ? episodeCards(rows) : episodeTable(rows)}`;
@@ -1724,7 +1724,6 @@ function viewOverview() {
   const projectFiles = (S.files || []).filter((file) => !episodeName(file.path) && creatorSection(file.path, S.status?.ownership));
   return `<div class="wrap home" data-view="overview">
   <header class="hero"><h1>《${esc(creatorTitle(series.title))}》</h1><p class="facts">${facts.map((item) => `<span>${esc(item)}</span>`).join("")}</p></header>
-  ${nextStepsCard(rows)}
   ${episodesBlock(rows)}
   ${series.cast.length ? `<div class="section-t"><h3>人物</h3></div>
   <div class="card cast">${series.cast.map((person) => `<a class="person" href="#/${esc(person.ep)}/settings/${encodeURIComponent(settingKey("人物", person.name))}">${person.image?.path ? `<span class="tile tile-photo"><img src="${esc(mediaUrl(person.image.path))}" alt="${esc(person.name)}" loading="lazy"></span>` : `<span class="tile" aria-hidden="true">${esc(person.name[0] || "?")}</span>`}<div><div class="pn">${esc(person.name)}</div><div class="pd">${esc(person.desc)}</div><div class="pd">${esc(person.ep)}${person.shots == null ? "" : ` · ${person.shots} 镜`}</div></div></a>`).join("")}</div>` : ""}
@@ -1732,7 +1731,7 @@ function viewOverview() {
   <dl class="card profile">${profile.map(([key, value]) => `<div class="row"><dt class="k">${key}</dt><dd class="v">${esc(value)}</dd></div>`).join("")}</dl>` : ""}
   ${projectFiles.length ? `<div class="section-t"><h3>项目文件</h3></div>
   <div class="card files-list">${projectFiles.slice(0, 8).map(fileRow).join("")}</div>` : ""}
-  <footer class="home-foot">${profile.length ? "" : `<span>还没定节奏目标</span><button class="quiet" type="button" data-copy="请为这部剧提出节奏目标，我确认后写入项目。" data-copy-label="已复制，去对话里发送">${icon("copy")}复制给助手</button>`}<a class="quiet" href="#/files">全部文件</a></footer>
+  <footer class="home-foot"><a class="quiet" href="#/files">全部文件</a></footer>
 </div>`;
 }
 
@@ -1766,7 +1765,6 @@ function viewEpisode(row, E) {
   const C = context(E);
   const { film } = E.media;
   const plays = film && !filmBroken(row);
-  const next = nextFor(row);
   const spoken = C.scenes.flatMap((scene) => scene.blocks).filter((block) => block.k === "line").length;
   const sets = promptSets(row, E);
   const prompts = Object.values(sets).flat();
@@ -1806,8 +1804,6 @@ function viewEpisode(row, E) {
   return `<div class="wrap" data-view="episode"><div class="ephome ${picture ? (isWide(ratio) ? "wide" : "tall") : "unseen"}">
     <header class="ep-head">${row.title ? `<div class="eyebrow">${esc(row.id)}</div>` : ""}<h2>${esc(row.title || row.id)}</h2>${facts ? `<p class="sub">${esc(facts)}</p>` : ""}</header>
     ${picture}
-    <section class="card ep-next${next.kind === "fix" ? " has-must" : ""}" aria-label="下一步"><div><div class="eyebrow">下一步</div><h3>${esc(next.text)}</h3>${next.detail ? `<p>${esc(next.detail)}</p>` : ""}</div>
-      <div class="acts">${askButton(next.ask)}${next.href !== `#/${row.id}` ? `<a class="btn sm ghost" href="${esc(next.href)}">去看</a>` : ""}</div></section>
     ${written.length ? `<section class="card pipeline" aria-label="这一集写了什么">${written.map(line).join("")}
       ${absent.length ? `<div class="pl-absent"><span class="nm">还没有</span><span>${absent.map((page) => `<a href="#/${esc(row.id)}/${page.key}">${page.name}</a>`).join("")}${spare ? '<span class="muted small">成片已经有了，前面缺的可以不补</span>' : ""}</span></div>` : ""}</section>` : ""}
     <div class="ep-more">${checks.length > 1 ? `<div class="section-t"><h3>对照节奏目标</h3></div><div class="gauges">${checks.map((check) => gauge(check, C)).join("")}</div>` : ""}
@@ -2466,7 +2462,6 @@ function viewFilm(row, E, arg, q) {
   const film = E.media.film;
   const gaps = film ? filmGaps(row) : [];
   const settled = film && filmSettled(row);
-  const ask = CL ? `请按 ${row.id} 的剪辑单.md 渲染${film ? "整集" : ""}成片。` : "";
   const showState = Boolean(film && (settled || gaps.length));
   const stand = !film || !(CL || gaps.length) ? "" : `${showState ? `<div class="pills" id="filmState">${settled ? statusMark(true, ["当前版"])
     : gaps.map((gap) => `<span class="status warn">${icon("alert")}${esc(gap)}</span>`).join("")}</div>` : ""}<div class="notice" id="filmLength" role="note" hidden></div>`;
@@ -2475,7 +2470,7 @@ function viewFilm(row, E, arg, q) {
   return `<div class="wrap" data-view="film">${header}${filmNotices(E)}<div class="film${isWide(ratio) ? (film ? " wide" : " wide-to-come") : ""}" ${film ? `data-shape="${esc(film)}"` : ""} data-css="--ratio:${ratio};--tracks:${tracks}">
       <div class="player"><div class="frame">${film ? `<video id="film" src="${esc(mediaUrl(film))}" controls playsinline preload="metadata"></video>` : `<span class="ph-note">暂无成片</span>`}</div>
         ${CL ? `<div class="now"><span id="nowCut">${C.cuts[0] ? `CUT ${esc(C.cuts[0].n)} · ${esc(C.cuts[0].title)}` : ""}</span><span id="nowTime">0:00 / ${fmt(C.cutTotal)}</span></div>` : ""}
-        ${stand}${film && E.media.previous ? `<a class="btn" id="compareFilms" href="#/${esc(row.id)}/film/versions">${icon("sides")}和上一版对比</a>` : ""}${!film || gaps.length ? askButton(ask, false, "复制渲染请求") : ""}</div>
+        ${stand}${film && E.media.previous ? `<a class="btn" id="compareFilms" href="#/${esc(row.id)}/film/versions">${icon("sides")}和上一版对比</a>` : ""}</div>
       <div class="film-body">
         ${CL ? `<div class="deliv">${[CL.target != null ? `目标 ${num(CL.target)} 秒` : "", CL.frame ? `${S.series.format.aspect_ratio ? `${S.series.format.aspect_ratio} · ` : ""}${CL.frame.join("×")}${CL.fps ? ` · ${num(CL.fps)}fps` : ""}` : "", CL.lufs != null ? `响度 ${num(CL.lufs)} LUFS` : "", CL.burn ? "硬字幕" : "不烧字幕", CL.grain != null ? `颗粒 ${num(CL.grain)}` : "", CL.shot_match ? "接镜匹配" : CL.shot_match === false ? "接镜匹配 关" : "接镜匹配 读不出", CL.end_fade ? `片尾淡出 ${num(CL.end_fade)} 秒` : ""].filter(Boolean).map((item) => `<span class="pill">${esc(item)}</span>`).join("")}</div>
         <section class="card tl">${timeline}</section>${timelineKey(C)}
@@ -2487,7 +2482,7 @@ function viewFilm(row, E, arg, q) {
 /** 切点预览 sheets of `verify`: the frames around every cut, where stray frames and flashes show. */
 function seamSheets(media, row) {
   if (!media.seams?.length) return "";
-  return `<div class="section-t"><h3>切点预览</h3><span class="n">每行一个切点，左边切前，右边切后</span>${media.seamsStale ? `<span class="status warn">${icon("alert")}比当前成片旧，切点可能对不上</span>${askButton(`请对 ${row.id} 的当前成片重新跑一次 verify，更新切点预览。`, false, "复制更新请求")}` : ""}</div>
+  return `<div class="section-t"><h3>切点预览</h3><span class="n">每行一个切点，左边切前，右边切后</span>${media.seamsStale ? `<span class="status warn">${icon("alert")}比当前成片旧，切点可能对不上</span>` : ""}</div>
     <div class="seams">${media.seams.map((path) => `<a href="#/file?${esc(query({ path }))}"><img src="${esc(mediaUrl(path))}" alt="${esc(fileLabel(path))}" loading="lazy"></a>`).join("")}</div>`;
 }
 

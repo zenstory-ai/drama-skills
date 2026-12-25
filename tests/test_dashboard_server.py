@@ -4718,21 +4718,15 @@ class FrontendLogicTests(unittest.TestCase):
         rows = [{**done, "id": "EP001"}, {**done, "id": "EP002"}]
         result = self.run_app(
             f"const rows = {json.dumps(rows, ensure_ascii=False)};\n"
-            "const asks = (episodes, count) => {\n"
+            "const hasNext = (episodes, count) => {\n"
             "  logic.S.series = { title: '剧', format: { episode_count: count }, lifecycle: {}, episodes, cast: [] };\n"
-            "  return [...logic.viewOverview().matchAll(/btn sm primary\" type=\"button\" data-copy=\"([^\"]*)/g)].map((m) => m[1]);\n"
+            "  const html = logic.viewOverview();\n"
+            "  return html.includes('id=\"nextSteps\"') || html.includes('复制给助手');\n"
             "};\n"
-            "process.stdout.write(JSON.stringify([asks([], 2), asks(rows, 3), asks(rows, 2), asks(rows.slice(0, 1), 1),"
-            " asks([rows[0], { ...rows[1], id: 'EP003' }], 4)]));"
+            "process.stdout.write(JSON.stringify([hasNext([], 2), hasNext(rows, 3), hasNext(rows, 2), hasNext(rows.slice(0, 1), 1),"
+            " hasNext([rows[0], { ...rows[1], id: 'EP003' }], 4)]));"
         )
-        self.assertEqual(result, [
-            ["请为这部剧建立 EP001，先写剧本.md。"],
-            ["请为这部剧建立 EP003，先写剧本.md。"],
-            ["请导出全剧的完整制作资料。"],
-            ["请导出 EP001 的完整制作资料。"],
-            # One was left out in between.
-            ["请为这部剧建立 EP002，先写剧本.md。"],
-        ])
+        self.assertEqual(result, [False, False, False, False, False])
 
     def test_the_header_counts_a_film_that_is_behind_as_a_film(self) -> None:
         documents = ("script", "settings", "board", "imgp", "vidp", "cut", "review")
@@ -5480,7 +5474,7 @@ const okResp = (data) => ({ ok: true, status: 200, json: async () => data });
 
   process.stdout.write(JSON.stringify({
     standings,
-    overviewOffersExport: overviewDone.includes('data-copy="请导出 EP001 的完整制作资料。"'),
+    overviewHasNoNextSteps: !overviewDone.includes('id="nextSteps"') && !overviewDone.includes('复制给助手'),
     overviewHasCutDuration: overviewDone.includes('1:02'),
     promptsWrapCount: (unreadablePrompts.match(/class="wrap"/g) || []).length,
     promptsNoticeCount: (unreadablePrompts.match(/class="notice"/g) || []).length,
@@ -5502,7 +5496,7 @@ const okResp = (data) => ({ ok: true, status: 200, json: async () => data });
             [(item["text"], item["tone"]) for item in result["standings"]],
             [("可以导出", "ok"), ("1 条必须改", "bad"), ("待补材料复核", "warn"), ("写到剧本", "")],
         )
-        self.assertTrue(result["overviewOffersExport"])
+        self.assertTrue(result["overviewHasNoNextSteps"])
         self.assertTrue(result["overviewHasCutDuration"])
         self.assertEqual(result["promptsWrapCount"], 1)
         self.assertEqual(result["promptsNoticeCount"], 1)
