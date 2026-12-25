@@ -5,10 +5,12 @@ import json
 import os
 import re
 import shutil
+import struct
 import tempfile
 import threading
 import unittest
 import wave
+import zlib
 from pathlib import Path
 from urllib.parse import quote
 
@@ -218,10 +220,10 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         tabs = page.locator("#stagebar .tab")
         self.assertEqual(
             tabs.evaluate_all("nodes => nodes.map((node) => node.querySelector('.lbl').textContent)"),
-            ["概况", "剧本", "设定", "分镜", "提示词", "成片", "审查"],
+            ["概况", "剧本", "设定", "分镜", "提示词", "成片"],
         )
         expect(page.locator('#stagebar [data-stage="board"] .meta')).to_have_text("22 镜")
-        expect(page.locator('#stagebar [data-stage="review"] .dot')).to_have_class("dot warn")
+        expect(page.locator('#stagebar [data-stage="review"]')).to_have_count(0)
         page.locator('#stagebar [data-stage="script"]').click()
         page.wait_for_function("() => location.hash === '#/EP001/script'")
         expect(page.locator('#stagebar [aria-current="page"]')).to_have_attribute("data-stage", "script")
@@ -445,7 +447,7 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         self.go(page, "#/EP001/board/SHOT-EP001-004")
         box = page.locator("#inspector").bounding_box()
         self.assertEqual((box["x"], box["width"]), (0, 390))
-        self.go(page, "#/EP001/review")
+        self.go(page, "#/EP001/film")
         current = page.locator('#stagebar [aria-current="page"]').bounding_box()
         self.assertLessEqual(current["x"] + current["width"], 390)
 
@@ -461,13 +463,13 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         self.go(page, "#/EP001/prompts/video")
         stage_prompts = page.locator('#stagebar [data-stage="prompts"] .meta').inner_text()
         self.assertEqual(stage_prompts, "48 条")
-        # Overview maps motion_comic -> 二维动态漫 and review summary includes 可以更好.
+        # Overview maps motion_comic -> 二维动态漫 and episode settings summary is concise.
         self.go(page, "#/")
         expect(page.locator(".profile")).to_contain_text("二维动态漫")
         self.assertNotIn("motion_comic", page.locator("#view").inner_text())
         self.go(page, "#/EP001")
-        expect(page.locator(".pipeline")).to_contain_text("可以更好 1")
-        # Review page subtitle no longer contradicts 编辑原文.
+        expect(page.locator('.pl-row[href="#/EP001/settings"]')).to_contain_text("7 项 · 人物 2 · 地点 2 · 道具 3")
+        # Review page remains directly viewable without contradicting 编辑原文.
         self.go(page, "#/EP001/review")
         self.assertNotIn("只读；修改请交给助手", page.locator(".head .sub").inner_text())
         # 390x844 mobile: theme button visible & working; board metrics are 2x2 with .rule visible.
@@ -778,11 +780,12 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
     def poll(page) -> None:
         page.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
 
-    def test_one_finished_episode_leads_with_its_film_and_asks_for_the_review(self) -> None:
+    def test_one_finished_episode_leads_with_its_film_and_is_ready_to_export(self) -> None:
         page = self.home("只有一集")
-        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", "请审查 EP001。")
+        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", "请导出 EP001 的完整制作资料。")
         expect(page.locator("#view .btn.primary")).to_have_count(1)
         expect(page.locator(".matrix, .ep-cards, .cast, .profile, #view .empty")).to_have_count(0)
+        expect(page.locator('.stage[data-stage="review"]')).to_have_count(0)
         # What was skipped is still said, and still leads to where it can be asked for.
         expect(page.locator('.stage[data-stage="settings"]')).to_have_class(re.compile(r"\boff\b"))
         boxes = page.evaluate(
@@ -859,7 +862,7 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
             self.choose(page, "只有一集")
         page.wait_for_timeout(100)
         expect(page.locator(".play-mark")).to_have_count(1)
-        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", "请审查 EP001。")
+        expect(page.locator("#view .btn.primary")).to_have_attribute("data-copy", "请导出 EP001 的完整制作资料。")
 
     def test_the_focus_ring_of_a_card_picture_is_drawn_inside_the_card(self) -> None:
         page = self.home("八集")
@@ -2157,7 +2160,7 @@ class BareEpisodeBrowserTests(Browser, unittest.TestCase):
         # Written once, with the fault where it belongs, and no notice box.
         self.assertEqual(page.locator(".pl-row .nm").all_inner_texts(), ["剧本", "分镜", "提示词", "剪辑与成片"])
         expect(page.locator(".pl-row").first.locator(".fault")).to_have_count(1)
-        self.assertEqual(page.locator(".pl-absent a").all_inner_texts(), ["视觉设定", "审查"])
+        self.assertEqual(page.locator(".pl-absent a").all_inner_texts(), ["视觉设定"])
         picture, column = (page.locator(selector).bounding_box() for selector in (".ep-picture", ".ep-next"))
         self.assertAlmostEqual(picture["width"] / picture["height"], 16 / 9, delta=0.05)
         self.assertGreater(picture["width"], column["width"] * 1.5)
@@ -2193,7 +2196,7 @@ class BareEpisodeBrowserTests(Browser, unittest.TestCase):
     def test_a_complete_episode_keeps_its_parts_and_a_begun_one_has_no_empty_frame(self) -> None:
         page = self.visit("让你管账号", "#/EP001")
         expect(page.locator(".ep-head h2")).to_have_text("四个号，四个粉")
-        self.assertEqual(page.locator(".pl-row .nm").count(), 6)
+        self.assertEqual(page.locator(".pl-row .nm").count(), 5)
         expect(page.locator(".pl-absent")).to_have_count(0)
         expect(page.locator(".gauges .gauge")).to_have_count(4)
         tall = page.locator(".ep-picture").bounding_box()
@@ -2202,7 +2205,7 @@ class BareEpisodeBrowserTests(Browser, unittest.TestCase):
         # Nothing to show yet: no empty frame, and the written list is what there is.
         expect(page.locator(".ep-picture")).to_have_count(0)
         self.assertEqual(page.locator(".pl-row .nm").all_inner_texts(), ["剧本"])
-        expect(page.locator(".pl-absent a")).to_have_count(5)
+        expect(page.locator(".pl-absent a")).to_have_count(4)
 
     def test_a_page_is_in_the_same_state_in_the_list_and_in_the_stage_bar(self) -> None:
         for title in ("素材先行", "让你管账号"):
@@ -2252,8 +2255,9 @@ class BareEpisodeBrowserTests(Browser, unittest.TestCase):
         expect(page.locator("#view button")).to_have_count(1)
         expect(page.locator("#view .btn.primary")).to_have_count(0)
         self.go(page, "#/EP001/review")
-        expect(page.locator("#view .btn.primary")).to_have_count(1)
-        for view in ("settings", "board", "prompts", "film", "review"):
+        expect(page.locator("#view .btn.primary")).to_have_count(0)
+        expect(page.locator("#view .empty")).to_contain_text("没有审查意见文件")
+        for view in ("settings", "board", "prompts", "film"):
             with self.subTest(view=view):
                 self.go(page, "#/EP002/" + view)
                 expect(page.locator("#view button.primary")).to_have_count(1)
@@ -2316,6 +2320,197 @@ class PlantedMarkupBrowserTests(Browser, unittest.TestCase):
         page.fill("#palq", "没有针眼")
         expect(page.locator(".pal-item").first).to_be_visible()
         self.assertEqual(page.locator("#pwn").count(), 0)
+
+
+def make_png(width: int, height: int, rgb: tuple[int, int, int] = (40, 110, 210)) -> bytes:
+    """Minimal valid RGB PNG of exact dimensions, without external image libraries."""
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    row = b"\x00" + bytes(rgb) * width
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(row * height, 1)) + chunk(b"IEND", b"")
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is unavailable")
+class MediaAndUxPolishBrowserTests(Browser, unittest.TestCase):
+    """End-to-end regressions for setting photos, keyframes, review removal, pill overflow, ref aspect & film polish."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.temporary = tempfile.TemporaryDirectory()
+        workspace = Path(cls.temporary.name)
+        project = workspace / "polished"
+        make_project(project, "婚宴反转")
+        manifest = json.loads((project / "short-drama.json").read_text(encoding="utf-8"))
+        manifest["format"] = {"episode_count": 1, "target_seconds_per_episode": 30, "aspect_ratio": "16:9"}
+        (project / "short-drama.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        shutil.rmtree(project / "剧集", ignore_errors=True)
+        ep = project / "剧集/EP001"
+        for sub in ("制作成果/设定图", "制作成果/首帧图", "制作成果/视频", "制作成果/成片"):
+            (ep / sub).mkdir(parents=True)
+
+        (ep / "制作成果/设定图/IMG-QU-SUIT.png").write_bytes(make_png(120, 160, (30, 60, 120)))
+        (ep / "制作成果/设定图/IMG-LOC-HALL.png").write_bytes(make_png(160, 90, (180, 140, 80)))
+        (ep / "制作成果/设定图/IMG-PROP-BOUQUET.png").write_bytes(make_png(120, 120, (220, 220, 210)))
+        (ep / "制作成果/首帧图/SHOT-EP001-001.png").write_bytes(make_png(160, 90, (50, 90, 150)))
+        (ep / "制作成果/首帧图/SHOT-EP001-002.png").write_bytes(make_png(160, 90, (150, 70, 50)))
+        (ep / "制作成果/视频/GROUP-EP001-01.mp4").write_bytes(tone(12))
+        (ep / "制作成果/视频/GROUP-EP001-02.mp4").write_bytes(tone(10))
+        (ep / "制作成果/成片/成片.mp4").write_bytes(movie("vide", "soun", size=(1280, 720)))
+
+        (ep / "剧本.md").write_text(
+            "# EP001 · 礼堂报幕撞见女友嫁人\n\n## EP001-SC001 · 内 · 星澜酒店婚礼大礼堂 · 日\n\n曲长歌：有请新娘。\n",
+            encoding="utf-8",
+        )
+        (ep / "视觉设定.md").write_text(
+            "# EP001 视觉设定\n\n"
+            "- 制作形态：16:9 横屏现代都市电影感真人实拍短剧\n"
+            "- 时代背景：当代中国一线都市高端酒店婚礼现场，自然真实衣料纹理与电影级侧逆光布光，画面纯净无界面杂字\n\n"
+            "## 人物 · 曲长歌\n"
+            "- 外观特征：二十六岁青年男性，清瘦挺拔。\n\n"
+            "## 造型 · 曲长歌白色司仪西装\n"
+            "- 归属人物：曲长歌\n"
+            "- 外观特征：修身象牙白单排扣西装外套。\n"
+            "- 连戏锁：LOCK-QU-SUIT《曲长歌白色司仪西装》（镜头：入画；图片提示词项：IMG-QU-SUIT）· 锁定词：修身象牙白西装\n\n"
+            "## 地点 · 星澜酒店婚礼大礼堂\n"
+            "- 外观特征：挑高宏阔的现代奢华酒店室内宴会大礼堂。\n\n"
+            "## 道具 · 白玫瑰新娘捧花\n"
+            "- 外观特征：纯白厄瓜多尔玫瑰新娘手捧花。\n",
+            encoding="utf-8",
+        )
+        (ep / "图片提示词.md").write_text(
+            "# EP001 图片提示词\n\n"
+            "## IMG-QU-SUIT · 曲长歌白色司仪西装设定板\n- 用途：人物与造型设定\n\n### 可复制提示词\n> portrait sheet\n\n"
+            "## IMG-LOC-HALL · 星澜酒店婚礼大礼堂空镜\n- 用途：地点空镜\n\n### 可复制提示词\n> hall wide\n\n"
+            "## IMG-PROP-BOUQUET · 白玫瑰新娘捧花道具图\n- 用途：关键道具\n\n### 可复制提示词\n> bouquet\n",
+            encoding="utf-8",
+        )
+        (ep / "分镜.md").write_text(
+            "# EP001 分镜\n\n"
+            "## SHOT-EP001-001 · 礼堂开场司仪报幕\n"
+            "- 来源：EP001-SC001\n- 时长：6s\n- 景别/机位：中景\n"
+            "- 运镜：随推搡动作轻幅下晃扫到砸落草地四散的捧花再稳住刻薄神情\n"
+            "- 起点：礼堂灯光下举麦\n- 动作：微笑报幕\n- 终点：目光转向红毯\n"
+            "- 出场设定：《视觉设定.md》·人物「曲长歌」（控制：正面）；造型「曲长歌白色司仪西装」（控制：西装）；地点「星澜酒店婚礼大礼堂」（控制：礼堂）；道具「白玫瑰新娘捧花」（控制：捧花）\n"
+            "- 输入参考图：REF-QU（顺序：1）· 剧集/EP001/制作成果/设定图/IMG-QU-SUIT.png《曲长歌白色司仪西装设定板》（用途：外貌；控制：五官；不得控制：动作）；REF-HALL（顺序：2）· 剧集/EP001/制作成果/设定图/IMG-LOC-HALL.png《星澜酒店婚礼大礼堂空镜》（用途：空间布局；控制：礼堂；不得控制：人物）\n\n"
+            "## SHOT-EP001-002 · 司仪抬头笑容骤僵\n"
+            "- 来源：EP001-SC001\n- 时长：6s\n- 景别/机位：近景\n- 运镜：缓推\n"
+            "- 起点：刚抬眼\n- 动作：笑容凝固\n- 终点：死盯红毯\n"
+            "- 出场设定：《视觉设定.md》·人物「曲长歌」（控制：面部）\n",
+            encoding="utf-8",
+        )
+        (ep / "视频提示词.md").write_text(
+            "# EP001 视频提示词\n\n"
+            "## MOTION-EP001-001 · 报幕\n- 分镜：SHOT-EP001-001\n- 时长：6s\n- 生成方式：图生视频\n\n### 可复制提示词\n> shot 1\n\n"
+            "## MOTION-EP001-002 · 骤僵\n- 分镜：SHOT-EP001-002\n- 时长：6s\n- 生成方式：图生视频\n\n### 可复制提示词\n> shot 2\n\n"
+            "## GROUP-EP001-01 · 礼堂开场连贯组\n- 成员：MOTION-EP001-001、MOTION-EP001-002\n- 时长：12s\n\n### 可复制提示词\n> group 1\n",
+            encoding="utf-8",
+        )
+        (ep / "剪辑单.md").write_text(
+            "# EP001 剪辑单\n\n- 画幅与帧率：16:9 · 1280×720 · 24fps\n- 接镜匹配：无\n\n"
+            "## CUT-EP001-001 · 礼堂报幕撞见女友嫁人\n"
+            "- 来源：GROUP-EP001-01 · 制作成果/视频/GROUP-EP001-01.mp4\n- 入点：0.50\n- 出点：12.50\n- 时长：12.00\n"
+            "- 声音：保留原声（婚礼礼堂掌声与原生对白）\n- 字幕 1：1.00-4.00 有请新娘。\n\n"
+            "## CUT-EP001-002 · 后台侧廊质问与画饼敷衍\n"
+            "- 来源：GROUP-EP001-02 · 制作成果/视频/GROUP-EP001-02.mp4\n- 入点：0.20\n- 出点：10.20\n- 时长：10.00\n"
+            "- 声音：保留原声（高跟鞋脚步声与对白）\n- 字幕 1：1.00-4.00 你急什么？\n",
+            encoding="utf-8",
+        )
+        cls.start(workspace)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.stop()
+        cls.temporary.cleanup()
+
+    def test_settings_photos_lightbox_era_solo_and_overview_cast_avatar(self) -> None:
+        page = self.open(1440, 900, route="#/")
+        # Project Home shows real character photo thumbnail and zero review clutter.
+        expect(page.locator(".person .tile-photo img")).to_have_count(1)
+        self.assertNotIn("成片待审", page.locator("#view").inner_text())
+        self.assertNotIn("审查这一集", page.locator("#view").inner_text())
+
+        # EP 概况: concise 视觉设定 summary & no 审查 tab / no 还没有 审查.
+        self.go(page, "#/EP001")
+        expect(page.locator('#stagebar [data-stage="review"]')).to_have_count(0)
+        expect(page.locator('.pl-row[href="#/EP001/settings"]')).to_contain_text("4 项 · 人物 1 · 造型 1 · 地点 1 · 道具 1")
+        self.assertNotIn("自然真实衣料纹理", page.locator(".pipeline").inner_text())
+        expect(page.locator(".pl-absent")).to_have_count(0)
+
+        # 设定 tab: all 4 setting cards render matched photos & .era.era-solo spans full width.
+        self.go(page, "#/EP001/settings")
+        expect(page.locator(".asset .asset-photo img")).to_have_count(4)
+        expect(page.locator('.asset[data-entry="星澜酒店婚礼大礼堂"] .asset-photo.landscape')).to_have_count(1)
+        expect(page.locator('.asset[data-entry="曲长歌"] .asset-photo.portrait')).to_have_count(1)
+        expect(page.locator('.asset[data-entry="白玫瑰新娘捧花"] .asset-photo.square')).to_have_count(1)
+        era_w = page.locator(".era.era-solo .era-l").bounding_box()["width"]
+        era_box_w = page.locator(".era.era-solo").bounding_box()["width"]
+        self.assertGreater(era_w / era_box_w, 0.85)
+
+        # Clicking a setting photo opens lightbox and Escape closes it.
+        page.locator('.asset[data-entry="曲长歌"] .asset-photo').click()
+        expect(page.locator("#lightbox img")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator("#lightbox")).to_have_count(0)
+        self.assertNoHorizontalOverflow(page)
+
+    def test_board_keyframes_pill_overflow_and_landscape_ref_aspect(self) -> None:
+        page = self.open(1440, 900, route="#/EP001/board")
+        # Both shots in GROUP-EP001-01 show distinct keyframe <img>, zero <video> mounted in grid.
+        expect(page.locator(".shot .thumb video")).to_have_count(0)
+        srcs = page.locator(".shot .thumb img").evaluate_all("nodes => nodes.map((n) => n.getAttribute('src'))")
+        self.assertEqual(len(srcs), 2)
+        self.assertNotEqual(srcs[0], srcs[1])
+
+        # Long 运镜 pill does not overflow card border and carries full tooltip.
+        card = page.locator("#c-SHOT-EP001-001")
+        pill = card.locator(".pill.move-pill")
+        expect(pill).to_have_attribute("title", re.compile("随推搡动作"))
+        card_box = card.bounding_box()
+        pill_box = pill.bounding_box()
+        self.assertLessEqual(pill_box["x"] + pill_box["width"], card_box["x"] + card_box["width"] + 1)
+
+        # Shot Detail: poster set on video, landscape ref renders as wide (width > height), portrait ref as portrait.
+        card.click()
+        expect(page.locator("#inspector video")).to_have_attribute("poster", re.compile("SHOT-EP001-001"))
+        wide_ref = page.locator("#inspector .ref.ref-wide .thumb").bounding_box()
+        self.assertIsNotNone(wide_ref)
+        self.assertGreater(wide_ref["width"], wide_ref["height"] * 1.5)
+        self.assertNoHorizontalOverflow(page)
+
+    def test_film_clips_keyframes_sound_note_untruncated_title_and_clickable_timeline_cuts(self) -> None:
+        page = self.open(1440, 900, route="#/EP001/film")
+        # Active cut title is not truncated by ellipsis.
+        now_cut = page.locator("#nowCut")
+        expect(now_cut).to_contain_text("礼堂报幕撞见女友嫁人")
+        self.assertFalse(now_cut.evaluate("(el) => el.scrollWidth > el.clientWidth + 1"))
+
+        # Sound column displays soundNote on both rows.
+        expect(page.locator("#r-CUT-EP001-001")).to_contain_text("保留原声（婚礼礼堂掌声与原生对白）")
+        expect(page.locator("#r-CUT-EP001-002")).to_contain_text("保留原声（高跟鞋脚步声与对白）")
+
+        # Timeline segment buttons (01, 02) are NOT occluded by #tlhit and click directly.
+        for idx, cut_id in enumerate(("CUT-EP001-001", "CUT-EP001-002")):
+            btn = page.locator(f'.tl-cut[data-cut="{cut_id}"]')
+            box = btn.bounding_box()
+            hit_cut = page.evaluate(
+                "([x, y]) => document.elementFromPoint(x, y)?.closest('.tl-cut')?.dataset?.cut || ''",
+                [box["x"] + box["width"] / 2, box["y"] + box["height"] / 2],
+            )
+            self.assertEqual(hit_cut, cut_id)
+        page.locator('.tl-cut[data-cut="CUT-EP001-002"]').click()
+        expect(page.locator("#r-CUT-EP001-002")).to_have_class(re.compile(r"\bon\b"))
+        expect(page.locator("#nowCut")).to_contain_text("后台侧廊质问与画饼敷衍")
+
+        # 逐镜素材 uses distinct per-shot keyframes, zero <video> elements mounted.
+        self.go(page, "#/EP001/film/clips")
+        expect(page.locator("[data-shot-tile] video")).to_have_count(0)
+        tile_srcs = page.locator("[data-shot-tile] img").evaluate_all("nodes => nodes.map((n) => n.getAttribute('src'))")
+        self.assertEqual(len(tile_srcs), 2)
+        self.assertNotEqual(tile_srcs[0], tile_srcs[1])
+        self.assertNoHorizontalOverflow(page)
 
 
 if __name__ == "__main__":

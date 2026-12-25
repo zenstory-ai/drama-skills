@@ -608,6 +608,7 @@ def parse_video_prompts(text: str) -> list[dict[str, Any]]:
             "sec": check._declared_seconds(fields.get("时长", "")) or 0,
             "mode": fields.get("生成方式", ""),
             "chain": fields.get("动作过程", ""),
+            "refs": _slots(fields.get("输入参考图", "")),
             "prompt": check._copyable_prompt(section) or "",
         })
     if not prompts:
@@ -623,14 +624,18 @@ def parse_video_groups(text: str) -> list[dict[str, Any]]:
     for group_id, section in check._sections(text, "GROUP").items():
         fields = check._fields(section, owner=group_id, errors=[])
         title = SHOT_TITLE_RE.search(section)
-        groups.append({
+        group: dict[str, Any] = {
             "id": group_id,
             "n": _number(group_id),
             "title": title.group(1).strip() if title else "",
             "members": check._group_members(fields.get("成员", "")),
             "sec": check._declared_seconds(fields.get("时长", "")) or 0,
             "prompt": check._copyable_prompt(section) or "",
-        })
+        }
+        slots = _slots(fields.get("输入参考图", ""))
+        if slots:
+            group["refs"] = slots
+        groups.append(group)
     return groups
 
 
@@ -1505,6 +1510,7 @@ def parse_cut_list(
             "subs": _subtitles(fields, unread), "texts": _screen_texts(fields, unread),
             "sfx": _sound_effects(fields, unread), "voices": _voices(fields, unread),
             "bed": _bed(fields, unread), "sound": _clip_sound(fields, still, unread),
+            "soundNote": fields.get("声音", "").strip(),
         }
         if resolved_group_shots is not None:
             cut_entry["group_shots"] = resolved_group_shots
