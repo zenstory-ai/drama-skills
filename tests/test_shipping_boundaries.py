@@ -18,6 +18,7 @@ ALLOWED_PROVIDER_URLS = {
         "https://api.minimax.io/v1",
         "https://api.minimax.io/v2",
         "https://api.hiapi.sh",
+        "https://open.scenepond.ai/v1",
     },
     "skills/short-drama-produce/SKILL.md": {
         "https://hiapi.ai/invite/drama-skills?utm_source=github&utm_medium=sponsor&utm_campaign=drama-skills&utm_content=skill_produce",
@@ -38,6 +39,8 @@ ALLOWED_PROVIDER_URLS = {
         "https://hiapi.ai/en/docs/api-guides/media-generation",
         "https://hiapi.ai/en/docs/api-references/media-generation/create-task",
         "https://hiapi.ai/docs/models.json",
+        "https://open.scenepond.ai/v1",
+        "https://open.scenepond.ai/zh/docs",
     },
     # The optional Remotion subtitle route names its own project so the licence
     # question has somewhere to be answered. It is documentation, not an endpoint

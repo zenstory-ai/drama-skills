@@ -412,7 +412,7 @@ REFERENCE_LINE_WITH_PURPOSE_RE = re.compile(
     + rf"([^；\n]+?\.{REFERENCE_SUFFIX_RE})《([^》\n]+)》" + _SLOT_SCOPE,
     re.IGNORECASE,
 )
-BUILTIN_AUDIO_CAPABLE_PROVIDERS = frozenset({"seedance", "minimax-h3"})
+BUILTIN_AUDIO_CAPABLE_PROVIDERS = frozenset({"seedance", "minimax-h3", "scenepond"})
 BUILTIN_DEFAULT_VIDEO_ROLES = frozenset(
     {
         "first_frame",
@@ -2724,6 +2724,7 @@ BUILTIN_PROVIDER_SUBCOMMANDS = frozenset(
         "minimax-h3",
         "minimax-speech",
         "hiapi",
+        "scenepond",
     }
 )
 
