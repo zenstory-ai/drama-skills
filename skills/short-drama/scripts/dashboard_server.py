@@ -1599,7 +1599,7 @@ class ProjectStore:
     ) -> list[dict[str, Any]]:
         raw_video, _ = self._read_document(directory, f"{base}/{views.VIDEO_PROMPTS}")
         if raw_video:
-            return views.parse_video_groups(raw_video)
+            return [dict(item) for item in views.parse_video_groups(raw_video)]
         return list(parsed.get("videoGroups") or [])
 
     def _disk_keyframes(self, directory: Directory, base: str) -> dict[str, str]:

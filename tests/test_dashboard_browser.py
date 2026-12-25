@@ -1398,10 +1398,10 @@ class WatchingTheFilmBrowserTests(Browser, unittest.TestCase):
 
         record.unlink()
         page = self.desk("#/EP001/film")
-        expect(page.locator("#filmState .status")).to_have_count(1)
-        expect(page.locator("#filmState .status.ok")).to_have_count(0)
+        expect(page.locator("#filmState")).to_have_count(0)
         self.go(page, "#/EP001")
         self.assertNotIn("渲染记录", page.locator("#view").inner_text())
+        self.assertNotIn("确认成片是当前版", page.locator("#view").inner_text())
 
     def test_the_film_page_shows_what_each_cut_does_to_sound_and_picture(self) -> None:
         page = self.desk("#/EP001/film")

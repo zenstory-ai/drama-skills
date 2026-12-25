@@ -552,13 +552,6 @@ function nextFor(row) {
       };
     }
   }
-  // Without a cut list there is nothing the film could be behind.
-  if (row.has.cut && filmIs(row).match === "unknown") {
-    return {
-      kind: "review", rank: 4, text: "确认成片是当前版", detail: "这版成片没有渲染记录，无法自动确认。按剪辑单重新渲染一次就能确认；你确定它就是当前版，也可以直接导出",
-      ask: `请按 ${id} 的剪辑单.md 重新渲染整集成片。`, href: `#/${id}/film`,
-    };
-  }
   return { kind: "done", rank: 8, text: "导出这一集", ask: `请导出 ${id} 的完整制作资料。`, href: `#/${id}` };
 }
 
@@ -2451,9 +2444,9 @@ function viewFilm(row, E, arg, q) {
     <div class="tl-row"><span></span><div class="tl-ruler">${ticks.join("")}</div></div>
     <div class="tl-row"><span class="tl-lab">画面</span><div class="tl-track">${C.cuts.map((cut, i) => `<button class="tl-cut ${i % 2 ? "b" : ""}${cut.still ? " still" : ""}" type="button" data-cut="${esc(cut.id)}" data-css="left:${X(cut.at)};width:calc(${X(cut.sec)} - 2px)" data-tip-b="${esc(cut.n)}" data-tip="${esc(`${cut.title} · ${num(cut.sec)}s${cut.still ? ` · 静帧 ${moveLabel(cut)}` : ""}${Object.values(cutNotes(cut)).filter(Boolean).map((note) => ` · ${note}`).join("")}`)}">${esc(cut.n.slice(-2))}</button>`).join("")}</div></div>
     ${ownSoundRow(C, X)}
-    <div class="tl-row"><span class="tl-lab">字幕</span><div class="tl-track">${C.cuts.flatMap((cut) => cut.subs.map((sub) => { const s = sub.s ?? 0; const e = sub.e ?? cut.sec; return `<span class="tl-sub ${kindOf(sub.text)}" data-css="left:${X(cut.at + s)};width:${X(Math.max(0.1, e - s))}" data-tip="${esc(sub.text)}">${esc(sub.text)}</span>`; })).join("")}</div></div>
+    <div class="tl-row"><span class="tl-lab">字幕</span><div class="tl-track">${C.cuts.flatMap((cut) => cut.subs.map((sub) => { const s = sub.s ?? 0; const e = sub.e ?? cut.sec; const dur = Math.max(0.1, e - s); return `<span class="tl-sub ${kindOf(sub.text)}${dur / total < 0.028 ? " tight" : ""}" data-css="left:${X(cut.at + s)};width:calc(${X(dur)} - 2px)" data-tip="${esc(sub.text)}">${esc(sub.text)}</span>`; })).join("")}</div></div>
     ${pauseRow(C, X, Boolean(E.media.film))}
-    ${track("画面文字", C.cuts.flatMap((cut) => cut.texts.map((text) => `<span class="tl-txt" data-css="left:${X(cut.at + text.s)};width:${X(Math.max(0.1, text.e - text.s))}" data-tip-b="${esc(text.style)}" data-tip="${esc(text.items.join(" ｜ "))}">${esc(text.style)}</span>`)).join(""))}
+    ${track("画面文字", C.cuts.flatMap((cut) => cut.texts.map((text) => { const dur = Math.max(0.1, text.e - text.s); return `<span class="tl-txt${dur / total < 0.036 ? " tight" : ""}" data-css="left:${X(cut.at + text.s)};width:calc(${X(dur)} - 2px)" data-tip-b="${esc(text.style)}" data-tip="${esc(text.items.join(" ｜ "))}">${esc(text.style)}</span>`; })).join(""))}
     ${track("音效", C.cuts.map((cut) => files(cut, cut.sfx, "", (name, sfx) => `${name} · ${num(sfx.gain)} dB`)).join(""))}
     ${track("配音", C.cuts.map((cut) => files(cut, cut.voices, " tl-voice", (name, voice) => `${name}${voice.gain ? ` · ${num(voice.gain)} dB` : ""}`)).join(""))}
     <div class="tl-head" id="playhead" data-css="left:64px"></div><div class="tl-hit" id="tlhit" aria-label="点击跳转"></div></div>` : "";
@@ -2474,15 +2467,15 @@ function viewFilm(row, E, arg, q) {
   const gaps = film ? filmGaps(row) : [];
   const settled = film && filmSettled(row);
   const ask = CL ? `请按 ${row.id} 的剪辑单.md 渲染${film ? "整集" : ""}成片。` : "";
-  const stand = !film || !(CL || gaps.length) ? "" : `<div class="pills" id="filmState">${settled ? statusMark(true, ["当前版"])
-    : gaps.length ? gaps.map((gap) => `<span class="status warn">${icon("alert")}${esc(gap)}</span>`).join("")
-      : `<span class="status off" title="没有渲染记录，无法确认成片是否对应当前剪辑单">${icon("alert")}未核对版本</span>`}</div><div class="notice" id="filmLength" role="note" hidden></div>`;
+  const showState = Boolean(film && (settled || gaps.length));
+  const stand = !film || !(CL || gaps.length) ? "" : `${showState ? `<div class="pills" id="filmState">${settled ? statusMark(true, ["当前版"])
+    : gaps.map((gap) => `<span class="status warn">${icon("alert")}${esc(gap)}</span>`).join("")}</div>` : ""}<div class="notice" id="filmLength" role="note" hidden></div>`;
   const ratio = videoRatio(E, film);
   const tracks = (timeline.match(/class="tl-lab"/g) || []).length;
   return `<div class="wrap" data-view="film">${header}${filmNotices(E)}<div class="film${isWide(ratio) ? (film ? " wide" : " wide-to-come") : ""}" ${film ? `data-shape="${esc(film)}"` : ""} data-css="--ratio:${ratio};--tracks:${tracks}">
       <div class="player"><div class="frame">${film ? `<video id="film" src="${esc(mediaUrl(film))}" controls playsinline preload="metadata"></video>` : `<span class="ph-note">暂无成片</span>`}</div>
         ${CL ? `<div class="now"><span id="nowCut">${C.cuts[0] ? `CUT ${esc(C.cuts[0].n)} · ${esc(C.cuts[0].title)}` : ""}</span><span id="nowTime">0:00 / ${fmt(C.cutTotal)}</span></div>` : ""}
-        ${stand}${film && E.media.previous ? `<a class="btn" id="compareFilms" href="#/${esc(row.id)}/film/versions">${icon("sides")}和上一版对比</a>` : ""}${settled ? "" : askButton(ask, false, "复制渲染请求")}</div>
+        ${stand}${film && E.media.previous ? `<a class="btn" id="compareFilms" href="#/${esc(row.id)}/film/versions">${icon("sides")}和上一版对比</a>` : ""}${!film || gaps.length ? askButton(ask, false, "复制渲染请求") : ""}</div>
       <div class="film-body">
         ${CL ? `<div class="deliv">${[CL.target != null ? `目标 ${num(CL.target)} 秒` : "", CL.frame ? `${S.series.format.aspect_ratio ? `${S.series.format.aspect_ratio} · ` : ""}${CL.frame.join("×")}${CL.fps ? ` · ${num(CL.fps)}fps` : ""}` : "", CL.lufs != null ? `响度 ${num(CL.lufs)} LUFS` : "", CL.burn ? "硬字幕" : "不烧字幕", CL.grain != null ? `颗粒 ${num(CL.grain)}` : "", CL.shot_match ? "接镜匹配" : CL.shot_match === false ? "接镜匹配 关" : "接镜匹配 读不出", CL.end_fade ? `片尾淡出 ${num(CL.end_fade)} 秒` : ""].filter(Boolean).map((item) => `<span class="pill">${esc(item)}</span>`).join("")}</div>
         <section class="card tl">${timeline}</section>${timelineKey(C)}
@@ -2512,7 +2505,7 @@ function clipsView(C, row, loose, more) {
     const clip = C.clipByShot[shot.id];
     const kf = C.keyframe(shot);
     const media = kf
-      ? `<img src="${esc(mediaUrl(kf))}" alt="${esc(shot.title)} 首帧图" loading="lazy">${clip ? `<span class="clip" title="已有素材">${fillIcon("play")}</span>` : ""}`
+      ? `<img src="${esc(mediaUrl(kf))}" alt="${esc(shot.title)} 首帧图" loading="lazy">`
       : clip
         ? (clip.cut.still ? `<img src="${esc(mediaUrl(clip.path))}" alt="${esc(shot.title)} 关键帧" loading="lazy">` : `<video data-lazy="${esc(mediaUrl(clip.path))}#t=${num(clip.cut.in)}" preload="metadata" muted playsinline></video>`)
         : placeholderSVG(shot, C.wide);

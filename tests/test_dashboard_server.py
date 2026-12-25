@@ -4609,7 +4609,7 @@ class FrontendLogicTests(unittest.TestCase):
             (row({**CURRENT_FILM, "match": "source"}), "render"),
             (row({**CURRENT_FILM, "partial": True}), "render"),
             (row({**CURRENT_FILM, "subtitles": False}), "render"),
-            (row({**CURRENT_FILM, "match": "unknown"}), "review"),
+            (row({**CURRENT_FILM, "match": "unknown"}), "done"),
             (row(CURRENT_FILM, "剧本、分镜、视频提示词"), "review"),
             (row(CURRENT_FILM, "剧本、分镜（不含成片）"), "review"),
             *((row(CURRENT_FILM, scope), "done") for scope in (
@@ -4629,8 +4629,8 @@ class FrontendLogicTests(unittest.TestCase):
         )
         self.assertEqual([item[0] for item in result], [kind for _, kind in cases])
         self.assertEqual([item[1] for item in result[:6]], ["on", "warn", "warn", "warn", "warn", "on"])
-        # Only a render leaves the record that settles an unknown film.
-        self.assertEqual(result[5][2], "请按 EP001 的剪辑单.md 重新渲染整集成片。")
+        # Without a render record, the film is still usable as delivered rather than nagging the creator to re-render.
+        self.assertEqual(result[5][2], "请导出 EP001 的完整制作资料。")
         self.assertEqual(result[6][2], "请审查 EP001 的成片。")
 
     def test_the_length_is_the_films_only_when_the_film_is_the_episode(self) -> None:
@@ -4944,8 +4944,8 @@ class FrontendLogicTests(unittest.TestCase):
                 ["write", "写图片提示词"],
                 ["cut", "出片后写剪辑单"],
                 # A film is there: the prompts skipped on the way are not asked for any more.
-                ["review", "确认成片是当前版"],
-                ["review", "确认成片是当前版"],
+                ["done", "导出这一集"],
+                ["done", "导出这一集"],
             ],
         )
         self.assertEqual(
