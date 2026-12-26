@@ -27,6 +27,7 @@
 
 ### Added
 
+- `short-drama-produce` 新增内置 ImagineArt 图片与视频接口（`provider_adapters.py imagineart`），模型 ID 显式配置，模型专属字段经 `parameters.input` 透传。
 - 新增 Seedance 2.6 视频提示词模型卡，说明如何选择首尾帧、角色图与音色参考，并提供两镜合生示例。内置 Seedance 接口支持指定输出分辨率。
 - `short-drama-edit` 剪辑单新增 `原声` 字段：视频段自带的声音可以静音、调增益，也可以提前或延后越过切点（J-cut / L-cut），不再需要用外部工具截出半句当配音。
 - `short-drama-edit` 新增 `片尾淡出` 交付规格，画面与声音一起收尾。
