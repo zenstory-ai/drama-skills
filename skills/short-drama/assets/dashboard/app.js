@@ -375,6 +375,10 @@ function savedContentIsCurrent(submitted, current) {
   return submitted === current;
 }
 
+function usesCrlf(text) {
+  return text.includes("\r\n") && !/[\r\n]/.test(text.replaceAll("\r\n", ""));
+}
+
 // IDs such as SHOT-EP001-001 are how the documents cite one another, so an
 // unmapped name is shown as written: same case, same hyphens.
 function fileLabel(path) {
@@ -3054,18 +3058,19 @@ async function openEditor(q, sequence) {
     const data = await api(`/api/file?${query({ project: S.project, path })}`);
     if (sequence !== S.renderSequence) return;
     const editable = Boolean(data.writable);
+    const editor = $("#editor");
+    editor.value = data.content;
     S.edit = {
       path,
       version: data.version,
-      original: data.content,
+      original: editor.value,
+      crlf: usesCrlf(data.content),
       dirty: false,
       saving: false,
       writable: editable,
       externalVersion: null,
       dismissedVersion: null,
     };
-    const editor = $("#editor");
-    editor.value = data.content;
     editor.disabled = !editable;
     editor.addEventListener("input", () => setDirty(editor.value !== S.edit.original));
     setDirty(false);
@@ -3093,6 +3098,8 @@ async function openEditor(q, sequence) {
 
 function setDirty(dirty) {
   if (!S.edit) return;
+  // Keep edits protected until an in-flight save establishes the new baseline.
+  dirty = dirty || S.edit.saving;
   S.edit.dirty = dirty;
   const save = $("#saveButton");
   if (save) save.disabled = !S.edit.writable || S.edit.saving || !dirty;
@@ -3119,20 +3126,27 @@ function hideExternalUpdateBanner() {
   if (host) host.innerHTML = "";
 }
 
-async function reloadEditorFromDisk({ preserveScroll = true, silentLabel = "" } = {}) {
+async function reloadEditorFromDisk({ preserveScroll = true, silentLabel = "", background = false } = {}) {
   const edit = S.edit;
   const editor = $("#editor");
-  if (!edit || !editor) return false;
+  if (!edit || !editor || edit.saving) return false;
+  const versionBeforeRead = edit.version;
+  const valueBeforeRead = editor.value;
   const savedScrollTop = preserveScroll ? editor.scrollTop : 0;
   try {
     const data = await api(`/api/file?${query({ project: S.project, path: edit.path })}`);
-    if (S.edit !== edit) return false;
+    if (S.edit !== edit || edit.saving || edit.version !== versionBeforeRead) return false;
+    if (editor.value !== valueBeforeRead || (background && (edit.dirty || document.activeElement === editor))) {
+      showExternalUpdateBanner(data.version, edit.dirty);
+      return false;
+    }
     edit.version = data.version;
-    edit.original = data.content;
     edit.externalVersion = null;
     edit.dismissedVersion = null;
     edit.writable = Boolean(data.writable);
     editor.value = data.content;
+    edit.original = editor.value;
+    edit.crlf = usesCrlf(data.content);
     editor.disabled = !edit.writable;
     if (preserveScroll) editor.scrollTop = savedScrollTop;
     setDirty(false);
@@ -3157,9 +3171,10 @@ async function save({ force = false } = {}) {
   setDirty(true);
   $("#editState").textContent = "正在保存…";
   try {
+    const diskContent = edit.crlf ? content.replaceAll("\n", "\r\n") : content;
     const body = force
-      ? { content, expectedVersion: edit.version, force: true }
-      : { content, expectedVersion: edit.version };
+      ? { content: diskContent, expectedVersion: edit.version, force: true }
+      : { content: diskContent, expectedVersion: edit.version };
     const result = await api(`/api/file?${query({ project: S.project, path: edit.path })}`, {
       method: "PUT", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
@@ -3181,9 +3196,9 @@ async function save({ force = false } = {}) {
   } catch (error) {
     if (S.edit !== edit) return;
     edit.saving = false;
+    const conflict = error.status === 409;
     setDirty(true);
     $("#editState").textContent = "没有保存";
-    const conflict = error.status === 409;
     if (conflict) {
       hideExternalUpdateBanner();
       const lines = error.data?.lines;
@@ -3530,25 +3545,27 @@ function toast(message) {
 
 function openLightbox({ src, title, id, path }) {
   closeLightbox();
-  const dialog = document.createElement("div");
+  const dialog = document.createElement("dialog");
   dialog.className = "lightbox";
   dialog.id = "lightbox";
-  dialog.setAttribute("role", "dialog");
-  dialog.setAttribute("aria-modal", "true");
   dialog.setAttribute("aria-label", title || "图片预览");
   dialog.innerHTML = `<div class="lightbox-card">
     <div class="lightbox-head">
       <div class="lightbox-meta">${id ? `<span class="pill id">${esc(id)}</span>` : ""}<b>${esc(title || fileLabel(path))}</b></div>
-      <div class="lightbox-acts">${path ? `<a class="btn sm ghost" href="#/file?${esc(query({ path }))}" data-act="close-lightbox">查看文件</a>` : ""}<button class="icon-btn" type="button" data-act="close-lightbox" aria-label="关闭">${icon("close")}</button></div>
+      <div class="lightbox-acts">${path ? `<a class="btn sm ghost" href="#/file?${esc(query({ path }))}" data-act="close-lightbox">查看文件</a>` : ""}<button class="icon-btn" type="button" data-act="close-lightbox" aria-label="关闭" autofocus>${icon("close")}</button></div>
     </div>
     <div class="lightbox-stage"><img src="${esc(src)}" alt="${esc(title || "")}"></div>
   </div>`;
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); closeLightbox(); });
   document.body.append(dialog);
-  dialog.querySelector('button[data-act="close-lightbox"]')?.focus();
+  dialog.showModal();
 }
 
 function closeLightbox() {
-  $("#lightbox")?.remove();
+  const dialog = $("#lightbox");
+  if (!dialog) return;
+  dialog.close();
+  dialog.remove();
 }
 
 async function onClick(event) {
@@ -3675,11 +3692,11 @@ function playsCompare(node) {
 }
 
 function onKey(event) {
+  if ($("#lightbox")) return;
   const typing = /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName || "");
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); openPalette(); return; }
   if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") { if (S.edit) { event.preventDefault(); save(); } return; }
   if (event.key === "Escape") {
-    if ($("#lightbox")) { closeLightbox(); return; }
     if (!$("#palette").hidden) { closePalette(); return; }
     if (!$("#inspector").hidden) { go($("#inspector").dataset.back); return; }
   }
@@ -3828,7 +3845,8 @@ async function refreshOnReturn() {
   const projectId = S.project;
   const sequence = S.projectSequence;
   const route = parseRoute(location.hash);
-  const editPath = route.page === "edit" && S.edit?.path ? S.edit.path : null;
+  const edit = route.page === "edit" ? S.edit : null;
+  const editPath = edit?.path;
   S.refreshInFlight = true;
   try {
     const rev = await fetchRevision(editPath);
@@ -3839,7 +3857,7 @@ async function refreshOnReturn() {
     }
     const prev = S.revision;
     const projectSame = prev.projectRevision === rev.projectRevision && prev.filesRevision === rev.filesRevision;
-    const editFileChanged = Boolean(editPath && rev.fileVersion && S.edit && rev.fileVersion !== S.edit.version);
+    const editFileChanged = Boolean(edit && S.edit === edit && rev.fileVersion && rev.fileVersion !== edit.version);
     if (projectSame && !editFileChanged) return;
 
     const ownChanges = diffChangedEpisodes(prev.episodes, rev.episodes);
@@ -3854,7 +3872,7 @@ async function refreshOnReturn() {
         const editor = $("#editor");
         const focused = Boolean(editor && document.activeElement === editor);
         if (!S.edit.dirty && !focused) {
-          const reloaded = await reloadEditorFromDisk({ preserveScroll: true, silentLabel: "已同步磁盘最新版" });
+          const reloaded = await reloadEditorFromDisk({ preserveScroll: true, silentLabel: "已同步磁盘最新版", background: true });
           if (reloaded) showSyncHint("已同步磁盘最新版");
         } else if (!$('#saveError[data-conflict="1"]')) {
           showExternalUpdateBanner(rev.fileVersion, Boolean(S.edit.dirty));

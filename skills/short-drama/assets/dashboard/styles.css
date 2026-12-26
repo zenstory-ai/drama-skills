@@ -784,7 +784,8 @@ p.reading { margin-bottom: var(--zs-space-2h); }
 .asset-photo.portrait img, .asset-photo.square img { width: 100%; height: 100%; object-fit: contain; display: block; }
 .asset-photo:hover img { filter: brightness(1.03); }
 .asset-photo-id { position: absolute; right: var(--zs-space-2); bottom: var(--zs-space-2); padding: 1px var(--zs-space-1h); border-radius: var(--zs-radius-xs); background: var(--zs-media-scrim); color: var(--zs-media-ink); font: var(--zs-weight-semibold) var(--zs-text-10) var(--zs-mono); }
-.lightbox { position: fixed; inset: 0; z-index: 75; display: grid; place-items: center; padding: var(--zs-space-5); background: var(--zs-scrim); backdrop-filter: blur(4px); }
+.lightbox[open] { position: fixed; inset: 0; margin: 0; border: 0; width: 100%; height: 100%; max-width: none; max-height: none; display: grid; place-items: center; padding: var(--zs-space-5); background: transparent; color: inherit; }
+.lightbox::backdrop { background: var(--zs-scrim); backdrop-filter: blur(4px); }
 .lightbox-card { width: min(980px, 100%); max-height: 90vh; display: flex; flex-direction: column; background: var(--zs-surface); border-radius: var(--zs-radius-lg); box-shadow: var(--zs-shadow-lg); overflow: hidden; }
 .lightbox-head { display: flex; align-items: center; justify-content: space-between; gap: var(--zs-space-3); padding: var(--zs-space-2h) var(--zs-space-4); border-bottom: 1px solid var(--zs-sep); }
 .lightbox-meta { display: flex; align-items: center; gap: var(--zs-space-2); min-width: 0; }

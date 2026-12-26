@@ -427,6 +427,82 @@ class CreatorDeskBrowserTests(Browser, unittest.TestCase):
         self.go(page, "#/EP001/board/SHOT-EP001-011")
         expect(page.locator("#inspector .ins-head .t")).to_have_text("凉茶")
 
+    def test_typing_while_background_reload_is_in_flight_keeps_the_draft(self) -> None:
+        path = self.project / "剧集/EP001/剧本.md"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        page = self.open(route=f"#/edit?path={quote('剧集/EP001/剧本.md')}")
+        editor = page.locator("#editor")
+        editor.blur()
+        path.write_bytes(original + b"\n<!-- newer disk version -->\n")
+        original_value = editor.input_value()
+        draft = original_value + "\n我的新草稿\n"
+
+        def edit_during_reload(route):
+            response = route.fetch()
+            editor.fill(draft)
+            route.fulfill(response=response)
+
+        page.route("**/api/file?*", edit_during_reload, times=1)
+        page.evaluate("() => window.dispatchEvent(new Event('focus'))")
+        expect(page.locator("#externalUpdateBanner")).to_be_visible(timeout=4500)
+        expect(editor).to_have_value(draft)
+        expect(page.locator("#saveButton")).to_be_enabled()
+        self.assertIn(b"newer disk version", path.read_bytes())
+
+    def test_undo_during_save_remains_protected_when_leaving(self) -> None:
+        path = self.project / "剧集/EP001/剧本.md"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        page = self.open(route=f"#/edit?path={quote('剧集/EP001/剧本.md')}")
+        editor = page.locator("#editor")
+        initial = editor.input_value()
+        editor.press("ControlOrMeta+End")
+        editor.press("x")
+        submitted = editor.input_value()
+        self.assertNotEqual(submitted, initial)
+        prompts = []
+
+        def cancel(dialog):
+            prompts.append(dialog.type)
+            dialog.dismiss()
+
+        def undo_before_receipt(route):
+            response = route.fetch()
+            editor.press("ControlOrMeta+z")
+            expect(editor).to_have_value(initial)
+            page.evaluate("() => { location.hash = '#/EP001/script'; }")
+            page.wait_for_function("() => location.hash.startsWith('#/edit') || !document.querySelector('#editor')")
+            route.fulfill(response=response)
+
+        page.on("dialog", cancel)
+        page.route("**/api/file?*", undo_before_receipt, times=1)
+        page.get_by_role("button", name="保存").click()
+        expect(page.locator("#saveButton")).to_be_enabled(timeout=3500)
+        self.assertEqual(prompts, ["confirm"])
+        expect(editor).to_have_value(initial)
+        self.assertEqual(path.read_text(encoding="utf-8"), submitted)
+
+    def test_reverting_an_edit_of_a_crlf_document_clears_the_dirty_state(self) -> None:
+        path = self.project / "剧集/EP001/剧本.md"
+        original = path.read_bytes()
+        self.addCleanup(path.write_bytes, original)
+        windows_text = original.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        path.write_bytes(windows_text)
+        page = self.open(route=f"#/edit?path={quote('剧集/EP001/剧本.md')}")
+        editor = page.locator("#editor")
+        initial_value = editor.input_value()
+        editor.fill(initial_value + "临时文字")
+        expect(page.locator("#saveButton")).to_be_enabled()
+        editor.fill(initial_value)
+        expect(page.locator("#saveButton")).to_be_disabled(timeout=1500)
+        self.assertEqual(path.read_bytes(), windows_text)
+        editor.fill(initial_value + "新增一行\n")
+        page.get_by_role("button", name="保存").click()
+        expect(page.locator("#editState")).to_contain_text("已保存")
+        expect(page.locator("#saveButton")).to_be_disabled()
+        self.assertEqual(path.read_bytes(), windows_text + "新增一行\r\n".encode())
+
     def test_phone_width_keeps_every_view_inside_the_screen(self) -> None:
         page = self.open(390, 844)
         for route in (
@@ -2445,6 +2521,31 @@ class MediaAndUxPolishBrowserTests(Browser, unittest.TestCase):
         page.keyboard.press("Escape")
         expect(page.locator("#lightbox")).to_have_count(0)
         self.assertNoHorizontalOverflow(page)
+
+    def test_setting_photo_dialog_keeps_keyboard_focus_and_returns_it_to_the_photo(self) -> None:
+        other_episode = Path(self.temporary.name) / "polished/剧集/EP002"
+        other_episode.mkdir()
+        self.addCleanup(other_episode.rmdir)
+        for width, height in ((1440, 900), (390, 844)):
+            with self.subTest(width=width):
+                page = self.open(width, height, route="#/EP001/settings")
+                photo = page.locator(".asset-photo").first
+                photo.focus()
+                page.keyboard.press("Enter")
+                dialog = page.get_by_role("dialog")
+                expect(dialog.get_by_role("button", name="关闭")).to_be_focused()
+                page.keyboard.press("Tab")
+                page.keyboard.press("Tab")
+                self.assertTrue(dialog.evaluate("node => node.contains(document.activeElement)"))
+                page.keyboard.press("/")
+                expect(page.locator("#palette")).to_be_hidden()
+                page.keyboard.press("]")
+                self.assertTrue(page.url.endswith("#/EP001/settings"))
+                page.keyboard.press("Escape")
+                expect(dialog).to_have_count(0)
+                expect(photo).to_be_focused()
+                page.keyboard.press("]")
+                expect(page).to_have_url(re.compile(r"#/EP002/settings$"))
 
     def test_board_keyframes_pill_overflow_and_landscape_ref_aspect(self) -> None:
         page = self.open(1440, 900, route="#/EP001/board")

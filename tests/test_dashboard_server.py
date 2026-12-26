@@ -4369,6 +4369,43 @@ class DashboardViewEndpointTests(unittest.TestCase):
             with self.subTest(expected=expected):
                 self.assertEqual(dashboard_server._image_shape(io.BytesIO(raw), len(raw)), expected)
 
+    def test_setting_images_distinguish_overlapping_character_names(self) -> None:
+        ep = self.project / "剧集/EP001"
+        (ep / "视觉设定.md").write_text(
+            "# EP001 视觉设定\n\n"
+            "## 人物 · 林夏\n- 外观特征：短发。\n\n"
+            "## 人物 · 林夏宁\n- 外观特征：长发。\n- 参考图：IMG-CHAR-LOCKED\n\n"
+            "## 造型 · 蓝外套\n- 归属人物：林夏\n\n"
+            "## 造型 · 林夏蓝裙\n- 外观特征：连衣裙。\n\n"
+            "## 造型 · 林夏宁蓝裙\n- 参考图：IMG-LOOK-BLUE\n",
+            encoding="utf-8",
+        )
+        prompts = {
+            "IMG-CHAR-NING": "林夏宁蓝外套正面照",
+            "IMG-CHAR-XIA": "林夏正面照",
+            "IMG-CHAR-BOTH": "林夏宁与林夏合影",
+            "IMG-CHAR-LOCKED": "林夏蓝裙旧名",
+            "IMG-LOOK-BLUE": "蓝裙",
+        }
+        (ep / "图片提示词.md").write_text(
+            "# EP001 图片提示词\n\n" + "".join(
+                f"## {key} · {title}\n- 用途：定妆。\n- 参考：无\n\n### 可复制提示词\n> 定妆。\n\n"
+                for key, title in prompts.items()
+            ),
+            encoding="utf-8",
+        )
+        for key in prompts:
+            self.drop(f"剧集/EP001/制作成果/设定图/{key}.png", b"image")
+        episode, _ = self.get(f"/api/episode?project={self.project_id()}&ep=EP001")
+        photos = episode["media"]["settings"]
+        self.assertNotIn("造型·蓝外套", photos)
+        self.assertNotIn("造型·林夏蓝裙", photos)
+        self.assertEqual([img["id"] for img in photos["人物·林夏"]], ["IMG-CHAR-XIA", "IMG-CHAR-BOTH"])
+        self.assertEqual(
+            [img["id"] for img in photos["人物·林夏宁"]],
+            ["IMG-CHAR-LOCKED", "IMG-CHAR-NING", "IMG-CHAR-BOTH", "IMG-LOOK-BLUE"],
+        )
+
     def test_setting_images_keyframes_and_cut_sound_notes_resolve_cleanly(self) -> None:
         import struct
 

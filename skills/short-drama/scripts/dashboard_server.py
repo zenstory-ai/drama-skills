@@ -1818,7 +1818,8 @@ class ProjectStore:
             seen.add(cand["path"])
             matched.setdefault(key, []).append(public_entry(cand))
 
-        # Pass 1: direct matches per setting item (locks -> explicit IMG- ids -> title/name match).
+        # Resolve explicit bindings first, independently of the order of the cards.
+        bound_portraits: set[str] = set()
         for item in settings_items:
             cat = item["cat"]
             name = item["name"]
@@ -1834,7 +1835,40 @@ class ProjectStore:
                     cand = by_id.get(img_id.upper())
                     if cand is not None:
                         attach(key, cand)
+            if cat == "人物":
+                bound_portraits.update(matched_paths.get(key, set()))
+
+        # Consume the longest name at each position. A group photo can still name
+        # both 林夏宁 and 林夏, but 林夏宁 alone must not imply 林夏.
+        person_labels = {
+            item["name"]: {_norm_label(label) for label in [item["name"], *(item.get("designators") or [])]}
+            for item in settings_items if item["cat"] == "人物"
+        }
+
+        def outfit_owner(item: dict[str, Any]) -> str:
+            fields = item.get("fields") or {}
+            owner: str = (
+                fields.get("归属人物") or fields.get("所属人物") or fields.get("人物") or ""
+            ).strip()
+            if not owner:
+                owner = max((p for p in person_labels if item["name"].startswith(p)), key=len, default="")
+            return owner
+
+        labels = {label for aliases in person_labels.values() for label in aliases if len(label) >= 2}
+        portraits: dict[str, set[str]] = {}
+        if labels:
+            pattern = re.compile("|".join(map(re.escape, sorted(labels, key=len, reverse=True))))
+            for cand in ordered_candidates:
+                portraits[cand["path"]] = {
+                    label for title in cand["titles"] for label in pattern.findall(_norm_label(title))
+                }
+
+        for item in settings_items:
+            cat = item["cat"]
+            name = item["name"]
+            key = f"{cat}·{name}"
             names = [name, *(item.get("designators") or [])]
+            owner = outfit_owner(item) if cat == "造型" else ""
             for cand in ordered_candidates:
                 hint = _image_category_hint(cand["id"], cand["title"])
                 if hint == "地点" and cat != "地点":
@@ -1843,25 +1877,35 @@ class ProjectStore:
                     continue
                 if hint == "人物造型" and cat not in ("人物", "造型"):
                     continue
+                named = portraits.get(cand["path"])
+                if cat == "造型" and owner in person_labels:
+                    if cand["path"] in bound_portraits:
+                        if cand["path"] not in matched_paths.get(f"人物·{owner}", set()):
+                            continue
+                    elif named and named.isdisjoint(person_labels[owner]):
+                        continue
+                if cat == "人物":
+                    if cand["path"] in bound_portraits:
+                        continue
+                    if named:
+                        if not named.isdisjoint(person_labels[name]):
+                            attach(key, cand)
+                        continue
                 if _label_matches(names, cand["titles"]):
                     attach(key, cand)
 
-        # Pass 2: cross-reference 造型 -> 人物 via 归属人物 / 所属人物 / 人物 field.
-        person_names = {item["name"] for item in settings_items if item["cat"] == "人物"}
+        # Cross-reference 造型 -> 人物 via 归属人物 / 所属人物 / 人物 field.
         for item in settings_items:
             if item["cat"] != "造型":
                 continue
-            fields = item.get("fields") or {}
-            owner = (
-                fields.get("归属人物") or fields.get("所属人物") or fields.get("人物") or ""
-            ).strip()
-            if not owner:
-                owner = next((p for p in person_names if item["name"].startswith(p)), "")
-            if owner not in person_names:
+            owner = outfit_owner(item)
+            if owner not in person_labels:
                 continue
             outfit_key = f"造型·{item['name']}"
             person_key = f"人物·{owner}"
             for entry in matched.get(outfit_key, []):
+                if entry["path"] in bound_portraits:
+                    continue
                 cand = by_path.get(entry["path"])
                 if cand is not None:
                     attach(person_key, cand)
