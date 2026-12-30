@@ -19,7 +19,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "62d43557b82de9cb6ea9e632b9db366c6be205890830c2c4b2da393872a21633",
+      "packageDigest": "b56853e36fa7d2cd37ee50a4b3f6605e5d099dd0f285085aef5fce0700a68edf",
       "path": "skills/short-drama",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -29,16 +29,16 @@
       },
       "runtimeDependsOn": [
         "bin:python>=3.9",
-        "skill:worldwonderer/short-drama-assets@1.0.38",
+        "skill:worldwonderer/short-drama-assets@1.0.40",
         "skill:worldwonderer/short-drama-breakdown@1.0.13",
         "skill:worldwonderer/short-drama-develop@1.0.45",
         "skill:worldwonderer/short-drama-edit@1.0.32",
-        "skill:worldwonderer/short-drama-image-prompts@1.0.19",
+        "skill:worldwonderer/short-drama-image-prompts@1.0.20",
         "skill:worldwonderer/short-drama-novel-analyze@1.0.44",
-        "skill:worldwonderer/short-drama-produce@1.0.24",
+        "skill:worldwonderer/short-drama-produce@1.0.26",
         "skill:worldwonderer/short-drama-review@1.0.23",
-        "skill:worldwonderer/short-drama-storyboard@1.0.29",
-        "skill:worldwonderer/short-drama-video-prompts@1.0.33",
+        "skill:worldwonderer/short-drama-storyboard@1.0.31",
+        "skill:worldwonderer/short-drama-video-prompts@1.0.35",
         "skill:worldwonderer/short-drama-write@1.0.33"
       ],
       "slug": "short-drama",
@@ -49,7 +49,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.68"
+      "version": "1.0.69"
     },
     {
       "catalogMigration": true,
@@ -64,7 +64,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "7f86932dfee6dc6abce6d37e74abbfd9a4c19635fcd959082f69f2fbfee9527f",
+      "packageDigest": "53de0f3f4a53697b47c8fed819b0755e0cfc7d71b4094bdfa48c7084aff91903",
       "path": "skills/short-drama-assets",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -81,7 +81,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.39"
+      "version": "1.0.40"
     },
     {
       "catalogMigration": false,
@@ -205,7 +205,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "69d664b21e15b98cee0992aea56e2581ec9dff2936a994dcf76ef46d10cffd35",
+      "packageDigest": "44b2cdf2fb2c8368902ef020691d093d662801c343ac6f2aa108e04929b3b17d",
       "path": "skills/short-drama-image-prompts",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -222,7 +222,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.19"
+      "version": "1.0.20"
     },
     {
       "catalogMigration": true,
@@ -271,7 +271,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "4e8cda6b7d963ab6fca3ef6551632acb4e7c2d8e9fcdd2022ff5ab8d87e5e23a",
+      "packageDigest": "7a511bbdc42f17f06d50d040f8100bdd6260cb26a584c16f1dab224e6cfd94fb",
       "path": "skills/short-drama-produce",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -290,7 +290,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.25"
+      "version": "1.0.26"
     },
     {
       "catalogMigration": true,
@@ -337,7 +337,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "d4d2d249835e0e3e2087a6b86a904a546b2db8cd68e81c106353dc927cf5d2c9",
+      "packageDigest": "e13b3564c6afab0eb1db3ee99513b80f8526151c1c47e6b9fca014c2119ffa69",
       "path": "skills/short-drama-storyboard",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -354,7 +354,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.30"
+      "version": "1.0.31"
     },
     {
       "catalogMigration": true,
@@ -369,7 +369,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "0f1ee7ba22b7197db6b49f1024af20db49b47d85c52e49d33572745eb9331a93",
+      "packageDigest": "e160f976bd30ec3bfa889f2c387e176914665089631383172a0793490b98f696",
       "path": "skills/short-drama-video-prompts",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -386,7 +386,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.34"
+      "version": "1.0.35"
     },
     {
       "catalogMigration": true,
