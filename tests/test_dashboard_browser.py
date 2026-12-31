@@ -2262,7 +2262,9 @@ class BareEpisodeBrowserTests(Browser, unittest.TestCase):
     def test_a_complete_episode_keeps_its_parts_and_a_begun_one_has_no_empty_frame(self) -> None:
         page = self.visit("让你管账号", "#/EP001")
         expect(page.locator(".ep-head h2")).to_have_text("四个号，四个粉")
-        self.assertEqual(page.locator(".pl-row .nm").count(), 5)
+        self.assertEqual(page.locator(".pl-row .nm").all_inner_texts(), ["剧本", "视觉设定", "分镜", "提示词", "剪辑与成片", "审查"])
+        # What the review found is one press away from the episode's own page.
+        expect(page.locator('.pl-row[href="#/EP001/review"]')).to_be_visible()
         expect(page.locator(".pl-absent")).to_have_count(0)
         expect(page.locator(".gauges .gauge")).to_have_count(4)
         tall = page.locator(".ep-picture").bounding_box()
@@ -2282,6 +2284,7 @@ class BareEpisodeBrowserTests(Browser, unittest.TestCase):
                 bar = dict(page.locator("#stagebar .tab:not([data-stage=home])").evaluate_all(
                     "nodes => nodes.map((n) => [n.dataset.stage, n.querySelector('.dot').className.slice(4)])"))
                 same = {"on": "", "": "part", "warn": "warn", "fault": "warn"}
+                rows.pop("review", None)  # The bar carries no review tab.
                 self.assertEqual(rows, {key: same[bar[key]] for key in rows})
         self.assertEqual(self.bare().locator('#stagebar [data-stage="script"] .dot.fault').count(), 1)
 
@@ -2521,6 +2524,15 @@ class MediaAndUxPolishBrowserTests(Browser, unittest.TestCase):
         page.keyboard.press("Escape")
         expect(page.locator("#lightbox")).to_have_count(0)
         self.assertNoHorizontalOverflow(page)
+
+        # The Back button leaves the page, so the photo opened on it goes too.
+        page.evaluate("location.hash = '#/EP001/script'")
+        expect(page.locator('[data-entry="曲长歌"] .asset-photo')).to_have_count(0)
+        page.evaluate("location.hash = '#/EP001/settings'")
+        page.locator('.asset[data-entry="曲长歌"] .asset-photo').click()
+        expect(page.locator("#lightbox img")).to_be_visible()
+        page.go_back()
+        expect(page.locator("#lightbox")).to_have_count(0)
 
     def test_setting_photo_dialog_keeps_keyboard_focus_and_returns_it_to_the_photo(self) -> None:
         other_episode = Path(self.temporary.name) / "polished/剧集/EP002"

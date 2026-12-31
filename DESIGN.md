@@ -12,7 +12,7 @@ Creators move between series and episode stage views inside one local workspace:
 
 ```text
 #topbar   场 · 项目切换 · 分集切换（上一集 / EP001 / 下一集） · 全局搜索（⌘K） · 亮暗主题
-#stagebar 概况 · 剧本 · 设定 · 分镜 · 提示词 · 成片 · 审查
+#stagebar 概况 · 剧本 · 设定 · 分镜 · 提示词 · 成片
 #view     当前阶段画布（分镜阶段右侧停靠 #inspector 单镜详情抽屉）
 ```
 
@@ -38,11 +38,11 @@ records and integrity evidence stay outside product navigation.
 ```text
 短剧创作台（Dashboard v2）
 ├── 顶栏 #topbar：品牌回首页（#/） · 项目面包屑/切换 · 分集菜单与前后集切换 · 搜索面板（#palette） · 主题切换
-├── 阶段栏 #stagebar（分集内常驻横排 7 个标签）
-│   └── 概况 · 剧本 · 设定 · 分镜 · 提示词 · 成片 · 审查
+├── 阶段栏 #stagebar（分集内常驻横排 6 个标签）
+│   └── 概况 · 剧本 · 设定 · 分镜 · 提示词 · 成片
 ├── 主画布 #view
-│   ├── 项目首页（#/）：剧名与一行概要 · 下一步（一件主要的，最多再列两件） · 分集（一集整块、几集卡片、多集表格） · 有内容才出现的人物、节奏目标、项目文件 · 全部文件入口
-│   ├── 本集阶段视图（#/EP001/…）：概况（画面、时长、下一步、写了什么）、纸面剧本、视觉设定卡、分镜节奏条与卡片/表格、可复制提示词、成片播放器与剪辑时间线（竖屏片在左侧，横屏片在时间线上方）、分级审查卡
+│   ├── 项目首页（#/）：剧名与一行概要 · 分集（一集整块、几集卡片、多集表格） · 有内容才出现的人物、节奏目标、项目文件 · 全部文件入口
+│   ├── 本集阶段视图（#/EP001/…）：概况（画面、时长、写了什么、分镜预览、场次脉络、设定缩略图）、纸面剧本、带设定图的视觉设定卡、分镜节奏条与卡片/表格、可复制提示词、成片播放器与剪辑时间线（竖屏片在左侧，横屏片在时间线上方）；写过审查的集另有分级审查卡，从概况的「审查」一行进入
 │   ├── 对比页（从成片页、逐镜素材或镜头抽屉进入）：两条素材（#/EP001/film/compare?a=…&b=…） · 当前成片和上一版（#/EP001/film/versions）
 │   └── 次级页面：全部文件目录（#/files） · 原文阅读（#/file?path=…） · 原文编辑（#/edit?path=…&at=…）
 └── 镜头抽屉 #inspector：在分镜视图右侧查看这一镜用到的每段剪辑、参考图、台词、出场设定、提示词与关联审查意见
@@ -60,9 +60,7 @@ The project home answers which project, how far, and what next, in that order, d
   target length and the films in one line of text: how many are out, and how many wait to be rendered again
   (`2 集已出成片，1 集待重新渲染`). `还没有成片` only when no episode has a film file. Older projects that keep lifecycle
   records also show what those say (`已采用`, `需要更新`…).
-- `下一步` leads with one thing and the page's only primary button, with the reason or the sentence it copies under
-  it; at most two more follow, smaller. When every episode is done it is the first planned episode that does not exist yet (a gap in the
-  numbers counts), or the export.
+- There is no next-step card. Each episode says where it stands and opens with one press.
 - Pictures lead. An episode is shown by its film, else by the first start frame that exists. One click on a film
   goes to the film page and plays it there.
   - One episode: one block with its picture, length and every stage in words, each a link. No picture yet: no frame for one.
@@ -72,7 +70,7 @@ The project home answers which project, how far, and what next, in that order, d
     lines at most. Below 1000px the stage marks go, and a row is the number, the name on one line, the length and where
     it stands.
   - A film the browser fails to open is not offered to play: the start frame takes its place, the stage says so, and
-    the next step is to render it again. That holds on every page of the episode, wherever the film was first tried;
+    the episode reads as waiting to be rendered again. That holds on every page of the episode, wherever the film was first tried;
     the table tries its films out of sight, one at a time. A server that does not answer is not taken for a broken film.
 - A review that passed without covering the film reads `已通过，没看成片` and has no check mark.
 - An episode says where it stands (`写到分镜`、`已剪，待渲染`、`成片已过期`、`2 条必须改`、`可以导出`), not what to do.
@@ -90,22 +88,23 @@ review findings across **8 stages**:
 
 `剧本 · 设定 · 分镜 · 图片词 · 视频词 · 剪辑 · 成片 · 审查`
 
-Each episode's `nextFor()` action names the concrete next task instead of abstract readiness states:
+`nextFor()` settles where an episode stands. It is not shown as an instruction; `standing()` turns it into the few
+words on the home page:
 
-- `处理 N 条必须改的审查意见`（存在 `必须改` 审查项时最高优先）
-- `写剧本` / `写视觉设定` / `写分镜` / `写图片提示词` / `写视频提示词`（按缺口顺序推进；已有视频提示词时不再回头催补图片提示词。已有剪辑单或成片时，缺的上游文档都不再是下一步，直接往渲染、重新渲染、审成片、导出走；它们仍显示为没写，仍可点进去复制请求）
-- `出片后写剪辑单` / `按剪辑单渲染成片` / `审查这一集`
-- `重新渲染成片` / `渲染整集成片`（成片旁的渲染记录表明剪辑单或素材改过，或只是局部试剪、无字幕试看；首页试过、浏览器打不开的成片也算）
-- `成片还没审`（审查写明了范围，范围里没有成片、剪辑或全集，或写明没看成片；只审剪辑单不算看过成片） / `确认成片是当前版`（有剪辑单而没有渲染记录，不猜；请求是重新渲染一次，由此留下记录）
-- `导出这一集`（现状写 `可以导出`；完整的当前版成片，加上看过成片、通过且没有必须改的审查；缺的上游文档不挡导出；旧版目录回退为 `旧版格式，按原文阅读`）
+- `N 条必须改`（有 `必须改` 审查项时最高优先）
+- 缺创作文档时按写到哪一步说明；已有剪辑单或成片时，缺的上游文档不再影响现状，仍显示为没写，仍可点进去复制请求
+- `已剪，待渲染` / `成片已过期`（渲染记录表明剪辑单或素材改过，或只是局部试剪、无字幕试看；浏览器打不开的成片也算）
+- 已有审查但没通过时，按审查结论说明
+- `可以导出`（完整的当前版成片；没有审查或没有渲染记录都不挡；旧版目录回退为 `旧版格式，按原文阅读`）
 
-Actions that need writing, image/video generation, rendering, review, or export provide a
-`复制给助手` button so creators confirm and execute them in conversation.
+Pages without their document still provide a `复制给助手` button so creators confirm and execute the request in
+conversation. A review is asked for in conversation too.
 
 ### Episode home
 
-`#/EP001` answers four things, each once: what the episode looks like, how long it is, what is next, and what is
-written. There is one primary button, the next step.
+`#/EP001` answers three things, each once: what the episode looks like, how long it is, and what is written.
+Storyboard frames, scenes and setting pictures follow. An episode that was reviewed also lists `审查` with its
+verdict, linking to the findings; one that was not says nothing about it.
 
 - The picture is the film in its own shape, played in place with one press. Without a film it is the first start
   frame, else a frame of bound footage, and says so. Without either there is no empty frame.
@@ -119,7 +118,7 @@ written. There is one primary button, the next step.
 ### Pages without their document
 
 One line on what the page will hold and why that helps, and one action. The button is primary while the document is
-needed and plain once the film exists, except for the review, which is still wanted then.
+needed and plain once the film exists.
 
 ## Interaction rules
 
