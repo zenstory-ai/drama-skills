@@ -1783,6 +1783,9 @@ function viewEpisode(row, E) {
       fact: () => prompts.length && words(row.has.imgp ? listed("图片", sets.image) : "图片没写", listed("关键帧", sets.keyframe), row.has.vidp ? listed("视频", sets.video) : "视频没写", listed("配乐", sets.music), worded ? "" : "只有标题，没有正文") },
     { key: "film", name: "剪辑与成片", docs: ["剪辑单.md"], has: row.has.cut || row.has.film,
       fact: () => words(E.cutlist ? `${C.cuts.length} 段` : "", E.cutlist ? `剪辑单 ${fmt(C.cutTotal)}` : row.has.cut ? "" : "没有剪辑单", film ? filmGaps(row).join(" · ") || "已渲染成片" : "还没渲染") },
+    // An episode nobody reviewed says nothing about it; one that was leads to what was found.
+    ...(row.has.review ? [{ key: "review", name: "审查", docs: ["review"], has: true,
+      fact: () => E.review && words(E.review.verdict || "已写", row.review.must ? `${row.review.must} 条必须改` : "") }] : []),
   ];
   const line = (page) => {
     const faults = (E.notices || []).filter((notice) => page.docs.includes(notice.doc) && !titlesOnly(row, notice.doc));
@@ -3774,6 +3777,7 @@ function onHashChange() {
     return;
   }
   S.lastHash = location.hash;
+  closeLightbox();
   render();
 }
 

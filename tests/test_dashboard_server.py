@@ -4406,6 +4406,38 @@ class DashboardViewEndpointTests(unittest.TestCase):
             ["IMG-CHAR-LOCKED", "IMG-CHAR-NING", "IMG-CHAR-BOTH", "IMG-LOOK-BLUE"],
         )
 
+    def test_place_and_prop_boards_stay_off_people_and_off_shorter_names(self) -> None:
+        ep = self.project / "剧集/EP001"
+        (ep / "视觉设定.md").write_text(
+            "# EP001 视觉设定\n\n" + "".join(
+                f"## {kind} · {name}\n- 外观特征：略。\n\n" for kind, name in (
+                    ("人物", "许棠"), ("地点", "客厅"), ("地点", "办公室"), ("地点", "副团长办公室"), ("道具", "手机"), ("道具", "许棠的手机"),
+                )
+            ),
+            encoding="utf-8",
+        )
+        prompts = {
+            "IMG-XUTANG-ROOM": "许棠家客厅场景板",
+            "IMG-OFFICE-A": "办公室场景板",
+            "IMG-OFFICE-B": "副团长办公室空镜板",
+            "IMG-PHONE-PROPS": "许棠的手机道具板",
+            "IMG-XUTANG-SHEET": "许棠角色板",
+        }
+        (ep / "图片提示词.md").write_text(
+            "# EP001 图片提示词\n\n" + "".join(
+                f"## {key} · {title}\n- 用途：定妆。\n- 参考：无\n\n### 可复制提示词\n> 定妆。\n\n" for key, title in prompts.items()
+            ),
+            encoding="utf-8",
+        )
+        for key in prompts:
+            self.drop(f"剧集/EP001/制作成果/设定图/{key}.png", b"image")
+        episode, _ = self.get(f"/api/episode?project={self.project_id()}&ep=EP001")
+        photos = {key: [img["id"] for img in images] for key, images in episode["media"]["settings"].items()}
+        self.assertEqual(photos, {
+            "人物·许棠": ["IMG-XUTANG-SHEET"], "地点·办公室": ["IMG-OFFICE-A"], "地点·副团长办公室": ["IMG-OFFICE-B"], "道具·许棠的手机": ["IMG-PHONE-PROPS"],
+            "地点·客厅": ["IMG-XUTANG-ROOM"],
+        })
+
     def test_setting_images_keyframes_and_cut_sound_notes_resolve_cleanly(self) -> None:
         import struct
 

@@ -280,7 +280,7 @@ Launch with one line inside your agent (Claude Code and Antigravity as shown; Co
 
 Runs natively on macOS, Linux, WSL, and Windows. The server runs in the background with `--detach` so its link stays live across your session; `--status` prints the active URL and `--stop` shuts it down. It listens on loopback only and never uploads project files.
 
-It picks up project changes automatically without interrupting playback, plays two clips or the current and previous film side by side in sync, and marks clip sound and pauses on the timeline. Documents you skipped do not block you: once the film is cut, the next step is review and export.
+It picks up project changes automatically without interrupting playback, plays two clips or the current and previous film side by side in sync, and marks clip sound and pauses on the timeline. Documents you skipped do not block you: once the film is rendered, the episode is marked ready to export; ask for a review in chat whenever you want one.
 
 When ready to hand off, `project_tool.py export <project> --out <dir-outside-project>` packages each episode's existing five creator documents, `剪辑单.md`, and `制作成果/` into a delivery directory with a manifest and checksums (pass `--no-media` for a text-only handoff), and `project_tool.py verify <export-dir>` re-checks the manifest and file checksums.
 

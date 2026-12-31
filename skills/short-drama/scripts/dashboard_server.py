@@ -343,11 +343,11 @@ _SETTING_SKIP_DIRS = frozenset({"成片", "首帧图", "keyframes"})
 def _image_category_hint(img_id: str, title: str) -> str | None:
     upper = img_id.upper()
     if upper.startswith(("IMG-LOC-", "IMG-SCENE-", "IMG-ENV-", "IMG-BG-")) or title.endswith(
-        ("空镜", "场景图", "场景设定图", "地点设定图")
+        ("空镜", "空镜板", "场景图", "场景板", "场景设定图", "场景设定板", "地点设定图")
     ):
         return "地点"
     if upper.startswith(("IMG-PROP-", "IMG-ITEM-", "IMG-OBJ-")) or title.endswith(
-        ("道具图", "道具设定图", "物品图")
+        ("道具图", "道具板", "道具设定图", "道具设定板", "物品图")
     ):
         return "道具"
     if upper.startswith(("IMG-CHAR-", "IMG-ROLE-", "IMG-PERSON-", "IMG-LOOK-", "IMG-COSTUME-")):
@@ -1854,7 +1854,13 @@ class ProjectStore:
                 owner = max((p for p in person_labels if item["name"].startswith(p)), key=len, default="")
             return owner
 
-        labels = {label for aliases in person_labels.values() for label in aliases if len(label) >= 2}
+        item_labels = {
+            f"{item['cat']}·{item['name']}": {
+                _norm_label(label) for label in [item["name"], *(item.get("designators") or [])]
+            }
+            for item in settings_items if item["cat"] in ("人物", "地点", "道具")
+        }
+        labels = {label for aliases in item_labels.values() for label in aliases if len(label) >= 2}
         portraits: dict[str, set[str]] = {}
         if labels:
             pattern = re.compile("|".join(map(re.escape, sorted(labels, key=len, reverse=True))))
@@ -1884,13 +1890,12 @@ class ProjectStore:
                             continue
                     elif named and named.isdisjoint(person_labels[owner]):
                         continue
-                if cat == "人物":
-                    if cand["path"] in bound_portraits:
-                        continue
-                    if named:
-                        if not named.isdisjoint(person_labels[name]):
-                            attach(key, cand)
-                        continue
+                if cat == "人物" and cand["path"] in bound_portraits:
+                    continue
+                if key in item_labels and named:
+                    if not named.isdisjoint(item_labels[key]):
+                        attach(key, cand)
+                    continue
                 if _label_matches(names, cand["titles"]):
                     attach(key, cand)
 
