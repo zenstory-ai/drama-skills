@@ -1374,6 +1374,25 @@ class WatchingTheFilmBrowserTests(Browser, unittest.TestCase):
         self.assertLessEqual(frame["x"] + frame["width"], 390)
         self.assertNoHorizontalOverflow(page)
 
+    def test_a_portrait_film_still_to_come_leaves_room_for_the_cut_list(self) -> None:
+        film = self.outputs / "成片/成片.mp4"
+        self.addCleanup(film.write_bytes, film.read_bytes())
+        film.unlink()
+        for width, height in ((390, 844), (390, 664), (820, 1180)):
+            with self.subTest(width=width, height=height):
+                page = self.open(width, height)
+                value = page.locator("#projectSelect option", has_text="让你管账号").get_attribute("value")
+                if page.locator("#projectSelect").input_value() != value:
+                    page.select_option("#projectSelect", value)
+                    expect(page.locator("#view")).to_have_attribute("data-state", "ready")
+                self.go(page, "#/EP001/film")
+                expect(page.locator(".film .frame .ph-note")).to_have_text("暂无成片")
+                x, _, frame_width, frame_height = self.shape(page)
+                self.assertAlmostEqual(frame_width / frame_height, 9 / 16, delta=0.01)
+                self.assertLessEqual(frame_height, height * 0.58 + 1)
+                self.assertAlmostEqual(x + frame_width / 2, width / 2, delta=1)
+                self.assertNoHorizontalOverflow(page)
+
     def test_faults_in_other_documents_take_one_line_above_the_film(self) -> None:
         script, cut_list = self.episode / "剧本.md", self.episode / "剪辑单.md"
         self.addCleanup(script.write_bytes, script.read_bytes())

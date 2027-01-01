@@ -1223,15 +1223,21 @@ p.reading { margin-bottom: var(--zs-space-2h); }
   .doc { padding: var(--zs-space-4h) var(--zs-space-4); }
   .structured-card > dl { grid-template-columns: minmax(0, 1fr); }
 }
-/* A portrait film fits below the sticky bars on single-column phones/tablets. */
+/* A portrait film fits below the sticky bars on single-column phones/tablets. The small viewport height
+   stays the same while the browser's address bar comes and goes, so the picture does not resize on scroll. */
 @media (max-width: 900px) {
   .film:not(.wide) .player .frame {
     aspect-ratio: var(--ratio, 9 / 16);
     width: min(100%, calc((100vh - var(--zs-topbar-height) - var(--zs-tabbar-height) - var(--zs-space-5)) * var(--ratio, 0.5625)));
-    width: min(100%, calc((100dvh - var(--zs-topbar-height) - var(--zs-tabbar-height) - var(--zs-space-5)) * var(--ratio, 0.5625)));
+    width: min(100%, calc((100svh - var(--zs-topbar-height) - var(--zs-tabbar-height) - var(--zs-space-5)) * var(--ratio, 0.5625)));
     margin-inline: auto;
     max-width: 100%;
     height: auto;
     max-height: none;
+  }
+  /* No film yet: an empty frame takes less, so the cut list keeps the room. */
+  .film:not(.wide, [data-shape]) .player .frame {
+    width: min(100%, calc(58vh * var(--ratio, 0.5625)));
+    width: min(100%, calc(58svh * var(--ratio, 0.5625)));
   }
 }
