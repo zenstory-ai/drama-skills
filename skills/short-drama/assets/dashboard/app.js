@@ -2577,11 +2577,11 @@ function bindFilm(C) {
   const apart = () => !C.settled && length() > 0 && Math.abs(length() - total) > 0.5;
   const scale = () => (length() > 0 && !apart() ? length() / total : 1);
   let last = null;
-  const picturePinned = () => {
-    const picture = $(".film .player .frame");
-    const player = $(".film .player");
-    return [picture, player].some((node) => node && ["sticky", "fixed"].includes(getComputedStyle(node).position));
-  };
+  /** A player laid out with `display: contents` has no box to pin, though it still computes as sticky. */
+  const picturePinned = () => [$(".film .player .frame"), $(".film .player")].some((node) => {
+    const style = node && getComputedStyle(node);
+    return style && style.display !== "contents" && ["sticky", "fixed"].includes(style.position);
+  });
   /** Beside a wide picture the cuts scroll in their own box: the page, and the picture with it, stays put. */
   const follow = (cut, block) => {
     const line = document.getElementById(`r-${cut.id}`);

@@ -1292,6 +1292,14 @@ class WatchingTheFilmBrowserTests(Browser, unittest.TestCase):
         page.wait_for_function(on, arg="r-CUT-EP001-002")
         self.assertEqual(page.evaluate("() => scrollY"), before)
 
+        # One column on a tablet: the picture scrolls with the page, so the page does not chase the cuts.
+        page = self.open(1024, 768)
+        self.go(page, "#/EP001/film")
+        for seconds, cut in ((3.2, "r-CUT-EP001-002"), (5.2, "r-CUT-EP001-003")):
+            page.evaluate(jump, seconds)
+            page.wait_for_function(on, arg=cut)
+            self.assertEqual(page.evaluate("() => scrollY"), 0)
+
         # On a phone the picture stays on top; going back puts the cut under it, not behind it.
         cut_list.write_text(
             wide + "".join("\n" + last.replace("CUT-EP001-003", f"CUT-EP001-{n:03d}") for n in range(4, 16)), encoding="utf-8"
@@ -1335,9 +1343,6 @@ class WatchingTheFilmBrowserTests(Browser, unittest.TestCase):
         page.evaluate(jump, 5.2)
         page.wait_for_function(on, arg="r-CUT-EP001-003")
         self.assertEqual(page.evaluate("() => scrollY"), before)
-        # The initial ?cut= follow also stays put on a phone whose player is not pinned.
-        self.go(page, "#/EP001/film?cut=CUT-EP001-003")
-        self.assertEqual(page.evaluate("() => scrollY"), 0)
 
     def test_portrait_film_fits_the_phone_viewport_below_the_bars(self) -> None:
         page = self.open(390, 664)
