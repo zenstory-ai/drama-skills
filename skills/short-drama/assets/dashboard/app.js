@@ -2577,15 +2577,21 @@ function bindFilm(C) {
   const apart = () => !C.settled && length() > 0 && Math.abs(length() - total) > 0.5;
   const scale = () => (length() > 0 && !apart() ? length() / total : 1);
   let last = null;
+  /** A player laid out with `display: contents` has no box to pin, though it still computes as sticky. */
+  const picturePinned = () => [$(".film .player .frame"), $(".film .player")].some((node) => {
+    const style = node && getComputedStyle(node);
+    return style && style.display !== "contents" && ["sticky", "fixed"].includes(style.position);
+  });
   /** Beside a wide picture the cuts scroll in their own box: the page, and the picture with it, stays put. */
   const follow = (cut, block) => {
     const line = document.getElementById(`r-${cut.id}`);
     const box = line?.closest(".table-card");
     if (!box || (getComputedStyle(box).position !== "absolute" && box.scrollHeight <= box.clientHeight + 1)) {
-      line?.scrollIntoView({ block });
+      if (!line || !picturePinned()) return;
+      line.scrollIntoView({ block });
       // On a narrow screen the picture stays on top; the line goes under it, not behind it.
       const picture = $(".film.wide .player .frame");
-      if (!line || !picture || getComputedStyle(picture).position !== "sticky") return;
+      if (!picture || getComputedStyle(picture).position !== "sticky") return;
       const behind = picture.getBoundingClientRect().bottom + 12 - line.getBoundingClientRect().top;
       if (behind > 0) scrollBy(0, -behind);
       return;

@@ -47,7 +47,7 @@ Status: implemented
 
 **保留的约束**：浏览器不发起生成或生产提交，投产在对话里确认；Python 标准库服务器加原生 JS，无依赖、无构建；仅回环；Host/Origin 校验；路径包含；拒绝符号链接；原子保存；并发编辑保护；不显示 `.short-drama/`、哈希、协议状态、审查规则编号等工程内部信息。
 
-**视觉**：设计 token 独立成 `tokens.css`（`--zs-*`），与其他 ZenStory 创作台共用同一份文件；`styles.css` 只引用 token，测试断言其中没有裸色值与字体栈。CSP 不允许内联样式，条宽、位置经 `data-css` 由 CSSOM 写入。1440×900 与 390×844 无横向滚动，深浅两套。
+**视觉**：设计 token 独立成 `tokens.css`（`--zs-*`），与其他 ZenStory 创作台共用同一份文件；`styles.css` 只引用 token，测试断言其中没有裸色值与字体栈。CSP 不允许内联样式，条宽、位置经 `data-css` 由 CSSOM 写入。1440×900 与 390×844 无横向滚动，深浅两套。手机宽度顶栏保留项目选择下拉，可切换剧目；长剧名截断且不产生横向滚动。
 
 ## Alternatives considered
 
