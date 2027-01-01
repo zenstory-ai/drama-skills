@@ -19,7 +19,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "cadf697716e67d23319ffb4ad26d84e5a0870229c36426c5f8a5247ca5c5a65a",
+      "packageDigest": "aaf8ad627a31d826eb8747730789e7690dd7b95bcabf6f816d82cd92e3e8921a",
       "path": "skills/short-drama",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -49,7 +49,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.71"
+      "version": "1.0.72"
     },
     {
       "catalogMigration": true,
