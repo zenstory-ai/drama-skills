@@ -1113,8 +1113,13 @@ p.reading { margin-bottom: var(--zs-space-2h); }
   :root { --zs-topbar-height: 48px; --zs-tabbar-height: 44px; }
   body { font-size: var(--zs-text-15); }
   .topbar { padding: 0 var(--zs-space-3); gap: var(--zs-space-2); }
-  .crumb .s, .crumb-sep.hide-s, .crumb.proj .t, .crumb.proj select { display: none; }
-  .crumb.proj { padding: var(--zs-space-1h) var(--zs-space-1); }
+  .crumb .s, .crumb-sep.hide-s, .crumb.proj .t { display: none; }
+  .crumb.proj { padding: 0 var(--zs-space-1); min-width: 0; flex: 0 1 auto; }
+  .crumb.proj select {
+    display: block; min-width: 0; max-width: 30vw; height: 32px; flex: 0 1 auto;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  #epMenuBtn { flex: none; }
   .crumb .t { max-width: 44vw; }
   .step-btn { display: none; }
   .sync-hint { display: none; }
@@ -1217,4 +1222,16 @@ p.reading { margin-bottom: var(--zs-space-2h); }
   .conflict-card .conflict-actions .btn { min-height: 44px; justify-content: center; }
   .doc { padding: var(--zs-space-4h) var(--zs-space-4); }
   .structured-card > dl { grid-template-columns: minmax(0, 1fr); }
+}
+/* A portrait film fits below the sticky bars on single-column phones/tablets. */
+@media (max-width: 900px) {
+  .film:not(.wide) .player .frame {
+    aspect-ratio: var(--ratio, 9 / 16);
+    width: min(100%, calc((100vh - var(--zs-topbar-height) - var(--zs-tabbar-height) - var(--zs-space-5)) * var(--ratio, 0.5625)));
+    width: min(100%, calc((100dvh - var(--zs-topbar-height) - var(--zs-tabbar-height) - var(--zs-space-5)) * var(--ratio, 0.5625)));
+    margin-inline: auto;
+    max-width: 100%;
+    height: auto;
+    max-height: none;
+  }
 }

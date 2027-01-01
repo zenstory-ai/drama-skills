@@ -1029,6 +1029,54 @@ class ProjectHomeBrowserTests(Browser, unittest.TestCase):
                     self.choose(page, title)
                     self.assertNoHorizontalOverflow(page)
 
+    def test_phone_project_selector_stays_visible_and_switches_projects(self) -> None:
+        for width in (390, 360):
+            with self.subTest(width=width):
+                page = self.open(width, 844, route="#/EP001/script")
+                select = page.locator("#projectSelect")
+                for route in ("#/EP001/script", "#/"):
+                    with self.subTest(width=width, route=route):
+                        self.go(page, route)
+                        expect(select).to_be_visible()
+                        box = select.bounding_box()
+                        self.assertIsNotNone(box)
+                        self.assertGreater(box["width"], 0)
+                        self.assertGreaterEqual(box["x"], 0)
+                        self.assertLessEqual(box["x"] + box["width"], width)
+                        expect(page.locator("#topbar")).to_have_css("height", "48px")
+                        if route.startswith("#/EP"):
+                            ep_menu = page.locator("#epMenuBtn")
+                            expect(ep_menu).to_be_visible()
+                            ep_box = ep_menu.bounding_box()
+                            self.assertIsNotNone(ep_box)
+                            self.assertLessEqual(ep_box["x"] + ep_box["width"], width)
+                        self.assertNoHorizontalOverflow(page)
+                original = select.input_value()
+                original_title = page.locator("#projectSelect option:checked").inner_text().strip("《》")
+                target_title = "八集" if original_title != "八集" else "六十集"
+                target = page.locator(
+                    "#projectSelect option", has_text=target_title
+                ).get_attribute("value")
+                self.assertNotEqual(original, target)
+                select.select_option(target)
+                page.wait_for_function(
+                    "(arg) => document.title.includes(arg.title) && "
+                    "document.querySelector('#view').dataset.state === 'ready' && "
+                    "localStorage.getItem('desk.project') === JSON.stringify(arg.value)",
+                    arg={"title": target_title, "value": target},
+                )
+                expect(page.locator("#projectSelect")).to_have_value(target)
+                expect(page.locator(".hero h1")).to_contain_text(target_title)
+                self.assertNoHorizontalOverflow(page)
+                select.select_option(original)
+                page.wait_for_function(
+                    "(arg) => document.title.includes(arg.title) && "
+                    "document.querySelector('#view').dataset.state === 'ready' && "
+                    "localStorage.getItem('desk.project') === JSON.stringify(arg.value)",
+                    arg={"title": original_title, "value": original},
+                )
+                expect(page.locator("#projectSelect")).to_have_value(original)
+
 
 @unittest.skipUnless(sync_playwright, "Playwright is unavailable")
 class WatchingTheFilmBrowserTests(Browser, unittest.TestCase):
@@ -1257,6 +1305,69 @@ class WatchingTheFilmBrowserTests(Browser, unittest.TestCase):
         page.wait_for_function(on, arg="r-CUT-EP001-002")
         _, y, _, height = self.shape(page)
         self.assertGreaterEqual(page.locator("#r-CUT-EP001-002").bounding_box()["y"], y + height)
+
+    def test_portrait_phone_playback_across_cuts_never_moves_the_page(self) -> None:
+        page = self.open(390, 844)
+        value = page.locator("#projectSelect option", has_text="让你管账号").get_attribute("value")
+        if page.locator("#projectSelect").input_value() != value:
+            page.select_option("#projectSelect", value)
+            expect(page.locator("#view")).to_have_attribute("data-state", "ready")
+        self.go(page, "#/EP001/film")
+        page.evaluate(
+            """() => {
+              const frame = document.querySelector('.player .frame').getBoundingClientRect();
+              const bars = document.querySelector('.topbar').getBoundingClientRect().height
+                + document.querySelector('#stagebar').getBoundingClientRect().height;
+              scrollTo(0, Math.max(0, scrollY + frame.top - bars));
+            }"""
+        )
+        before = page.evaluate("() => scrollY")
+        jump = """async (seconds) => {
+          const v = document.querySelector('#film');
+          v.muted = true;
+          await v.play();
+          v.currentTime = seconds;
+        }"""
+        on = "(id) => document.querySelector('.cuts tr.on')?.id === id"
+        page.evaluate(jump, 3.2)
+        page.wait_for_function(on, arg="r-CUT-EP001-002")
+        self.assertEqual(page.evaluate("() => scrollY"), before)
+        page.evaluate(jump, 5.2)
+        page.wait_for_function(on, arg="r-CUT-EP001-003")
+        self.assertEqual(page.evaluate("() => scrollY"), before)
+        # The initial ?cut= follow also stays put on a phone whose player is not pinned.
+        self.go(page, "#/EP001/film?cut=CUT-EP001-003")
+        self.assertEqual(page.evaluate("() => scrollY"), 0)
+
+    def test_portrait_film_fits_the_phone_viewport_below_the_bars(self) -> None:
+        page = self.open(390, 664)
+        value = page.locator("#projectSelect option", has_text="让你管账号").get_attribute("value")
+        if page.locator("#projectSelect").input_value() != value:
+            page.select_option("#projectSelect", value)
+            expect(page.locator("#view")).to_have_attribute("data-state", "ready")
+        self.go(page, "#/EP001/film")
+        bars = page.evaluate(
+            "() => document.querySelector('.topbar').getBoundingClientRect().height"
+            " + document.querySelector('#stagebar').getBoundingClientRect().height"
+        )
+        frame = page.locator(".film .frame").bounding_box()
+        self.assertIsNotNone(frame)
+        self.assertAlmostEqual(frame["width"] / frame["height"], 9 / 16, delta=0.01)
+        self.assertLessEqual(frame["height"], 664 - bars - 20 + 1)
+        page.evaluate(
+            """() => {
+              const frame = document.querySelector('.player .frame').getBoundingClientRect();
+              const bars = document.querySelector('.topbar').getBoundingClientRect().height
+                + document.querySelector('#stagebar').getBoundingClientRect().height;
+              scrollTo(0, Math.max(0, scrollY + frame.top - bars));
+            }"""
+        )
+        frame = page.locator(".film .frame").bounding_box()
+        self.assertGreaterEqual(frame["y"], bars - 1)
+        self.assertLessEqual(frame["y"] + frame["height"], 664 + 0.5)
+        self.assertGreaterEqual(frame["x"], 0)
+        self.assertLessEqual(frame["x"] + frame["width"], 390)
+        self.assertNoHorizontalOverflow(page)
 
     def test_faults_in_other_documents_take_one_line_above_the_film(self) -> None:
         script, cut_list = self.episode / "剧本.md", self.episode / "剪辑单.md"
