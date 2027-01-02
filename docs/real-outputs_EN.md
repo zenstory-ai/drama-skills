@@ -119,10 +119,9 @@ retention and spoken-line traceability are reviewed contextually by `short-drama
 
 ## Estimate dialogue before fixing shot length; cut on measured timings
 
-Origin: a run made at v0.6.6 (retaining the field labels from that version), the one that produced the sample film in
-the README. At the storyboard stage each line of dialogue is timed into the shot length, with the estimate written into
-the shot's "sound" line; the shot is generated at 7 s to leave a settle margin, and the target length in the cut is
-written separately (translated):
+Origin: a run made at v0.6.6 (retaining the field labels from that version). At the storyboard stage each line of
+dialogue is timed into the shot length, with the estimate written into the shot's "sound" line; the shot is generated at
+7 s to leave a settle margin, and the target length in the cut is written separately (translated):
 
 ```markdown
 ## SHOT-EP001-017 · Gentlemen, hear the dragon roar

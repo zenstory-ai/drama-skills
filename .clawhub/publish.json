@@ -19,7 +19,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "aaf8ad627a31d826eb8747730789e7690dd7b95bcabf6f816d82cd92e3e8921a",
+      "packageDigest": "91d302efabfce655f50b208f468fb339919173d7e945ddabadc07c9aee343b7f",
       "path": "skills/short-drama",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -29,7 +29,7 @@
       },
       "runtimeDependsOn": [
         "bin:python>=3.9",
-        "skill:worldwonderer/short-drama-assets@1.0.40",
+        "skill:worldwonderer/short-drama-assets@1.0.41",
         "skill:worldwonderer/short-drama-breakdown@1.0.13",
         "skill:worldwonderer/short-drama-develop@1.0.45",
         "skill:worldwonderer/short-drama-edit@1.0.32",
@@ -49,7 +49,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.72"
+      "version": "1.0.73"
     },
     {
       "catalogMigration": true,
@@ -64,7 +64,7 @@
         "**/*"
       ],
       "maintainer": "worldwonderer",
-      "packageDigest": "53de0f3f4a53697b47c8fed819b0755e0cfc7d71b4094bdfa48c7084aff91903",
+      "packageDigest": "6860d98c7e161aaf4fd35d638eef64f2cc1c72ffa116cce0d378ee4d179e088b",
       "path": "skills/short-drama-assets",
       "publisher": "worldwonderer",
       "rebuildOn": [],
@@ -81,7 +81,7 @@
         "storyboard",
         "video-production"
       ],
-      "version": "1.0.40"
+      "version": "1.0.41"
     },
     {
       "catalogMigration": false,
