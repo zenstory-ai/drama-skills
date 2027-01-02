@@ -57,7 +57,7 @@ license: MIT
 `config-patch.json` 可按需包含 `prompt_language`、`pacing`、`production_profile`、`rhythm_profile` 等配置块（中文项目若剧本可能含少量英文借词，建议同时填写 `spoken_characters_per_second` 与 `spoken_words_per_second`，例如 `{"prompt_language":"zh-CN","pacing":{"spoken_characters_per_second":4.2,"spoken_words_per_second":3.0,"seconds_per_action_paragraph":2.5},"rhythm_profile":{"form":"国漫二次元","first_hook_seconds":5}}`）；单个 JSON 参数亦支持 `@<文件路径>`（如 `--production-profile-json @profile.json`）。
 
 - **模型配置（`production_profile`）**。创作者选定视频模型后，先用 `configure` 记录模型标识、提示词语言、时长范围、是否一次生成多个镜头（`multi_shot_containers`）以及下一段如何接着上一段生成（`continuation_route`）。
-  - 单次生成时长按对应模型卡填写。Kling 4.5 Preview（`kling-4.5-preview`）为 `3–45` 秒，Kling 4.0 为 `3–30` 秒，Seedance 2.5、Seedance 2.6（`seedance-2.6`）和 MAGI-2 为 `4–30` 秒，HappyWan 为 `2–45` 秒，Seedance 2.0 和 MiniMax H3 为 `4–15` 秒。
+  - 单次生成时长按对应模型卡填写。Kling 4.5 Preview（`kling-4.5-preview`）为 `3–45` 秒，Kling 4.0 为 `3–30` 秒，Seedance 2.5、Seedance 2.6（`seedance-2.6`）和 MAGI-2 为 `4–30` 秒，Wan 3.0（`wan-3.0`）为 `2–30` 秒，HappyWan 为 `2–45` 秒，Seedance 2.0 和 MiniMax H3 为 `4–15` 秒。
   - 项目默认用英文写提示词。如果图片、首帧和视频的提示词都要用中文，设置 `--prompt-language zh-CN`，同时将 `video_prompt_language` 设为 `zh-CN`。
 - **节奏目标（`rhythm_profile`）**：支持实拍、二维动态漫、风格化三维、水墨笔触、Q 版表达、国漫二次元等全部制作形态名称，按需填写已敲定的部分指标即可，不必凑齐全部字段。可用 `status` 查看当前生效配置。
 - **确定性分集骨架与缺口清单（`scaffold-episode`）**：从已有单集草稿升级为正式项目结构，或快速检查某集缺少哪些标准文档与结构编号时运行：
@@ -85,13 +85,13 @@ license: MIT
 ## 导出与交付校验
 
 ```bash
-<PYTHON> "<SKILL_DIR>/scripts/project_tool.py" export <project> --out <项目外目录> --manifest
+<PYTHON> "<SKILL_DIR>/scripts/project_tool.py" export <project> --out <项目外目录>
 <PYTHON> "<SKILL_DIR>/scripts/project_tool.py" verify <项目外目录>
 ```
 
-- `export`：将各集现有创作文档、`剪辑单.md` 与 `制作成果/` 导出到项目外目录（可选 `--episode EP001`、`--no-media`、`--overwrite`）；加上 `--manifest` 时同时生成 `manifest.json` 与 `checksums.sha256`（不含 `输入/` 与 `.short-drama/`，自动拦截符号链接与越界路径）。
+- `export`：将各集现有创作文档、`剪辑单.md` 与 `制作成果/` 导出到项目外目录（可选 `--episode EP001`、`--no-media`、`--overwrite`），默认同时生成 `manifest.json` 与 `checksums.sha256`（传 `--no-manifest` 可跳过清单，显式传 `--manifest` 同样有效；导出始终不含 `输入/` 与 `.short-drama/`，并自动拦截符号链接与越界路径）。
 - `verify`：直接校验带清单的导出目录（`<PYTHON> "<SKILL_DIR>/scripts/project_tool.py" verify <项目外目录>`），核对文件完整性、哈希校验与路径/符号链接安全；也兼容校验旧版 `交付/<EP>/` 交付包（`verify <project> --episode EP001`）。
-- 旧版 `package <project> --episode EP001` 命令在 v1.x 阶段保持兼容但**已标记弃用**，新交付统一推荐使用 `export --manifest` 搭配 `verify <目录>`。
+- 旧版 `package <project> --episode EP001` 命令在 v1.x 阶段保持兼容但**已标记弃用**，新交付统一推荐使用 `export`（默认生成清单）搭配 `verify <目录>`。
 
 ## 按问题查阅参考文档
 

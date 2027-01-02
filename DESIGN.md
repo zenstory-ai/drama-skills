@@ -24,14 +24,14 @@ records and integrity evidence stay outside product navigation.
 
 ## Goals
 
-- Answer within ten seconds: which project, which episode, current stage, next action.
+- Answer within ten seconds: which project, which episode, current stage, and where it stands.
 - Organize work by series, episode, creative stage, scene, character, and shot instead of raw files.
 - Let creators read and edit story content without understanding its storage format.
 - Keep save semantics explicit: saving persists the current Markdown and does not launch production.
 - Explain problems in terms of audience or production impact.
 - Keep the work in front: a page shows openly only the faults of its own document; those of documents it borrows from fold into one line, and the rest go unsaid.
 - Never show what is not known as a number. A length, share or strip nobody wrote is left out and named once.
-- Hand off writing, generation, rendering, review, and export steps with copyable assistant prompts.
+- Copy finalized generation prompts directly, and hand off unwritten document drafting, read-issue fixes, blank prompt completion, and individual review-finding revisions with copyable assistant requests.
 
 ## Information architecture
 
@@ -52,9 +52,9 @@ Episode navigation lives in the horizontal `#topbar` + `#stagebar` chrome rather
 left file tree, keeping full horizontal width for scripts, storyboards, timelines, and drawers.
 Hash routes support browser history, deep links to a specific asset/shot/finding, and bookmarks.
 
-### Creator-facing progress and next actions
+### Creator-facing progress and standing
 
-The project home answers which project, how far, and what next, in that order, down one column with shared edges:
+The project home answers which project, how far along it is, and where each episode stands, in that order, down one column with shared edges:
 
 - Each fact is said once. There are no totals cards and no status badge; the header has the shape, the episodes, the
   target length and the films in one line of text: how many are out, and how many wait to be rendered again
@@ -79,14 +79,13 @@ The project home answers which project, how far, and what next, in that order, d
 - A stage is `on`, not finished (hollow: missing, titles without text, a review that skipped the film), `fault` in
   amber (written, but part of it cannot be read) or `warn` in red (must be put right). The home page, the stage bar
   and the episode's written list all take it from `stageState()` / `pageState()`.
-- `人物`, `节奏目标` and `项目文件` appear only when there are some. A missing rhythm target is one quiet line at the foot
-  with its request to copy.
+- `人物`, `节奏目标` and `项目文件` appear only when there are some; the footer links to `#/files`.
 - A background refresh rebuilds the page only when something on it changed, so pictures do not load again.
 
-Episode progress is inferred directly from the five authoring documents, post-production outputs, and
-review findings across **8 stages**:
+Episode progress is inferred directly from the five authoring documents and post-production outputs across **7 stages**
+(plus review findings when an episode has been reviewed):
 
-`剧本 · 设定 · 分镜 · 图片词 · 视频词 · 剪辑 · 成片 · 审查`
+`剧本 · 设定 · 分镜 · 图片词 · 视频词 · 剪辑 · 成片`
 
 `nextFor()` settles where an episode stands. It is not shown as an instruction; `standing()` turns it into the few
 words on the home page:
@@ -131,7 +130,7 @@ needed and plain once the film exists.
 ### Revise or continue
 
 - Structured stage views stay read-only; `编辑原文` opens the owning Markdown file at the matching heading or ID.
-- Requests to write, revise, review, render, or export copy a clear Chinese instruction to send in conversation.
+- Remaining assistant handoff buttons—unwritten document drafting, read-issue fixes, blank prompt completion, and individual review-finding revisions—copy a clear Chinese instruction to send in conversation; pacing target setup, rendering, full-episode review, and export are asked for directly in chat.
 
 ### Watch
 
@@ -144,10 +143,14 @@ needed and plain once the film exists.
   open episode read its files again, and only a page that shows something different is rebuilt.
 - The player has the film's own shape. The server reads it from the file, so the page is laid out once, before the
   player loads; a file that does not say uses the declared frame until the browser knows better.
-  - Portrait: the player stays on the left, the timeline and the cuts beside it.
+  - Portrait: the player stays sticky on the left, the timeline and the cuts beside it; at `<=900px` they stack
+    without pinning, scaling the frame to `100svh` minus the sticky bars (capped at `58svh` when no film exists yet so
+    an empty frame does not crowd out the cut list).
   - Landscape: the picture leads, the cuts scroll in their own list beside it, and the timeline runs under both. The
     picture takes the height the timeline leaves, so both are on screen at 1440×900; following the cuts moves their
-    list and never the picture. At `<=1100px` they stack, and the picture stays in view above the timeline and cuts.
+    list when side by side and auto-scrolls the page only while the picture or player is pinned. At `<=1100px` they
+    stack: `721–1100px` single-column viewports do not pin the tall 16:9 frame over the cut list, while compact
+    `<=720px` (`min-height: 700px`) pins the picture above the timeline and cuts.
   - The shot drawer shows a landscape clip whole, over the full width; thumbnails follow the declared frame.
 - The film page says which film it is playing, from `制作成果/成片/渲染记录.json` that render writes; without
   one it says it cannot tell. These are notes, not locks.
@@ -218,11 +221,14 @@ Do not display internal severity tokens, reviewer identities, storage paths, has
 
 ## Visual language
 
-- Use the shared ZenStory tokens (`tokens.css`): warm paper (`#faf5ea` / `#fdfbf5` / `#f2ebdc`) with navy ink
-  (`#081431`) in light mode, deep navy surfaces (`#081431` / `#0d1a3a` / `#15254d`) with cream text (`#f7edd8`)
-  in dark mode, and cyan (`#0891b2` / `#22d3ee`) for focus rings and current stage/selection.
-- Use the signal vermilion (`#c2412b` / `#e5694c`) for next-step callouts and danger (`#b3302a` / `#ec7a70`) for
-  `必须改` items; keep success, warning, and danger colors paired with words and icons.
+- Use the shared ZenStory tokens (`tokens.css`): neutral light gray-white canvas and white surfaces (`#f9fafb` /
+  `#ffffff`) with slate-charcoal ink (`#222630`) in light mode, dark surfaces (`#14161b` / `#1b1e25`) with pale ink
+  (`#eaecef`) in dark mode, and primary blue (`#2664d9` / `#0a56d0` in light mode, `#8bbdff` in dark mode) for primary
+  actions, focus rings, and active stage/selection states.
+- Use the amber signal (`#c66810` / `#924a08` text in light mode, `hsl(38 85% 58%)` in dark mode) for shot/scene/prompt
+  labels, rhythm targets, continuity locks, and timeline audio/pause markers, and danger red (`#b81e1e` /
+  `hsl(0 91% 71%)` in dark mode) for `必须改` items and conflict alerts; keep success, warning, and danger colors paired
+  with words and icons.
 - System sans-serif for controls, a readable local serif stack for screenplay paper, monospace for
   episode/scene/shot IDs, and `tabular-nums` for durations and counts.
 - Use the sticky stage header, paper-like screenplay sheet, framing thumbnails, and rhythm/timeline
@@ -239,10 +245,13 @@ Do not display internal severity tokens, reviewer identities, storage paths, has
 - Desktop uses the sticky `#topbar` + `#stagebar` header above a full-width `#view` canvas, with
   contextual rails where helpful (scene/speaker rails in `剧本`, sticky right `#inspector` drawer
   in `分镜`, sticky portrait player beside the timeline, or a landscape one above it, in `成片`).
-- Narrow viewports (`<=1280px` / `<1000px` / `<=900px` / `<=760px`) progressively stack multi-column views,
-  drop the stage columns of the episode table (below 1000px) and lay episode cards out as rows, convert `#inspector` into a full-width
-  overlay sheet, keep two compared videos side by side with their controls in view, keep `#stagebar`
-  horizontally scrollable (`44px` tab bar height at `<=760px`),
+- Narrow viewports (`<=1280px` / `<=1100px` / `<1000px` / `<=900px` / `<=760px` / `<=720px`) progressively stack
+  multi-column views (`<=1280px` script right rail and metric grids; `<=1100px` landscape film without pinning at
+  `721–1100px` and sticky only at compact `<=720px`; `<=900px` portrait film unpinned and scaled to `100svh` minus
+  sticky bars with a `58svh` empty-frame cap), drop the stage columns of the episode table (below 1000px) and lay
+  episode cards out as rows, convert `#inspector` into a full-width overlay sheet, restore `#topbar`'s truncated
+  `max-width: 30vw` project selector at `<=760px`, keep two compared videos side by side with their controls in view,
+  keep `#stagebar` horizontally scrollable (`44px` tab bar height at `<=760px`),
   and size controls compactly (`28px` `.btn.sm` / `.step-btn` / `.seg` items, `32px` `.btn`, `34px` `.icon-btn`).
 - Honor `prefers-reduced-motion`.
 
